@@ -1,5 +1,3 @@
-"""Find linear tensor regions among the operations that no contraction or elementwise region may absorb."""
-
 from heapq import heappop, heappush
 
 import numpy as np
@@ -25,7 +23,6 @@ def _top(op, block):
 
 
 def _reads(op):
-    """Values ``op`` takes from outside itself, including those its nested regions capture."""
     return dict.fromkeys(value for child in op.walk() for value in child.operands if not op.is_ancestor(value.owner))
 
 
@@ -79,17 +76,14 @@ def _decode(design, operands, block):
 
 
 def _grow(root, position, excluded):
-    """The root and the producers that only this region reads, in program order.
-
-    The latest producer is visited first, so all its readers are already decided.
-    """
     members, seen, pending = {root}, {root}, []
 
     def visit(op):
         for value in _reads(op):
             if value.owner in position and value.owner not in seen:
                 seen.add(value.owner)
-                heappush(pending, (-position[value.owner], value.owner))
+                latest_first = -position[value.owner]
+                heappush(pending, (latest_first, value.owner))
 
     visit(root)
     while pending and len(members) < SEARCH_LIMIT:
@@ -100,8 +94,7 @@ def _grow(root, position, excluded):
     return sorted(members, key=position.__getitem__)
 
 
-def _largest(design, names, root, position, taken):
-    """The largest body rooted at ``root`` that decodes and matches one of the rows ``names``."""
+def _admitted(design, names, root, position, taken):
     excluded = set(taken)
     while True:
         members = _grow(root, position, excluded)
@@ -109,8 +102,8 @@ def _largest(design, names, root, position, taken):
         refused = None
         try:
             decoded = _decode(design, operands, block)
-            admitted = matches(design, decoded, [value.type for value in operands])
-            if name := next((name for name in admitted if name in names), None):
+            rows = matches(design, decoded, [value.type for value in operands])
+            if name := next((name for name in rows if name in names), None):
                 return name, decoded[0], members, operands
         except InterfaceError as error:
             if (op := getattr(error, "op", None)) is not None:
@@ -129,19 +122,14 @@ def _is_copy(design, op):
 
 
 def _is_free(region, operands, returned):
-    """Whether the host has nothing to compute or move.
-
-    That holds for a constant, and for a result that already lies in place in one input. Returning
-    either still writes a result, unless the program computed the input itself.
-    """
     linear = region.linear
     in_place = region.exit == "copy" and (not linear.row.size or linear.row.size == linear.rows
         and np.array_equal(linear.row, linear.column) and (linear.operand == linear.operand[0]).all())
-    return in_place and not (returned and all(isinstance(value, BlockArgument) for value in operands))
+    returns_uncomputed_value = returned and all(isinstance(value, BlockArgument) for value in operands)
+    return in_place and not returns_uncomputed_value
 
 
 def _claimed(ops, reports):
-    """Contractions, the chains and elementwise regions already found, and the views a direct convolution retraces."""
     taken = {op for op in ops if contraction(op) or ir.op_name(op) == SOURCE}
     for report in reports:
         direct = report.get("direct_convolutions", ())
@@ -189,9 +177,9 @@ def linear_regions(designs, ops, reports, supports_region):
             if users <= claimed and _is_copy(design, root):
                 claimed.add(root)
                 continue
-            if (largest := _largest(design, names, root, position, claimed)) is None:
+            if (admitted := _admitted(design, names, root, position, claimed)) is None:
                 continue
-            name, region, members, operands = largest
+            name, region, members, operands = admitted
             if _is_free(region, operands, returned):
                 continue
             claimed.update(members)
