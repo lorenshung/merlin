@@ -45,32 +45,39 @@ def value(region, inputs):
     linear, total = region.linear, region.linear.constant.tolist()
     for row, operand, column, weight in terms(region):
         total[row] += weight * inputs[operand].ravel()[column].item()
-    if region.exit == "copy" or not GEMMINI.numerics["readouts"][region.exit]["steps"]:
+    if region.exit == "copy":
         return total
-    narrow = [readout.evaluate(GEMMINI, region.exit, (t + 2**31) % 2**32 - 2**31, scale=float(s))
-              for t, s in zip(total, region.scale)]
+    total = [(t + 2**31) % 2**32 - 2**31 for t in total]
+    if region.scale is None:
+        return total
+    narrow = [readout.evaluate(GEMMINI, region.exit, t, scale=float(s)) for t, s in zip(total, region.scale)]
     return [max(v, 0) for v in narrow] if region.relu else narrow
 
 
 def draws(types, seed=0):
     rng = np.random.default_rng(seed)
-    return [rng.integers(-128, 128, t.get_shape()).astype(reference.storage_dtype(str(t.element_type))) for t in types]
+    high = {t: 2**31 if t.element_type == FORMATS["i32"] else 128 for t in types}
+    return [rng.integers(-high[t], high[t], t.get_shape()).astype(reference.storage_dtype(str(t.element_type)))
+            for t in types]
 
 
 def evaluated(block, inputs):
     from xdsl.dialects import builtin, func
     from xdsl.ir import Region
 
-    function = func.FuncOp("forward", (block.arg_types, block.last_op.operand_types), Region(block))
+    region = block.parent.clone() if block.parent else Region(block)
+    function = func.FuncOp("forward", (block.arg_types, block.last_op.operand_types), region)
     return reference.evaluate(builtin.ModuleOp([function]), inputs)
 
 
 WINDOW = (3, 3), (3, 3), [Access(0, ((2, 0, 1, 0), (0, 2, 0, 1)), (-1, -1))], ["6x6xi8"]
 CASES = {
     "window": (*WINDOW, {"exit": "raw"}, "accumulate"),
-    "prefix_sum": ((5, 4), (5,), [Access(0, ((1, 0, -1), (0, 1, 0)), (0, 0))], ["5x4xi8"], {"exit": "raw"}, "accumulate"),
+    "prefix_sum": ((5, 4), (5,), [Access(0, ((1, 0, -1), (0, 1, 0)), (0, 0))], ["5x4xi8"], {"exit": "raw"},
+                   "accumulate"),
     "flip_and_pad": ((7, 4), (), [Access(0, ((-1, 0), (0, 1)), (5, 0))], ["5x4xi8"], {"constant": 9}, "transfer"),
-    "transpose_and_broadcast": ((2, 4, 5), (), [Access(0, ((0, 0, 1), (0, 1, 0)), (0, 0))], ["5x4xf32"], {}, "transfer"),
+    "transpose_and_broadcast": ((2, 4, 5), (), [Access(0, ((0, 0, 1), (0, 1, 0)), (0, 0))], ["5x4xf32"], {},
+                                "transfer"),
     "concat": ((7, 4), (), [Access(0, ((1, 0), (0, 1)), (0, 0)), Access(1, ((1, 0), (0, 1)), (-5, 0))],
                ["5x4xi8", "2x4xi8"], {}, "transfer"),
     "weighted_sum": ((5, 4), (), [Access(0, ((1, 0), (0, 1)), (0, 0), 3), Access(1, ((0, 0), (0, 1)), (0, 0), -2)],
@@ -101,7 +108,8 @@ def test_an_emitted_body_decodes_to_its_definition(name):
 def test_a_row_refuses_what_it_does_not_declare():
     types = tensors("5x4xi8", "1x4xi8")
     regions = decode(GEMMINI, emit(GEMMINI, *CASES["weighted_sum"][:3], types, exit="raw"))
-    for mapping, code in {"transfer": "undeclared_exit", "accumulate": "weight_range", "absent": "undeclared_mapping"}.items():
+    codes = {"transfer": "undeclared_exit", "accumulate": "weight_range", "absent": "undeclared_mapping"}
+    for mapping, code in codes.items():
         with pytest.raises(RegionRefused) as refusal:
             check(GEMMINI, mapping, regions, types)
         assert refusal.value.code == code
@@ -142,6 +150,195 @@ def test_draws_are_legal_bodies_of_the_requested_row(mapping, exit):
         types = list(block.arg_types)
         _check_tensor_body(block)
         region, = decode(GEMMINI, block)
-        assert region.exit == exit and region.linear.row.size and matches(GEMMINI, [region], types)[0] == mapping
+        assert region.exit == exit and matches(GEMMINI, [region], types)[0] == mapping
+        assert bool(region.linear.row.size) == ("inputs" in record)
         inputs = draws(types, seed)
         assert value(region, inputs) == evaluated(block, inputs)[0].ravel().tolist()
+
+
+def test_a_copy_draw_is_sometimes_a_fill_and_a_summed_draw_never_is():
+    fills = {}
+    for seed in range(160):
+        block, record = draw(GEMMINI, "transfer", "copy", random.Random(seed), 15)
+        if not block.args:
+            region, = decode(GEMMINI, block)
+            assert 15 in record.values() and "inputs" not in record and matches(GEMMINI, [region], []) == ["transfer"]
+            assert region.linear.constant.tolist() == evaluated(block, [])[0].ravel().tolist()
+            fills.setdefault(str(region.result.element_type), []).append(region.linear.constant[0])
+        assert draw(GEMMINI, "accumulate", "raw", random.Random(seed), 15)[0].args
+    assert set(fills) == {"i8", "i32", "f32"} and all(any(values) for values in fills.values())
+    assert 8 <= sum(map(len, fills.values())) <= 40
+
+
+def elementwise(result, scalars, *inputs):
+    """A parallel generic whose scalar body is ``scalars`` and yields ``%r``."""
+    names = "abcd"[:len(inputs)]
+    typed = [f"tensor<2x3x{t}>" for t in inputs]
+    identity = "affine_map<(d0, d1) -> (d0, d1)>"
+    arguments = ", ".join(f"%{n}s: {t}" for n, t in zip(names, typed))
+    return body(f"""func.func @forward({arguments}) -> tensor<2x3x{result}> {{
+      %e = tensor.empty() : tensor<2x3x{result}>
+      %y = linalg.generic {{indexing_maps = [{", ".join([identity] * (len(inputs) + 1))}],
+          iterator_types = ["parallel", "parallel"]}}
+          ins({", ".join(f"%{n}s" for n in names)} : {", ".join(typed)}) outs(%e : tensor<2x3x{result}>) {{
+        ^bb0({", ".join(f"%{n}: {t}" for n, t in zip(names, inputs))}, %u: {result}):
+          {scalars}
+          linalg.yield %r : {result}
+      }} -> tensor<2x3x{result}>
+      func.return %y : tensor<2x3x{result}>
+    }}""")
+
+
+NARROW = """%lo = arith.constant -128.0 : f32
+  %hi = arith.constant 127.0 : f32
+  %n = math.roundeven %q : f32
+  %m = arith.maximumf %n, %lo : f32
+  %c = arith.minimumf %m, %hi : f32
+  %r = arith.fptosi %c : f32 to i8"""
+CHANGE_ONE = """%k = arith.constant 5 : {0}
+  %h = arith.constant {1} : {0}
+  %t = arith.cmpi eq, %a, %k : {0}
+  %r = arith.select %t, %h, %a : {0}"""
+REFUSED = {
+    "wrapping_add": ("may_wrap", "i8", "%r = arith.addi %a, %b : i8", "i8", "i8"),
+    "wrapping_product": ("may_wrap", "i8", "%k = arith.constant 2 : i8\n%r = arith.muli %a, %k : i8", "i8"),
+    "wrap_then_widen": ("may_wrap", "i32", "%s = arith.addi %a, %b : i8\n%r = arith.extsi %s : i8 to i32", "i8", "i8"),
+    "product": ("product_of_inputs", "i32", "%x = arith.extsi %a : i8 to i32\n%r = arith.muli %x, %x : i32", "i8"),
+    "maximum": ("not_linear", "i8", "%r = arith.maxsi %a, %b : i8", "i8", "i8"),
+    "float_add": ("not_linear", "f32", "%r = arith.addf %a, %b : f32", "f32", "f32"),
+    "float_plus_zero": ("not_integer", "f32", "%z = arith.constant 0.0 : f32\n%r = arith.addf %a, %z : f32", "f32"),
+    "one_value_differs": ("tail_mismatch", "i8", CHANGE_ONE.format("i8", 6), "i8"),
+    "one_of_every_i32_differs": ("tail_domain", "i32", CHANGE_ONE.format("i32", 6), "i32"),
+    "unsaturated_narrowing": ("tail_domain", "i8", "%r = arith.trunci %a : i32 to i8", "i32"),
+    "magnitude_of_every_i32": (
+        "tail_domain", "i8", "%k = arith.constant -1.0 : f32\n%f = arith.sitofp %a : i32 to f32\n"
+        "%g = arith.mulf %f, %k : f32\n%t = arith.cmpf olt, %f, %g : f32\n%q = arith.select %t, %g, %f : f32\n"
+        + NARROW, "i32"),
+    "float_result": ("no_readout", "f32", "%r = arith.sitofp %a : i8 to f32", "i8"),
+    "poison": ("undefined_value", "i8", "%k = arith.constant 9.0 : f32\n%f = arith.sitofp %a : i8 to f32\n"
+               "%q = arith.mulf %f, %k : f32\n%r = arith.fptosi %q : f32 to i8", "i8"),
+    "division_whose_reciprocal_rounds": (
+        "tail_mismatch", "i8", "%k = arith.constant 14.0 : f32\n%f = arith.sitofp %a : i8 to f32\n"
+        "%q = arith.divf %f, %k : f32\n" + NARROW, "i8"),
+}
+
+
+@pytest.mark.parametrize("name", REFUSED)
+def test_a_body_that_is_not_shown_exact_is_refused(name):
+    code, result, scalars, *inputs = REFUSED[name]
+    with pytest.raises(RegionRefused) as refusal:
+        decode(GEMMINI, elementwise(result, scalars, *inputs))
+    assert refusal.value.code == code
+
+
+def test_a_tail_that_changes_nothing_is_a_copy():
+    region, = decode(GEMMINI, elementwise("i8", CHANGE_ONE.format("i8", 5), "i8"))
+    assert region.exit == "copy"
+
+
+@pytest.mark.parametrize("element", ["i8", "f32"])
+def test_an_index_read_from_an_input_is_refused(element):
+    block = body(f"""func.func @forward(%x: tensor<4x{element}>, %i: tensor<index>) -> tensor<1x{element}> {{
+      %at = tensor.extract %i[] : tensor<index>
+      %v = tensor.extract %x[%at] : tensor<4x{element}>
+      %y = tensor.splat %v : tensor<1x{element}>
+      func.return %y : tensor<1x{element}>
+    }}""")
+    with pytest.raises(RegionRefused) as refusal:
+        decode(GEMMINI, block)
+    assert refusal.value.code == "data_dependent_index" and refusal.value.op.name == "tensor.extract"
+
+
+def test_an_oversize_body_is_refused_before_it_is_expanded():
+    block = body("""func.func @forward(%x: tensor<65536x65536xi8>) -> tensor<65536x65536xi8> {
+      func.return %x : tensor<65536x65536xi8>
+    }""")
+    with pytest.raises(RegionRefused) as refusal:
+        decode(GEMMINI, block)
+    assert refusal.value.code == "oversize"
+
+
+def test_a_fill_keeps_the_sign_of_zero():
+    block = emit(GEMMINI, (4,), (), [Access(0, ((1,),), (-1,))], tensors("3xf32"), constant=-0.0)
+    region, = decode(GEMMINI, block)
+    assert region.linear.row.tolist() == [1, 2, 3] and np.signbit(region.linear.constant[0])
+
+
+def test_each_output_may_have_its_own_divisor():
+    block = body(f"""func.func @forward(%x: tensor<4x3xi8>) -> tensor<3xi8> {{
+      %init = arith.constant dense<0.0> : tensor<3xf32>
+      %by = arith.constant dense<[1.0, 3.0, 4.0]> : tensor<3xf32>
+      %e = tensor.empty() : tensor<3xi8>
+      %sum = linalg.generic {{indexing_maps = [affine_map<(i, j) -> (i, j)>, affine_map<(i, j) -> (j)>],
+          iterator_types = ["reduction", "parallel"]}} ins(%x : tensor<4x3xi8>) outs(%init : tensor<3xf32>) {{
+        ^bb0(%a: i8, %s: f32):
+          %f = arith.sitofp %a : i8 to f32
+          %t = arith.addf %s, %f : f32
+          linalg.yield %t : f32
+      }} -> tensor<3xf32>
+      %y = linalg.generic {{indexing_maps = [affine_map<(j) -> (j)>, affine_map<(j) -> (j)>, affine_map<(j) -> (j)>],
+          iterator_types = ["parallel"]}} ins(%sum, %by : tensor<3xf32>, tensor<3xf32>) outs(%e : tensor<3xi8>) {{
+        ^bb0(%v: f32, %d: f32, %u: i8):
+          %q = arith.divf %v, %d : f32
+          {NARROW}
+          linalg.yield %r : i8
+      }} -> tensor<3xi8>
+      func.return %y : tensor<3xi8>
+    }}""")
+    region, = decode(GEMMINI, block)
+    assert region.exit == "scaled" and region.scale.tolist() == [np.float32(1 / d) for d in (1, 3, 4)]
+    inputs = [np.array([[127, 1, 1]] * 2 + [[127, 1, 1], [127, -128, 3]], np.int8)]
+    assert value(region, inputs) == evaluated(block, inputs)[0].tolist() == [127, -42, 2]
+
+
+def captured(function, *inputs):
+    """The body an ordinary PyTorch call imports as, and its eager result."""
+    torch = pytest.importorskip("torch")
+    convert = pytest.importorskip("m2m.api").convert
+
+    class Call(torch.nn.Module):
+        def forward(self, *args):
+            return function(*args)
+
+    inputs = tuple(torch.from_numpy(x) for x in inputs)
+    converted = convert(Call(), inputs)
+    assert not converted.opaque_calls
+    return ir.entry_function(converted.module).body.block, Call()(*inputs).numpy()
+
+
+def narrowed(x):
+    import torch
+
+    return (x.round() if x.is_floating_point() else x).clamp(-128, 127).to(torch.int8)
+
+
+CAPTURES = {
+    "sum": (lambda x: x.sum(1, dtype=x.int().dtype), ["6x8xi8"], ("accumulate", "raw")),
+    "prefix_sum": (lambda x: x.cumsum(0, dtype=x.int().dtype), ["6x8xi8"], ("accumulate", "raw")),
+    "permute": (lambda x: x.permute(1, 0), ["6x8xf32"], ("transfer", "copy")),
+    "repeat": (lambda x: x.repeat(2, 3), ["6x8xi8"], ("transfer", "copy")),
+    "saturating_add": (lambda x, y: narrowed(x.int() + y.int()), ["6x8xi8"] * 2, ("accumulate", "scaled")),
+    "difference": (lambda x, y: x.int() - y.int() * 2, ["6x8xi8"] * 2, ("weighted", "raw")),
+    "wrapping_i32_add": (lambda x, y: x + y, ["6x8xi32"] * 2, ("accumulate", "raw")),
+    "relu": (lambda x: x.relu(), ["6x8xi8"], ("accumulate", "scaled")),
+    "mean_of_an_odd_count": (lambda x: narrowed(x.float().mean(0)), ["7x8xi8"], ("accumulate", "scaled")),
+    "mean_of_an_even_count": (lambda x: narrowed(x.float().mean(0)), ["6x8xi8"], ("accumulate", "scaled")),
+    "mean_past_the_enumerated_sums": (lambda x: narrowed(x.float().mean()), ["128x128xi8"], ("accumulate", "scaled")),
+    "division": (lambda x: narrowed(x.float() / 3), ["6x8xi8"], ("accumulate", "scaled")),
+    "sum_of_quarters": (lambda x: narrowed((x.float() / 4).sum(0)), ["6x8xi8"], ("accumulate", "scaled")),
+    "requantized_i32": (lambda x: narrowed(x.float() * 5e-8), ["6x8xi32"], ("accumulate", "scaled")),
+    "requantized_i32_with_integer_clamp": (
+        lambda x: (x.float() * 5e-8).round().int().clamp(-128, 127).char(), ["6x8xi32"], ("accumulate", "scaled")),
+}
+
+
+@pytest.mark.parametrize("name", CAPTURES)
+def test_an_imported_call_decodes_to_what_pytorch_computes(name):
+    function, texts, admitted = CAPTURES[name]
+    types = tensors(*texts)
+    inputs = draws(types)
+    block, eager = captured(function, *inputs)
+    _check_tensor_body(block)
+    region, = decode(GEMMINI, block)
+    assert (matches(GEMMINI, [region], types)[0], region.exit) == admitted
+    assert value(region, inputs) == eager.ravel().tolist()
