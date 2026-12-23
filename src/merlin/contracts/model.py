@@ -24,6 +24,32 @@ def _positive(value, label):
         raise ValueError(f"{label}: expected a positive integer")
 
 
+def _validate_stages(name, stages, instructions):
+    for stage in stages:
+        if stage["instruction"] not in instructions:
+            raise ValueError(f"{name}: stage references an unknown instruction")
+        for control in stage["controls"]:
+            if (set(control) - {"field", "constant", "selector", "payload", "register"}
+                    or ("constant" in control) == ("selector" in control)):
+                raise ValueError("a stage control requires one constant or selector")
+            instruction = instructions[stage["instruction"]]
+            candidates = instruction["operands"]
+            if control.get("payload"):
+                form = next((p for p in instruction.get("payloads", ()) if p["name"] == control["payload"]), None)
+                register = next((r for r in form["registers"] if r["register"] == control.get("register")), None) if form else None
+                candidates = register["fields"] if register else []
+            field = next((f for f in candidates if f["name"] == control["field"]), None)
+            if field is None:
+                raise ValueError("stage control refers to an unknown instruction field")
+            if "constant" in control:
+                value = control["constant"]
+                if (type(value) is not int or not field.get("minimum", 0) <= value <= field.get("maximum", (1 << field["width"]) - 1)
+                        or value % field.get("step", 1)):
+                    raise ValueError("stage control constant does not fit its field")
+            elif not isinstance(control["selector"], str) or not control["selector"]:
+                raise ValueError("stage selector must name a scheduling parameter")
+
+
 @dataclass(frozen=True)
 class Design:
     """An explicit selected description, not an execution or correctness verdict."""
@@ -62,7 +88,7 @@ class Design:
             "app": {"matmuls", "workloads", "acceptance"},
         }
         optional = {
-            "sw": {"readout_bindings", "storage_resources", "elementwise_mappings"},
+            "sw": {"readout_bindings", "storage_resources", "elementwise_mappings", "region_mappings"},
             "app": {"reference_kernels"},
             "isa": {"stream", "configuration_sha256"},
             "nums": {"readouts", "regression", "elementwise"},  # absent budgets select exact comparison
@@ -229,34 +255,16 @@ class Design:
                 raise ValueError(f"{name}: unknown arithmetic mapping")
             if mapping["operand_storage"] not in memories or mapping["result_storage"] not in memories:
                 raise ValueError(f"{name}: unknown physical storage")
-            for stage in mapping["stages"]:
-                if stage["instruction"] not in instructions:
-                    raise ValueError(f"{name}: stage references an unknown instruction")
-                for control in stage["controls"]:
-                    if (set(control) - {"field", "constant", "selector", "payload", "register"}
-                            or ("constant" in control) == ("selector" in control)):
-                        raise ValueError("a stage control requires one constant or selector")
-                    instruction = instructions[stage["instruction"]]
-                    candidates = instruction["operands"]
-                    if control.get("payload"):
-                        form = next((p for p in instruction.get("payloads", ()) if p["name"] == control["payload"]), None)
-                        register = next((r for r in form["registers"] if r["register"] == control.get("register")), None) if form else None
-                        candidates = register["fields"] if register else []
-                    field = next((f for f in candidates if f["name"] == control["field"]), None)
-                    if field is None:
-                        raise ValueError("stage control refers to an unknown instruction field")
-                    if "constant" in control:
-                        value = control["constant"]
-                        if (type(value) is not int or not field.get("minimum", 0) <= value <= field.get("maximum", (1 << field["width"]) - 1)
-                                or value % field.get("step", 1)):
-                            raise ValueError("stage control constant does not fit its field")
-                    elif not isinstance(control["selector"], str) or not control["selector"]:
-                        raise ValueError("stage selector must name a scheduling parameter")
+            _validate_stages(name, mapping["stages"], instructions)
         from .numerics.readout import validate_readouts
         from .numerics.elementwise import validate_elementwise
+        from .numerics.regions import validate_regions
 
+        validate_regions(self)
         validate_readouts(self)
         validate_elementwise(self, instructions)
+        for name, region in self.software.get("region_mappings", {}).items():
+            _validate_stages(name, region["stages"], instructions)
         seen = set()
         generators = self.application.get("reference_kernels", {})
         if not isinstance(generators, dict):

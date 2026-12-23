@@ -41,6 +41,38 @@ class GemminiTarget:
             _stage("readout", "MVOUT", "mvout", source_is_accumulator=1, source_read_full=1),
         ]
 
+    def regions(self):
+        """Work the local memories do alone (transfer, accumulate) or with small constant weights in the mesh."""
+        limit = 1 << (OPERAND_BITS - 1)
+        return {
+            "transfer": {
+                "inputs": "opaque", "terms": 1, "weights": [1, 1], "result": "opaque",
+                "stages": [_stage("load", "MVIN", "move_in", destination_is_accumulator=0),
+                           _stage("store", "MVOUT", "mvout", source_is_accumulator=0)],
+            },
+            "accumulate": {
+                "inputs": ["operand", "accumulator"], "terms": None, "weights": [1, 1], "result": "accumulator",
+                "stages": [_stage("load", "MVIN", "move_in", destination_accumulate="accumulate_destination",
+                                  destination_is_accumulator=1),
+                           _stage("readout", "MVOUT", "mvout", source_is_accumulator=1)],
+            },
+            "weighted": {
+                "inputs": ["operand"], "terms": None, "weights": [-limit, limit - 1], "result": "accumulator",
+                "stages": self.stages(),
+            },
+        }
+
+    def readouts(self):
+        """Each binding names [instruction, form, register, field] and an optional constant."""
+        return {
+            "raw": {"bias_preload": ["MVIN", "move_in", "rs2", "destination_is_accumulator", 1],
+                    "control": ["MVOUT", "mvout", "rs2", "source_read_full", 1]},
+            "scaled": {"relu_after_narrow": ["CONFIG", "store", "rs1", "activation", 1],
+                       "control": ["MVOUT", "mvout", "rs2", "source_read_full", 0],
+                       "scale": ["CONFIG", "store", "rs2", "accumulator_scale_bits"],
+                       "scale_columns": self.cfg.mesh_dim},
+        }
+
     def software(self, parameters):
         cfg = self.cfg
         return {
@@ -61,15 +93,8 @@ class GemminiTarget:
                 "retained_inputs": ["rhs"], "operand_storage": "scratchpad", "result_storage": "accumulator",
                 "stages": self.stages(), "transpose_weights": False, "weight_slots": 1, "result": RESULT,
             }},
-            # Each binding names [instruction, form, register, field] and an optional constant.
-            "readout_bindings": {"matmul": {
-                "raw": {"bias_preload": ["MVIN", "move_in", "rs2", "destination_is_accumulator", 1],
-                        "control": ["MVOUT", "mvout", "rs2", "source_read_full", 1]},
-                "scaled": {"relu_after_narrow": ["CONFIG", "store", "rs1", "activation", 1],
-                           "control": ["MVOUT", "mvout", "rs2", "source_read_full", 0],
-                           "scale": ["CONFIG", "store", "rs2", "accumulator_scale_bits"],
-                           "scale_columns": cfg.mesh_dim},
-            }},
+            "region_mappings": self.regions(),
+            "readout_bindings": {name: self.readouts() for name in ("matmul", "accumulate", "weighted")},
             "programming": {
                 "ingress": "rocc_ready_valid", "issue_order": "dependency_ready_per_queue",
                 "hazard_policy": "hardware_reservation_station", "retirement": "reservation_tag_completion",
