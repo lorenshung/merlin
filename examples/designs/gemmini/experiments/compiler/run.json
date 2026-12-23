@@ -179,6 +179,50 @@
         ]
       },
       {
+        "name": "regions",
+        "cwd": "grader",
+        "timeout_s": 1800,
+        "argv": [
+          "{python}",
+          "-m",
+          "merlin.oot",
+          "run",
+          "--verdict",
+          "--fidelity",
+          "functional",
+          "--count",
+          "15",
+          "--families",
+          "dispatch_region",
+          "--max-dim",
+          "40",
+          "--timeout",
+          "240",
+          "--sandbox"
+        ]
+      },
+      {
+        "name": "regions-offload",
+        "cwd": "grader",
+        "timeout_s": 1800,
+        "argv": [
+          "{python}",
+          "-m",
+          "merlin.oot",
+          "offload",
+          "--verdict",
+          "--count",
+          "15",
+          "--families",
+          "dispatch_region",
+          "--max-dim",
+          "40",
+          "--timeout",
+          "240",
+          "--sandbox"
+        ]
+      },
+      {
         "name": "translation-proof",
         "cwd": "grader",
         "timeout_s": 360,
@@ -437,6 +481,54 @@
         ]
       },
       {
+        "name": "regions-final",
+        "cwd": "grader",
+        "timeout_s": 3600,
+        "final": true,
+        "argv": [
+          "{python}",
+          "-m",
+          "merlin.oot",
+          "run",
+          "--verdict",
+          "--fidelity",
+          "cycle-approx",
+          "--escalate",
+          "functional",
+          "--count",
+          "30",
+          "--families",
+          "dispatch_region",
+          "--max-dim",
+          "40",
+          "--timeout",
+          "240",
+          "--sandbox"
+        ]
+      },
+      {
+        "name": "regions-offload-final",
+        "cwd": "grader",
+        "timeout_s": 3600,
+        "final": true,
+        "argv": [
+          "{python}",
+          "-m",
+          "merlin.oot",
+          "offload",
+          "--verdict",
+          "--count",
+          "15",
+          "--families",
+          "dispatch_region",
+          "--max-dim",
+          "40",
+          "--timeout",
+          "240",
+          "--sandbox"
+        ]
+      },
+      {
         "name": "cycle-accurate",
         "cwd": "grader",
         "timeout_s": 2400,
@@ -576,6 +668,8 @@
         "offload",
         "rtl",
         "rtl-checks",
+        "regions",
+        "regions-offload",
         "translation-proof",
         "functional-panel",
         "public-phase"
@@ -589,6 +683,8 @@
         "offload",
         "rtl",
         "rtl-checks",
+        "regions",
+        "regions-offload",
         "translation-proof",
         "functional-panel",
         "public-phase",
@@ -633,6 +729,8 @@
         "offload",
         "rtl",
         "rtl-checks",
+        "regions",
+        "regions-offload",
         "translation-proof",
         "functional-panel",
         "public-phase",

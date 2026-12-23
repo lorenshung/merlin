@@ -436,7 +436,7 @@ assert len(list(GemminiIsa.operations)) == 30
     for tier in config.tiers:
         if "run" in tier.argv or "probe" in tier.argv:
             families = tier.argv[tier.argv.index("--families") + 1].split(",")
-            assert set(families) <= set(probe.PROGRAMS)
+            assert set(families) <= {*probe.PROGRAMS, "dispatch_region"}
             # A tier of product programs grades the connected case; the model's families are their own tiers.
             assert "matmul_chain" in families or not any(f.startswith("matmul") for f in families)
 

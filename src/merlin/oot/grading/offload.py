@@ -20,7 +20,7 @@ every command skipped. A program that keeps issuing commands (more than
 accelerator and passes. A program that does not return within the time limit fails.
 
 The check applies to RoCC accelerators and to program families whose every output
-depends on a contraction (the probe's families and dispatch forms). It says nothing
+depends on a device computation (the probe's families and dispatch forms). It says nothing
 about whether the numbers are right; ``run`` does.
 """
 
@@ -38,6 +38,7 @@ from merlin.oot.engines import ToolsMissing
 from merlin.oot.grading import forbidden
 from merlin.oot.grading.input import compile_case
 from merlin.oot.grading.probe import (
+    UNWRITTEN,
     Program,
     _jail,
     _run,
@@ -107,7 +108,7 @@ def harness(name: str, params: list[Param], inputs: list, expected: list) -> str
     counts = []
     for p, want in zip([p for p in params if p.output], expected, strict=True):
         arrays.append(_array(p.ctype, f"{p.name}_expected", want))
-        fill = f"{{[0 ... {p.size - 1}] = ({p.ctype})0x5a5a5a5a}}"
+        fill = f"{{[0 ... {p.size - 1}] = ({p.ctype}){UNWRITTEN:#x}}}"
         arrays.append(f"{p.ctype} {p.name}[{p.size}] __attribute__((aligned(64))) = {fill};\n")
         counts.append(COUNT.format(size=p.size, name=p.name))
     return HARNESS.format(name=name, prototype=prototype(params), arrays="\n".join(arrays),

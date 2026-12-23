@@ -6,6 +6,7 @@ from dataclasses import asdict
 from xdsl.rewriter import Rewriter
 
 from merlin.compiler.frontend import ir
+from merlin.compiler.interface import regions
 from merlin.compiler.placement import outlined
 from merlin.compiler.schedule import program
 from merlin.contracts import Design
@@ -21,7 +22,8 @@ class PlacedProgram:
 
     def __init__(self, source: str, design: Design | Sequence[Design], *, dialects=(), schedule: str | None = None):
         self.module = ir.parse(source, dialects=dialects)
-        designs = [design] if isinstance(design, Design) else design
+        designs = [design] if isinstance(design, Design) else list(design)
+        self._designs = {row.name: row for row in designs}
         outlined.verify(self.module, designs)
         self.schedule = (program.build(self.module, verified=True) if schedule is None
                          else program.read(schedule, self.module, verified=True))
@@ -58,8 +60,8 @@ class PlacedProgram:
         for row in rows:
             if row.schedule or row.retained_operand or row.is_tile:
                 raise ValueError("grouped calls do not support specialized layout or residency adapters")
-            if not row.is_elementwise and any(product.operands != (0, 1) or product.bias is not None
-                                              for product in row.projections()):
+            if not (row.is_elementwise or row.is_region) and any(product.operands != (0, 1) or product.bias is not None
+                                                                 for product in row.projections()):
                 raise ValueError("grouped calls require original dense argument layouts and no implicit adaptation")
         bind_group_calls(self.module, ir.entry_function(self.module), [row.call for row in rows], symbol)
         for row in rows:
@@ -69,10 +71,11 @@ class PlacedProgram:
 
     def contracts(self) -> list[dict]:
         """Describe the checked dispatches for a compiler running in a separate sandbox."""
-        return [self._contract(index, dispatch) for index, dispatch in enumerate(self.dispatches)]
+        return [self._contract(index, dispatch, self._designs[dispatch.unit])
+                for index, dispatch in enumerate(self.dispatches)]
 
     @staticmethod
-    def _contract(index, dispatch):
+    def _contract(index, dispatch, design=None):
         row = {"index": index, "function": dispatch.function.sym_name.data, "unit": dispatch.unit,
                "mapping": dispatch.mapping, "sites": dispatch.sites, "schedule": dispatch.schedule,
                "retained_operand": dispatch.retained_operand, "bound_tile": dispatch.is_tile,
@@ -86,6 +89,18 @@ class PlacedProgram:
             }
         elif dispatch.is_elementwise:
             row["elementwise"] = asdict(dispatch.elementwise())
+        elif dispatch.is_region:
+            if design is not None:
+                row["region"] = [{"exit": result.exit, "scale": _scale(result.scale), "relu": result.relu}
+                                 for result in regions.decode(design, dispatch.block)]
         elif not dispatch.is_tile:
             row["projections"] = [asdict(product) for product in dispatch.projections()]
         return row
+
+
+def _scale(scale):
+    """The readout scale, listed per output element only when the elements differ."""
+    if scale is None:
+        return None
+    values = scale.ravel().tolist()
+    return values[0] if len(set(values)) == 1 else values
