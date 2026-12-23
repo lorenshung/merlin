@@ -340,15 +340,20 @@ def _body_op(op, env: dict[int, Any], *, index_of: Callable[[int], np.ndarray] |
         shift = np.left_shift if name == "arith.shli" else np.right_shift
         return shift(a.astype(dtype), s.astype(dtype))
     if name == "arith.cmpi":
-        return _CMPI[_predicate(op)](fl(args[0]), fl(args[1]))
+        predicate, a, b = _predicate(op), fl(args[0]), fl(args[1])
+        if predicate >= 6:
+            source = _elem(op.operands[0].type)
+            a, b = _unsigned(a, source), _unsigned(b, source)
+        return _CMPI[predicate](a, b)
     if name == "arith.cmpf":
         return _cmpf(_predicate(op), args[0], args[1])
     if name == "arith.select":
         return np.where(fl(args[0]).astype(np.bool_), args[1], args[2])
     if name in ("arith.extsi", "arith.trunci", "arith.index_cast"):
-        dtype = _compute_dtype(element)
-        with np.errstate(all="ignore"):
-            return fl(args[0]).astype(np.int64).astype(dtype) if element != "i1" else fl(args[0]).astype(np.bool_)
+        value = fl(args[0]).astype(np.int64)
+        if _elem(op.operands[0].type) == "i1":
+            value = -value
+        return (value & 1 if element == "i1" else value).astype(_compute_dtype(element))
     if name in ("arith.extui", "arith.index_castui"):
         source = _elem(op.operands[0].type)
         return _unsigned(args[0], source).astype(_compute_dtype(element))
