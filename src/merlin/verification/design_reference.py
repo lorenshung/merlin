@@ -1,8 +1,9 @@
-"""Independent integer matrix reference driven by the public design equations."""
+"""Independent integer references driven by the public design equations."""
 
 from __future__ import annotations
 
-from merlin.contracts.numerics.arithmetic import ScalarEvaluator
+from merlin.contracts.numerics.arithmetic import ScalarEvaluator, wrap
+from merlin.contracts.numerics.readout import evaluate
 
 
 def matmul(design, mapping, lhs, rhs):
@@ -31,3 +32,31 @@ def matmul(design, mapping, lhs, rhs):
             output.append(readout(accumulator))
         result.append(output)
     return result
+
+
+def region(design, regions, inputs):
+    """Evaluate decoded regions one term at a time, then read each sum through its declared exit."""
+    import numpy as np
+
+    columns = [value.ravel().tolist() for value in inputs]
+    results = []
+    for item in regions:
+        linear, shape = item.linear, item.result.get_shape()
+        values = linear.constant.tolist()
+        terms = zip(linear.row.tolist(), linear.operand.tolist(), linear.column.tolist(), linear.weight.tolist(), strict=True)
+        if item.exit == "copy":
+            for row, operand, column, _ in terms:
+                values[row] = columns[operand][column]
+            source = inputs[linear.operand[0]] if linear.operand.size else linear.constant
+            results.append(np.array(values, dtype=source.dtype).reshape(shape))
+            continue
+        for row, operand, column, weight in terms:
+            values[row] += weight * columns[operand][column]
+        readout = design.numerics["readouts"][item.exit]
+        bits = {role: design.numerics["formats"][readout[role]]["bits"] for role in ("input", "output")}
+        scales = [None] * linear.rows if item.scale is None else item.scale.tolist()
+        values = [wrap(value, bits["input"], True) for value in values]
+        values = [evaluate(design, item.exit, max(value, 0) if item.relu else value, scale=scale)
+                  for value, scale in zip(values, scales, strict=True)]
+        results.append(np.array(values, dtype=f"int{bits['output']}").reshape(shape))
+    return results
