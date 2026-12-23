@@ -1,9 +1,9 @@
 """Decode a pure tensor body into the weighted sums it computes, and draw bodies of that form.
 
-``decode`` runs a body on symbolic inputs. An element is a sum of input elements plus a constant until a scalar operation
-makes it anything else. The scalar operations from there on are a tail over that sum, admitted only when it equals a
-declared readout on every value the sum can reach. Known values, tails and movement are evaluated with the semantics of
-``verification.reference``. Whatever cannot be shown exact raises ``RegionRefused``.
+``decode`` runs a body on symbolic inputs. An element is a sum of input elements plus a constant until a scalar
+operation makes it anything else. The scalar operations from there on are a tail over that sum, admitted only when it
+equals a declared readout on every value the sum can reach. Known values, tails and movement are evaluated with the
+semantics of ``verification.reference``. Whatever cannot be shown exact raises ``RegionRefused``.
 """
 
 from __future__ import annotations
@@ -34,26 +34,22 @@ from merlin.contracts.numerics.regions import OPAQUE
 from merlin.verification import reference
 
 COPY = "copy"
-MAX_ELEMENTS = 1 << 24  # terms, elements or loop iterations one value may hold
-TAIL_VALUES = 1 << 20  # sums a tail is evaluated on one by one
-DRAWN_POINTS = 1 << 14  # loop iterations of a drawn body, unless one dimension alone needs more
+MAX_ELEMENTS = 1 << 22
+MAX_ENUMERATED_SUMS = 1 << 20
+MAX_DISTINCT_TAILS = 1 << 11
+MAX_DRAWN_ITERATIONS = 1 << 14
 
 _MANTISSA = {Float32Type: 24, Float64Type: 53}
 _CONVERSIONS = {
-    "arith.extsi", "arith.extui", "arith.trunci", "arith.index_cast", "arith.index_castui", "arith.sitofp",
-    "arith.uitofp", "arith.fptosi", "arith.extf", "arith.truncf", "math.roundeven", "math.round", "math.floor",
-    "math.ceil", "math.trunc",
+    "arith.extsi", "arith.trunci", "arith.index_cast", "arith.sitofp", "arith.fptosi", "arith.extf", "arith.truncf",
 }
-_UNSIGNED = {"arith.extui", "arith.index_castui", "arith.uitofp"}
 _PRODUCTS = {"arith.muli", "arith.mulf", "arith.divf"}
-_SUMS = {"arith.addi": 1, "arith.addf": 1, "arith.subi": -1, "arith.subf": -1, "arith.negf": -1}
-# Monotone in the operand that is not constant.
-_MONOTONE = {
-    "arith.extsi", "arith.sitofp", "arith.fptosi", "arith.extf", "arith.truncf", "arith.negf", "arith.addf",
-    "arith.subf", "arith.mulf", "arith.maximumf", "arith.minimumf", "arith.maxnumf", "arith.minnumf", "arith.maxsi",
-    "arith.minsi", "math.roundeven", "math.round", "math.floor", "math.ceil", "math.trunc",
+_SUMS = {"arith.addi": 1, "arith.addf": 1, "arith.subi": -1, "arith.subf": -1}
+_MONOTONE_IN_VARIABLE = {
+    "arith.sitofp", "arith.fptosi", "arith.extf", "arith.truncf", "arith.mulf", "arith.maximumf", "arith.minimumf",
+    "arith.maxsi", "arith.minsi", "math.roundeven",
 }
-_MONOTONE_IN_RANGE = {"arith.addi": np.add, "arith.subi": np.subtract, "arith.trunci": lambda value: value}
+_SEES_SIGN_OF_ZERO = {"arith.bitcast", "math.copysign"}
 _ORDERED = {"arith.cmpi": range(2, 6), "arith.cmpf": (*range(2, 6), *range(9, 13))}
 
 
@@ -79,7 +75,10 @@ class Linear:
 
 @dataclass(frozen=True)
 class Region:
-    """One dispatch result. ``linear.constant`` has the result's own type for a copy and is int64 for a sum."""
+    """One dispatch result. A sum wraps in the accumulator format before its readout.
+
+    ``linear.constant`` has the result's own type for a copy and is int64 for a sum.
+    """
 
     linear: Linear
     result: TensorType
@@ -108,13 +107,17 @@ class _Step:
 
 @dataclass(frozen=True)
 class _Value:
-    """One sum per row, then a tail. ``terms`` has four rows: output row, operand, input column and weight."""
+    """One sum per row, then a tail.
+
+    ``terms`` has four rows: output row, operand, input column and weight. Terms and constant count multiples of
+    2**-shift. ``wraps`` is the accumulator type a sum is modulo, when it is not exact.
+    """
 
     terms: np.ndarray
     constant: np.ndarray
     tail: _Step | None = None
-    shift: int = 0  # terms and constant count multiples of 2**-shift
-    wraps: bool = False  # the sum is exact only modulo the accumulator width
+    shift: int = 0
+    wraps: IntegerType | None = None
 
     @property
     def known(self):
@@ -154,18 +157,14 @@ def _element(typ):
 
 
 def _storage(element):
-    try:
-        return reference.storage_dtype(str(element))
-    except reference.ReferenceError as error:
-        raise RegionRefused("unsupported_type", detail=error) from error
+    return reference.storage_dtype(str(element))
 
 
 def _range(element):
-    """The integers an element type holds exactly, or None."""
+    """The integers an element type holds exactly, or None. A 64-bit type loses one bit to binary64 intervals."""
     if type(element) in _MANTISSA:
         return -(1 << _MANTISSA[type(element)]), 1 << _MANTISSA[type(element)]
     width = 64 if isinstance(element, IndexType) else element.width.data if isinstance(element, IntegerType) else 1
-    # Intervals are binary64, so a 64-bit type gives up one bit.
     return signed_bounds(min(width, 63)) if width > 1 else None
 
 
@@ -200,7 +199,8 @@ def _merge(terms):
 def _join(values, constant):
     """Put the terms of several values into the same rows."""
     terms = _merge(np.concatenate([value.terms for value in values], axis=1))
-    return _Value(terms, constant, None, values[0].shift, any(value.wraps for value in values))
+    return _Value(terms, constant, None, values[0].shift,
+                  next((value.wraps for value in values if value.wraps), None))
 
 
 def _add(left, right):
@@ -238,20 +238,25 @@ def _integers(constant):
     return wide.astype(np.int64) if exact.all() else None
 
 
+def _whole(value):
+    """The value as integer sums over a power of two, or None."""
+    constant, shift = _integers(value.constant), 0
+    if constant is None:
+        constant, shift = _integers(value.constant.astype(np.float64) * 2.0**24), 24
+        if constant is None:
+            return None
+        low = int(np.bitwise_or.reduce(constant))
+        shift -= min(24, (low & -low).bit_length() - 1)
+        constant >>= 24 - shift
+    terms = value.terms * [[1], [1], [1], [1 << shift]]
+    return replace(value, terms=terms, constant=constant, shift=value.shift + shift)
+
+
 def _aligned(values):
     """The values as integer sums over one power of two, or None."""
-    parts = []
-    for value in values:
-        constant, shift = _integers(value.constant), 0
-        if constant is None:
-            constant, shift = _integers(value.constant.astype(np.float64) * 2.0**24), 24
-            if constant is None:
-                return None
-            low = int(np.bitwise_or.reduce(constant))
-            shift -= min(24, (low & -low).bit_length() - 1)
-            constant >>= 24 - shift
-            value = replace(value, terms=value.terms * [[1], [1], [1], [1 << shift]], shift=value.shift + shift)
-        parts.append(replace(value, constant=constant))
+    parts = [_whole(value) for value in values]
+    if any(part is None for part in parts):
+        return None
     shift = max(part.shift for part in parts)
     return [replace(_times(part, 1 << shift - part.shift), shift=shift) if part.shift < shift else part
             for part in parts]
@@ -287,18 +292,18 @@ def _take_tail(tail, rows):
 
 
 def _evaluate(op, args):
-    """One operation under the reference semantics. Poison, and a non-finite result of finite inputs, are refused."""
+    """One operation under the reference semantics.
+
+    Poison and a non-finite result of finite inputs are refused, as are unsigned comparisons of negative values and i1
+    sign extension or truncation, which the reference evaluates differently from MLIR.
+    """
     args = [np.asarray(arg, _storage(_element(value.type))) for arg, value in zip(args, op.operands, strict=True)]
     types = [_element(value.type) for value in (*op.operands, *op.results)]
     if (op.name == "arith.fptosi" and not _within(np.trunc(args[0].astype(np.float64)), _range(types[1]))
-            # The reference compares signed values and widens a true i1 to 1.
             or op.name == "arith.cmpi" and op.predicate.value.data > 5 and min(arg.min() for arg in args) < 0
             or op.name in ("arith.extsi", "arith.trunci") and i1 in types):
         raise RegionRefused("undefined_value", op)
-    try:
-        value = reference.evaluate_op(op, dict(zip(map(id, op.operands), args)))[0]
-    except reference.ReferenceError as error:
-        raise RegionRefused("unsupported_operation", op, error) from error
+    value, = reference.evaluate_op(op, dict(zip(map(id, op.operands), args)))
     if value.dtype.kind not in "iub" and not np.isfinite(value).all() and all(
             arg.dtype.kind in "iub" or np.isfinite(arg).all() for arg in args):
         raise RegionRefused("undefined_value", op)
@@ -314,9 +319,11 @@ def _run(value, sums):
 
 
 def _is_clamp(step):
-    """``select(x < c, c, x)`` and its variants: the larger or the smaller of two values."""
+    """``select(x < c, c, x)`` and its variants: the larger or the smaller of a value and a constant."""
     condition, *chosen = step.args
-    return (isinstance(condition, _Step) and condition.op.predicate.value.data in _ORDERED.get(condition.op.name, ())
+    if not isinstance(condition, _Step) or not any(isinstance(arg, np.ndarray) for arg in chosen):
+        return False
+    return (condition.op.predicate.value.data in _ORDERED.get(condition.op.name, ())
             and {id(arg) for arg in condition.args} == {id(arg) for arg in chosen})
 
 
@@ -330,25 +337,21 @@ def _is_monotone(value, ends):
         varying = [arg for arg in node.args if not isinstance(arg, np.ndarray)]
         if name == "arith.select":
             monotone = _is_clamp(node)
-        elif name in _MONOTONE_IN_RANGE:
-            exact = _MONOTONE_IN_RANGE[name](*(np.asarray(values[id(arg)], np.int64) for arg in node.args))
-            monotone = len(varying) == 1 and np.array_equal(exact, values[id(node)])
+        elif name == "arith.trunci":
+            monotone = np.array_equal(values[id(node)], values[id(node.args[0])])
         else:
-            monotone = len(varying) == 1 and (
-                name in _MONOTONE or name == "arith.divf" and isinstance(node.args[1], np.ndarray))
+            by_constant = name == "arith.divf" and isinstance(node.args[1], np.ndarray)
+            monotone = len(varying) == 1 and (by_constant or name in _MONOTONE_IN_VARIABLE)
         if not monotone:
             return False
     return True
 
 
 def _run_ends(result, low, high):
-    """Both ends of every run of integers on which a monotone ``result`` is constant.
-
-    A monotone readout that agrees with it at the ends of each run agrees on the whole interval.
-    """
+    """Both ends of every run of a monotone ``result``. A monotone readout equal there is equal everywhere."""
     first, last = (int(end) for end in result(np.array([low, high])))
     sign = 1 if first <= last else -1
-    if abs(last - first) >= TAIL_VALUES:
+    if abs(last - first) >= MAX_ENUMERATED_SUMS:
         raise RegionRefused("tail_domain")
     level = np.arange(sign * first + 1, sign * last + 1)
     below, above = np.full(level.size, low), np.full(level.size, high)
@@ -365,7 +368,7 @@ def _gain(tail):
         return 1.0
     gain = _gain(next(arg for arg in reversed(tail.args) if not isinstance(arg, np.ndarray)))
     factor = next((float(arg.item()) for arg in tail.args if isinstance(arg, np.ndarray)), 1.0) or 1.0
-    return {"arith.mulf": gain * factor, "arith.divf": gain / factor, "arith.negf": -gain}.get(tail.op.name, gain)
+    return {"arith.mulf": gain * factor, "arith.divf": gain / factor}.get(tail.op.name, gain)
 
 
 def _narrow(sums, scale, bits, relu):
@@ -424,14 +427,14 @@ class _Decoder:
         if not value.wraps and self.fits(value, element):
             return value
         if element in self.wrapping and not np.isnan(self.interval(value)[0]).any():
-            return replace(value, wraps=True)
+            return replace(value, wraps=element)
         if isinstance(element, (IntegerType, IndexType)):
             raise RegionRefused("may_wrap", op)
         return None
 
     def scalar(self, op, args):
         """Apply one operation row by row."""
-        if len(op.results) != 1 or op.regions:
+        if len(op.results) != 1 or op.regions or op.name in _SEES_SIGN_OF_ZERO:
             raise RegionRefused("unsupported_operation", op)
         if all(arg.known for arg in args):
             return _known(_evaluate(op, [arg.constant for arg in args]))
@@ -441,8 +444,6 @@ class _Decoder:
         base, *others = (arg for arg in args if not arg.known)
         if not all(_same_sum(arg, base) for arg in others):
             raise RegionRefused("not_linear", op)
-        if op.name in ("arith.bitcast", "math.copysign"):  # They see the sign of a zero, which a sum does not keep.
-            raise RegionRefused("unsupported_operation", op)
         return replace(base, tail=_Step(op, tuple(arg.constant if arg.known else arg.tail for arg in args)))
 
     def summed(self, op, args):
@@ -450,9 +451,8 @@ class _Decoder:
         name, element = op.name, _element(op.results[0].type)
         if name in _CONVERSIONS:
             value, = args
-            exact = not value.wraps and self.fits(value, element) and (
-                not value.shift or name in ("arith.extf", "arith.truncf"))
-            return value if exact and not (name in _UNSIGNED and (self.interval(value)[0] < 0).any()) else None
+            whole = not value.shift or name in ("arith.extf", "arith.truncf")
+            return value if whole and not value.wraps and self.fits(value, element) else None
         if name == "arith.select":
             condition, *sides = args
             sides = _alike(sides)
@@ -473,17 +473,15 @@ class _Decoder:
                 if not (np.abs(np.frexp(divisor)[0]) == 0.5).all():
                     return None
                 factor = _known(1 / divisor)
-            value, factor = _aligned([value]), _aligned([factor])
+            value, factor = _whole(value), _whole(factor)
             if value is None or factor is None:
                 return None
-            (value,), (factor,) = value, factor
             product = replace(_times(value, factor.constant), shift=value.shift + factor.shift)
             return self.settle(product, element, op)
         if name not in _SUMS or (args := _aligned(args)) is None:
             return None
-        *first, last = args
-        last = _times(last, _SUMS[name])
-        return self.settle(_add(*first, last) if first else last, element, op)
+        left, right = args
+        return self.settle(_add(left, _times(right, _SUMS[name])), element, op)
 
     def extract(self, op, source, indices):
         if not all(index.known for index in indices):
@@ -576,19 +574,16 @@ class _Decoder:
         points, start = parts
         constant = np.zeros_like(start.constant)
         np.add.at(constant, to, points.constant)
-        total = _add(replace(points, terms=_merge(np.stack((to[points.terms[0]], *points.terms[1:]))), constant=constant),
-                     start)
+        moved = _merge(np.stack((to[points.terms[0]], *points.terms[1:])))
+        total = _add(replace(points, terms=moved, constant=constant), start)
         element = _element(init.type)
         partial = [first + np.bincount(to, side(each, 0), start.constant.size) for first, each, side in
                    zip(self.interval(start), self.interval(points), (np.minimum, np.maximum))]
         if not all(_within(side, _range(element)) for side in partial):
             if isinstance(element, (Float32Type, Float64Type)):
                 raise RegionRefused("inexact_float", op)
-            total = replace(total, wraps=True)
-        total = self.settle(total, element, op)
-        if total is None:
-            raise RegionRefused("inexact_float", op)
-        return total
+            total = replace(total, wraps=element)
+        return self.settle(total, element, op)
 
     def widened(self, value, points, op):
         """A scalar from outside a loop nest, at every point."""
@@ -606,10 +601,7 @@ class _Decoder:
         starts = np.cumsum([0, *(part.constant.size for part in parts)])
         env = {id(value): np.arange(start, end).reshape(_shape(value.type))
                for value, start, end in zip(op.operands, starts, starts[1:])}
-        try:
-            at = np.arange(starts[-1]) if op.name == "tensor.from_elements" else reference.evaluate_op(op, env)[0].ravel()
-        except reference.ReferenceError as error:
-            raise RegionRefused("unsupported_operation", op, error) from error
+        at = reference.evaluate_op(op, env)[0].ravel()
         first, last = np.searchsorted(starts, (at.min(), at.max()), side="right") - 1
         if first == last:
             return _take(parts[first], at - starts[first])
@@ -626,7 +618,7 @@ class _Decoder:
         args = [self.env[value] for value in op.operands]
         if op.name in ("tensor.empty", "arith.constant"):
             return [self.constant(op, sizes[-1])]
-        if op.name in ("tensor.collapse_shape", "tensor.expand_shape", "tensor.cast"):
+        if op.name in ("tensor.collapse_shape", "tensor.expand_shape"):
             return args
         if op.name == "tensor.splat":
             return [self.widened(op.operands[0], sizes[-1], op)]
@@ -646,8 +638,7 @@ class _Decoder:
             raise RegionRefused("not_integer", getattr(value.tail, "op", None))
         unit = np.ones(rows, np.int64)
         if value.wraps:
-            element, = self.wrapping
-            low, high = (np.full(rows, bound) for bound in _range(element))
+            low, high = (np.full(rows, bound) for bound in _range(value.wraps))
         elif value.terms.size:
             start = np.flatnonzero(np.diff(value.terms[0], prepend=-1))
             row = value.terms[0, start]
@@ -658,9 +649,11 @@ class _Decoder:
                 part = np.unique(part, return_inverse=True)[1]
                 group = np.unique(group * (part.max() + 1) + part, return_inverse=True)[1]
         order = np.argsort(group, kind="stable")
+        if group.max() >= MAX_DISTINCT_TAILS:
+            raise RegionRefused("oversize", getattr(value.tail, "op", None))
         groups = np.split(order, np.flatnonzero(np.diff(group[order])) + 1)
         return [self.case(value, at, int(unit[at[0]]), int(low[at].min()), int(high[at].max()),
-                          min(TAIL_VALUES, MAX_ELEMENTS // len(groups))) for at in groups]
+                          min(MAX_ENUMERATED_SUMS, MAX_ELEMENTS // len(groups))) for at in groups]
 
     @staticmethod
     def case(value, rows, unit, low, high, budget):
@@ -702,7 +695,8 @@ class _Decoder:
             constant = _integers(value.constant)
             if not readout["steps"]:
                 if value.tail is None:
-                    return Region(Linear(constant.size, row, operand, column, weight, constant), result, name, None, False)
+                    linear = Linear(constant.size, row, operand, column, weight, constant)
+                    return Region(linear, result, name, None, False)
             else:
                 cases = cases or self.cases(value)
                 for relu in (False, True)[:1 + ("relu_after_narrow" in binding)]:
@@ -729,15 +723,23 @@ class _Decoder:
 
 def decode(design, block):
     """The regions a pure tensor body computes, one per result. Raises ``RegionRefused``."""
-    decoder = _Decoder(design, block)
-    for op in block.ops:
-        if op is not block.last_op:
-            decoder.env.update(zip(op.results, decoder.run(op), strict=True))
-    return tuple(decoder.region(decoder.env[value], value.type) for value in block.last_op.operands)
+    op = None
+    try:
+        decoder = _Decoder(design, block)
+        for op in block.ops:
+            if op is not block.last_op:
+                decoder.env.update(zip(op.results, decoder.run(op), strict=True))
+        return tuple(decoder.region(decoder.env[value], value.type) for value in block.last_op.operands)
+    except reference.ReferenceError as error:
+        raise RegionRefused("unsupported_operation", op, error) from error
 
 
 def check(design, name, regions, input_types):
-    """Raise ``RegionRefused`` unless the declared row admits every region."""
+    """Raise ``RegionRefused`` unless the declared row admits every region.
+
+    A sum is bounded only by its result format. A path through the mesh also has to keep each partial sum in the
+    design's ``partial_sum`` format. Splitting a sum into panels that do is the target compiler's work.
+    """
     row = design.software.get("region_mappings", {}).get(name)
     if row is None:
         raise RegionRefused("undeclared_mapping", detail=name)
@@ -841,8 +843,8 @@ def _read(b, source, access, dims, index):
 
 def _scaled(block, result, scale, bits, relu):
     """Append the declared scaled readout with one binary32 scale, or one per output."""
-    gains = arith.ConstantOp(DenseIntOrFPElementsAttr.from_list(
-        TensorType(f32, _shape(result.type)), np.broadcast_to(np.asarray(scale, np.float32).ravel(), _size(result.type)).tolist()))
+    scales = np.broadcast_to(np.asarray(scale, np.float32).ravel(), _size(result.type)).tolist()
+    gains = arith.ConstantOp(DenseIntOrFPElementsAttr.from_list(TensorType(f32, _shape(result.type)), scales))
     block.add_op(gains)
 
     def compute(body):
@@ -861,36 +863,52 @@ def _scaled(block, result, scale, bits, relu):
 def draw(design, name, exit, rng, max_dim):
     """A random body whose first legal row is ``name``, with this exit and one result dimension of ``max_dim``.
 
-    The record gives its result and tap sizes and its input count.
+    The record gives its result and tap sizes and its input count. A copy is sometimes a fill, which has no inputs and
+    records no count.
     """
     row = design.software["region_mappings"][name]
     copied = exit == COPY
     for _ in range(1000):
         loops = [max_dim]
         for _ in range(rng.randrange(4)):
-            loops.append(rng.randint(1, max(1, min(max_dim, DRAWN_POINTS // math.prod(loops)))))
+            loops.append(rng.randint(1, max(1, min(max_dim, MAX_DRAWN_ITERATIONS // math.prod(loops)))))
         summed = 0 if copied else rng.randrange(min(3, len(loops)))
         taps, shape = loops[1:summed + 1], loops[:1] + loops[summed + 1:]
         rng.shuffle(shape)
         shared = rng.choice((i8, i32, f32))
+        filled = copied and rng.random() < 1 / 8
         accesses, types = [], []
-        for operand in range(rng.randint(1, 3)):
+        for operand in range(0 if filled else rng.randint(1, 3)):
             access, extents = _drawn_access(rng, operand, shape, taps, rng.randint(*row["weights"]) or 1)
             accesses.append(access)
-            types.append(TensorType(shared if copied else IntegerType(_bits(design, rng.choice(row["inputs"]))), extents))
-        options = {"constant": rng.choice((0, rng.randint(-128, 89))), "exit": exit}  # A 0x5a byte marks unwritten output.
+            element = shared if copied else IntegerType(_bits(design, rng.choice(row["inputs"])))
+            types.append(TensorType(element, extents))
+        options = {"constant": rng.choice((0, rng.randint(-128, 127))), "exit": exit}
         if not copied and design.numerics["readouts"][exit]["steps"]:
             options |= _drawn_readout(design, name, exit, rng, shape, taps, accesses, types)
-        block = emit(design, shape, taps, accesses, types, **options)
+        block = _drawn_fill(rng, shape, shared) if filled else emit(design, shape, taps, accesses, types, **options)
         try:
             regions = decode(design, block)
         except RegionRefused:
             continue
-        if (regions[0].exit == exit and regions[0].linear.row.size
+        if (regions[0].exit == exit and (filled or regions[0].linear.row.size)
                 and next(iter(matches(design, regions, types)), None) == name):
             record = {f"d{i}": size for i, size in enumerate(shape)} | {f"tap{i}": size for i, size in enumerate(taps)}
-            return block, record | {"inputs": len(types)}
+            return block, record if filled else record | {"inputs": len(types)}
     raise RegionRefused("no_legal_draw", detail=f"{name} {exit}")
+
+
+def _drawn_fill(rng, shape, element):
+    """One random constant of ``element`` in every output."""
+    if element == f32:
+        value = FloatAttr(float(np.float32(rng.uniform(-128, 128))), f32)
+    else:
+        value = IntegerAttr(rng.randint(*signed_bounds(element.width.data)), element)
+    block = Block()
+    outer = Scalar(block)
+    fill = outer.emit(arith.ConstantOp, value)
+    block.add_op(func.ReturnOp(outer.emit(tensor.SplatOp, fill, [], TensorType(element, shape))))
+    return block
 
 
 def _drawn_access(rng, operand, shape, taps, weight):
