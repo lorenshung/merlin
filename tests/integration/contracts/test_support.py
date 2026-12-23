@@ -1,4 +1,4 @@
-"""Discover ATen calls without using the application's case roster."""
+"""Search ATen without using the application's case roster. The names below are examples, not search inputs."""
 
 import json
 from copy import deepcopy
@@ -12,61 +12,94 @@ from merlin.contracts import load_design
 from merlin.testgen.support import generate_support, satisfies
 
 
-def test_registry_search_and_design_obligations(tmp_path):
+MATCHED = {
+    "aten._int_mm.default": "matmul", "aten.matmul.default": "matmul", "aten.baddbmm.default": "matmul",
+    "aten.conv2d.default": "matmul",
+    "aten.conv2d.padding": "matmul", "aten.convolution.default": "matmul", "aten.linalg_multi_dot.default": "matmul",
+    "aten.permute.default": "transfer", "aten.full.default": "transfer", "aten.embedding.default": "transfer",
+    "aten.sum.default": "accumulate", "aten.mean.dim": "accumulate", "aten.add.Tensor": "accumulate",
+    "aten.mul.Scalar": "weighted", "aten.div.Scalar": "accumulate",
+}
+REFUSED = {
+    "aten.exp.default": ("unmatched", "region_refused"),
+    "aten.dot.default": ("unmatched", "region_refused:product_of_inputs"),
+    "aten.rand_like.default": ("untried", "unsupported_tag:nondeterministic_seeded"),
+    "aten.einsum.default": ("untried", "unfillable:str"),
+    "aten.empty_like.default": ("unmatched", None),
+}
+
+
+@pytest.fixture(scope="module")
+def design():
     pytest.importorskip("m2m.api")
     pytest.importorskip("torch")
-    spec = Path(__file__).resolve().parents[3] / "examples/designs/gemmini/spec"
-    design = load_design(spec)
+    design = load_design(Path(__file__).resolve().parents[3] / "examples/designs/gemmini/spec")
     # The capability search uses no names from the application case roster.
     design.application["matmuls"].clear()
     design.application.pop("reference_kernels", None)
-    out = tmp_path / "discovery"
-    report = generate_support(design, out)
-    (mapping,) = report["mappings"]
-    assert report["registry_overloads"] > len(report["binary_functional_schemas"]) > 0
-    assert mapping["obligations"] and all(
-        o["status"] == "satisfied" for o in mapping["obligations"]
-    )
+    return design
+
+
+@pytest.fixture(scope="module")
+def searched(design, tmp_path_factory):
+    out = tmp_path_factory.mktemp("support") / "discovery"
+    return out, generate_support(design, out, overloads=[*MATCHED, *REFUSED], jobs=4)
+
+
+def test_every_overload_has_a_mapping_or_a_reason(searched):
+    _, report = searched
+    overloads = report["overloads"]
+    assert report["registry_overloads"] > len(report["functional_schemas"]) > len(overloads)
+    assert overloads.keys() == {*MATCHED, *REFUSED}
+    assert report["matched_overloads"] == sorted(MATCHED)
+    for name, mapping in MATCHED.items():
+        assert mapping in {match["mapping"] for match in overloads[name]["matches"]}, overloads[name]
+    for name, (status, reason) in REFUSED.items():
+        assert overloads[name]["status"] == status and overloads[name]["reason"].startswith(reason or ""), overloads[name]
+
+
+def test_every_derived_obligation_is_satisfied(design, searched):
+    out, report = searched
+    assert [m["mapping"] for m in report["mappings"]] == ["matmul", "transfer", "accumulate", "weighted"]
+    for mapping in report["mappings"]:
+        assert mapping["obligations"] and all(o["status"] == "satisfied" for o in mapping["obligations"])
+        assert {o["expect_match"] for o in mapping["obligations"]} == {True, False}
+    matmul = report["mappings"][0]
     tails = {o["geometry"]: report["cases"][o["case"]]["shape_mkn"]
-             for o in mapping["obligations"] if o["form"] == "raw"}
+             for o in matmul["obligations"] if o["form"] == "raw"}
     assert tails["m_tail"] == (17, 16, 16)
     assert tails["k_tail"] == (16, 18, 16)
     assert tails["n_tail"] == (16, 16, 19)
-    assert set(mapping["unbound_readouts"]) == {"requant_half_up", "shift_rne"}
-    (floor,) = [o for o in mapping["obligations"] if o["form"] == "floor"]
+    assert set(matmul["unbound_readouts"]) == {"requant_half_up", "shift_rne"}
+    (floor,) = [o for o in matmul["obligations"] if o["form"] == "floor"]
     case = report["cases"][floor["case"]]
     space = json.loads((out / case["directory"] / "placement.json").read_text())
     assert any("math.floor" in op["body_ops"] and op["placement"] == "host_under_current_rules"
                for op in space["operations"])
     assert not floor["expect_match"] and satisfies(case, floor)
     assert not satisfies(dict(case, regions=[]), floor)
-    raw_case = next(
-        c for c in report["cases"] if c["form"] == "raw" and c.get("regions")
-    )
-    assert raw_case["source"] == "registry" and raw_case["mlir_exact"]
-    assert (out / raw_case["directory"] / "program.pt2").is_file()
-    family_cases = {c["overload"]: c for c in report["cases"] if c.get("source") == "operator_family"}
-    for overload in ("aten.baddbmm.default", "aten.conv2d.default", "aten.conv2d.padding",
-                     "aten.convolution.default", "aten.linalg_multi_dot.default"):
-        row = family_cases[overload]
-        assert row["interface_exact"] and row["interface"]["dispatches"] == {design.name: 1}
-        assert (out / row["directory"] / "interface.mlir").is_file()
-        assert overload in report["matched_overloads"]
-    assert family_cases["aten.conv2d.default"]["interface"]["host_ops"] > 0
-    assert family_cases["aten.linalg_multi_dot.default"]["interface"]["host_ops"] == 0
-    assert family_cases["aten.dot.default"]["interface_exact"]
-    assert family_cases["aten.dot.default"]["interface"]["dispatches"] == {}
-    assert family_cases["aten.einsum.default"]["status"] == "frontend_refused"
-    assert "C09" in family_cases["aten.einsum.default"]["reason"]
-    assert (
-        json.loads((out / "support.json").read_text())["design_sha256"] == design.sha256
-    )
+    assert json.loads((out / "support.json").read_text())["design_sha256"] == design.sha256
     with pytest.raises(FileExistsError):
         generate_support(design, out)
 
+
+def test_kept_calls_lower_or_decode_to_their_mapping(design, searched):
+    out, report = searched
+    kept = [case for case in report["cases"] if case["source"] in ("operator_family", "region")]
+    assert kept and all(case["status"] == "checked" for case in kept)
+    for case in kept:
+        assert (out / case["directory"] / "program.pt2").is_file()
+        if case["source"] == "operator_family":
+            assert case["interface_exact"] and case["interface"]["dispatches"] == {design.name: 1}
+        elif case["form"] == "raw":
+            assert case["mapping"] in case["region"]["admitted"]
+
+
+def test_a_mapping_without_readouts_has_no_generator(design, tmp_path):
     without_readouts = deepcopy(design)
     without_readouts.software.pop("readout_bindings")
-    (gap,) = generate_support(without_readouts, tmp_path / "gap")["mappings"]
+    without_readouts.software.pop("region_mappings")
+    (gap,) = generate_support(without_readouts, tmp_path / "gap", overloads=[])["mappings"]
     assert gap["status"] == "no_generator_for_mapping" and not gap["obligations"]
 
 

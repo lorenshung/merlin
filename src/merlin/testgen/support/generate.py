@@ -6,16 +6,27 @@ import hashlib
 import json
 import shutil
 import tempfile
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
 from xdsl.utils.exceptions import VerifyException
 
 from merlin.compiler.discovery.space import analyze_dispatch
+from merlin.compiler.frontend import ir
 from merlin.contracts.numerics.arithmetic import bounded_signed_dot, signed_bounds
 from merlin.contracts.numerics.readout import SCALED, equivalent_round_clamp_orders, evaluate
 from merlin.verification import reference
 from merlin.verification.design_reference import matmul
+from merlin.verification.design_reference import region as region_reference
+from merlin.testgen.support.search import classify_region, exact as _exact, inputs as _probe_inputs, probe_types, search
+
+PER_GROUP = 2
+STAGES = [
+    "unsupported_tag", "unfillable", "meta_refused", "result_not_dense", "worker_lost", "eager_refused",
+    "nonfinite_result", "result_type", "export_refused", "frontend_opaque", "discovery_refused", "region_refused",
+    "mlir_execution_refused", "mlir_numerical_mismatch", "reference_numerical_mismatch",
+]
 
 
 def _write(path, obj):
@@ -75,13 +86,6 @@ def _expected(design, mapping, exit_name, form, args):
     narrow = [evaluate(design, exit_name, int(x), scale=0.5) for x in acc.flat]
     result = np.array(narrow, dtype=np.int8).reshape(acc.shape)
     return [raw, result] if form == "live_raw" else [result]
-
-
-def _exact(actual, expected):
-    return len(actual) == len(expected) and all(
-        a.dtype == b.dtype and np.array_equal(a, b)
-        for a, b in zip(actual, expected, strict=True)
-    )
 
 
 def _probe(root, design, mapping, op, widened, shape, batched, form, exit_name, index):
@@ -158,6 +162,11 @@ def capture_operator(root, design, row, model, args, arrays, index, *, expected=
         report = space["candidates"]
         interface = None
         refusal = None
+        if row.get("source") == "region":
+            stage = "region"
+            regions, row["region"] = classify_region(design, converted.module)
+            if regions is not None and not _exact(region_reference(design, regions, arrays), wanted):
+                return dict(row, status="reference_numerical_mismatch")
         if row.get("source") == "operator_family":
             from merlin.compiler.frontend import FrontendRefusal
 
@@ -243,28 +252,39 @@ def _family_interface(root, design, converted, wanted, index):
     return result
 
 
-def _operator_families(root, design, mapping, exit_name, tile, inventory, rows):
-    """Probe functional contraction signatures outside the two-matrix screen."""
+def _witness(root, design, call, compute, mapping, exit_name, rows, *, source, rounding=None):
+    """Export one call that the search found and record it as a case."""
     import torch
 
-    from merlin.testgen.support.registry import contraction_calls
+    from merlin.testgen.support.registry import Program
 
-    rng = np.random.default_rng(42)
-    probes = {}
-    for op, (shapes, call) in contraction_calls(inventory, tile).items():
-        if op.startswith("aten.conv") and not bounded_signed_dot(design, mapping, int(np.prod(shapes[1][1:]))):
-            continue
-        arrays = tuple(rng.integers(-3, 4, size=shape, dtype=np.int8) for shape in shapes)
-        args = tuple(torch.from_numpy(a.copy()) for a in arrays)
-        row = {
-            "overload": op, "form": "raw", "mapping": mapping, "exit": exit_name,
-            "source": "operator_family", "widened": True,
-            "batched": op in {"aten.baddbmm.default", "aten.addbmm.default"},
-            "input_shapes": [list(a.shape) for a in arrays], "device_execution": "unverified",
-        }
-        probes[op] = len(rows)
-        rows.append(capture_operator(root, design, row, call, args, arrays, len(rows)))
-    return probes
+    narrow, wide = probe_types(design)
+    model = Program(call, getattr(torch, f"int{narrow}"), compute, *([rounding] if rounding else []))
+    arrays = _probe_inputs(call, narrow)
+    row = {
+        "overload": call.overload, "call": str(call), "form": rounding.__name__ if rounding else "raw",
+        "mapping": mapping, "exit": exit_name, "source": source, "widened": compute == getattr(torch, f"int{wide}"),
+        "quantized": compute.is_floating_point, "batched": any(a.ndim > 2 for a in arrays),
+        "input_shapes": [list(a.shape) for a in arrays], "device_execution": "unverified",
+    }
+    rows.append(capture_operator(root, design, row, model, tuple(torch.from_numpy(a.copy()) for a in arrays),
+                                 arrays, len(rows)))
+    return len(rows) - 1
+
+
+def _witnesses(root, design, outcomes, rows):
+    """Keep a few overloads for each way that the search reached a mapping."""
+    groups = defaultdict(dict)
+    for overload, outcome in outcomes.items():
+        for call, compute, record in outcome["witnesses"]:
+            key = (record["mapping"], record["exit"], record["inputs"], tuple(record.get("ranks", ())),
+                   tuple(min(n, 2) for n in record.get("terms", ())),
+                   tuple(max(-2, min(w, 2)) for w in record.get("weights", ())), record.get("relu", False))
+            groups[key].setdefault(overload, (call, compute, record))
+    for _, found in sorted(groups.items()):
+        for call, compute, record in list(found.values())[:PER_GROUP]:
+            _witness(root, design, call, compute, record["mapping"], record["exit"], rows,
+                     source="region" if "terms" in record else "operator_family")
 
 
 def _obligations(design, mapping, raw, bindings):
@@ -333,7 +353,7 @@ def _region_matches(row, form, exit_name):
     return False
 
 
-def _mapping(root, design, name, inventory, operators, rows):
+def _mapping(root, design, name, outcomes, rows):
     spec = design.software["mappings"][name]
     bindings = design.software.get("readout_bindings", {}).get(name, {})
     paths = design.numerics.get("readouts", {})
@@ -350,7 +370,9 @@ def _mapping(root, design, name, inventory, operators, rows):
     if not raw_exits or not bounded_signed_dot(design, name, spec["tile"][2]):
         return dict(result, status="no_generator_for_mapping")
     raw = raw_exits[0]
-    from merlin.testgen.support.registry import screen
+    import torch
+
+    from merlin.testgen.support.registry import matrix_calls
 
     m, n, k = spec["tile"]
     tile = (m, k, n)
@@ -360,14 +382,16 @@ def _mapping(root, design, name, inventory, operators, rows):
     if max(tail) > 128 or not bounded_signed_dot(design, name, tail[1]):
         return dict(result, status="outside_probe_bounds")
     winners = {}
+    reached = [overload for overload, outcome in outcomes.items()
+               if any(record["mapping"] == name for _, _, record in outcome["witnesses"])]
     for batched in (False, True):
         for widened in (False, True):
-            candidates, outcomes = screen(operators, tail, batched, widened)
+            candidates, refusals = matrix_calls(reached, tail, batched, torch.int32 if widened else torch.int8, torch.int32)
             result["screens"].append(
                 {
                     "batched": batched,
                     "widened": widened,
-                    "outcomes": outcomes,
+                    "refusals": refusals,
                     "candidates": [str(op) for op in candidates],
                 }
             )
@@ -422,11 +446,72 @@ def _mapping(root, design, name, inventory, operators, rows):
         row = rows[index]
         ok = satisfies(row, item)
         item.update(case=index, status="satisfied" if ok else "unmet")
-    result["operator_family_cases"] = _operator_families(root, design, name, raw, tail, inventory, rows)
     return dict(result, status="probed")
 
 
+def _region(root, design, name, outcomes, rows):
+    """Emit the programs at the row's own bounds, and require a refusal when a found call rounds another way."""
+    import torch
+
+    from merlin.testgen.support.region_rows import region_obligations
+
+    found = [(call, compute, record) for outcome in outcomes.values() for call, compute, record in outcome["witnesses"]
+             if name in record.get("admitted", ())]
+    result = {"mapping": name, "witnesses": sorted({call.overload for call, _, _ in found}), "obligations": []}
+
+    def oblige(index, form, exit_name, geometry, expected):
+        item = {"form": form, "mapping": name, "exit": exit_name, "geometry": geometry, "expect_match": expected,
+                "sources": [f"sw.region_mappings.{name}", f"sw.readout_bindings.{name}"], "case": index}
+        result["obligations"].append(dict(item, status="satisfied" if satisfies(rows[index], item) else "unmet"))
+
+    for item in region_obligations(design, name):
+        rows.append(_emitted(root, design, name, item, len(rows)))
+        oblige(len(rows) - 1, item.form, item.exit, item.geometry, item.expect_match)
+    fractional = next(((call, compute, record["exit"]) for call, compute, record in found
+                       if compute.is_floating_point and any(not s.is_integer() for s in record["scales"])), None)
+    if fractional:
+        call, compute, exit_name = fractional
+        index = _witness(root, design, call, compute, name, exit_name, rows, source="region", rounding=torch.floor)
+        oblige(index, "floor", exit_name, "tail", False)
+    return dict(result, status="probed")
+
+
+def _emitted(root, design, name, item, index):
+    """Store one derived program with inputs and the results of the reference interpreter."""
+    from xdsl.dialects.builtin import ModuleOp
+    from xdsl.dialects.func import FuncOp
+    from xdsl.ir import Region
+
+    block = item.block
+    signature = [arg.type for arg in block.args], [value.type for value in block.last_op.operands]
+    module = ModuleOp([FuncOp("forward", signature, Region(block))])
+    module.verify()
+    rng = np.random.default_rng(index)
+    arrays = []
+    for typ in signature[0]:
+        bits = typ.element_type.width.data
+        low, high = signed_bounds(bits)
+        arrays.append(rng.integers(low, high, size=typ.get_shape(), dtype=f"int{bits}", endpoint=True))
+    outputs = reference.evaluate(module, arrays)
+    row = {"form": item.form, "mapping": name, "exit": item.exit, "source": "emitted",
+           "expect_match": item.expect_match, "device_execution": "unverified"}
+    regions, row["region"] = classify_region(design, module)
+    if regions is not None and not _exact(region_reference(design, regions, arrays), outputs):
+        return dict(row, status="reference_numerical_mismatch")
+    folder = root / "tests" / f"case-{index:03d}"
+    folder.mkdir(parents=True)
+    (folder / "program.mlir").write_text(ir.print_generic(module))
+    np.savez(folder / "tensors.npz", **{f"arg{i}": v for i, v in enumerate(arrays)},
+             **{f"out{i}": v for i, v in enumerate(outputs)})
+    return dict(row, status="emitted", directory=str(folder.relative_to(root)), arguments=len(arrays),
+                outputs=len(outputs))
+
+
 def satisfies(row, obligation):
+    if "region" in row:
+        record = row["region"]
+        admitted = obligation["mapping"] in record["admitted"] and record["exit"] == obligation["exit"]
+        return row["status"] in ("checked", "emitted") and admitted == obligation["expect_match"]
     actual = _region_matches(row, obligation["form"], obligation["exit"])
     raw_count = sum(
         r["exit"] == obligation["raw_exit"] and not r["parameters"].get("retain")
@@ -460,47 +545,41 @@ def _observations(design, bundles, root):
 
 
 def _index(report):
+    status = Counter(row["status"] for row in report["overloads"].values())
     lines = [
         "# Design-derived PyTorch support",
         "",
         (
             f"PyTorch {report['torch']} exposed {report['registry_overloads']} ATen overloads. "
-            f"{len(report['binary_functional_schemas'])} schemas met the functional two-input signature."
+            f"{len(report['functional_schemas'])} only return tensors. "
+            f"The search matched {status['matched']} of the {sum(status.values())} it covered."
         ),
         "",
         report["domain"] + ".",
         "",
         (
-            "[Registry](registry.json) · [Detailed outcomes and operand signatures](support.json) · "
-            "[Generated pytest suite](tests/test_support.py)"
+            "[Registry](registry.json) · [Every overload with its calls or its reasons, cases and obligations]"
+            "(support.json) · [Generated pytest suite](tests/test_support.py)"
         ),
         "",
         (
-            "A matched region carries the call's exported provenance. For binary probes the CPU output "
-            "and interpreted MLIR must equal the independent design reference. "
-            "Family-specific calls use CPU PyTorch as the golden and also check the lowered interface. "
-            "Device execution is unverified. Open a case’s `candidates.json` and inspect the region’s "
-            "`derivation` for the scalar equations, reduction bounds, and any scaled readout identity."
+            "A match means that the imported call decodes to a declared region or matrix mapping. "
+            "PyTorch on the CPU, the interpreted MLIR and the design reference return equal results for it. "
+            "The cases below keep a few overloads for each way of reaching a mapping. "
+            "Device execution is unverified."
         ),
         "",
-        "| Mapping | Overload | Batch | Widen inputs | Sample evidence |",
-        "| --- | --- | --- | --- | --- |",
+        "| Mapping | Exit | Call | Evidence |",
+        "| --- | --- | --- | --- |",
     ]
     for row in report["cases"]:
-        if row.get("source") not in {"registry", "operator_family"}:
+        if row["source"] not in {"registry", "operator_family", "region"}:
             continue
-        evidence = row["status"]
-        if evidence == "checked":
-            evidence = (
-                "matched region"
-                if _region_matches(row, "raw", row["exit"])
-                else "exact outputs, no region"
-            )
-        if "directory" in row:
-            evidence = f"[{evidence}]({row['directory']}/)"
-        lines.append(
-            f"| {row['mapping']} | `{row['overload']}` | {row['batched']} | {row['widened']} | {evidence} |"
-        )
+        evidence = f"[{row['status']}]({row['directory']}/)" if "directory" in row else row["status"]
+        lines.append(f"| {row['mapping']} | {row['exit']} | `{row.get('call', row['overload'])}` | {evidence} |")
+    lines += ["", "| Reason an overload has no match | Overloads |", "| --- | --- |"]
+    reasons = Counter(row["reason"].split(":")[0] for row in report["overloads"].values() if "reason" in row)
+    lines += [f"| {reason} | {count} |" for reason, count in reasons.most_common()]
     for mapping in report["mappings"]:
         lines += [
             "",
@@ -508,32 +587,20 @@ def _index(report):
             "",
             f"Mapping status: {mapping['status']}.",
             "",
-            "| Geometry | Test | Exit | Expect region | Outcome |",
+            "| Geometry | Test | Exit | Expect match | Outcome |",
             "| --- | --- | --- | --- | --- |",
         ]
         for item in mapping["obligations"]:
             outcome = item["status"]
-            if "case" in item and (
-                folder := report["cases"][item["case"]].get("directory")
-            ):
-                outcome = f"[{outcome}]({folder}/placement.json)"
+            if "case" in item and (folder := report["cases"][item["case"]].get("directory")):
+                outcome = f"[{outcome}]({folder}/)"
             lines.append(
                 f"| {item['geometry']} | {item['form']} | {item['exit']} | {item['expect_match']} | {outcome} |"
             )
-        lines.extend(
-            [
-                "",
-                "Numerical exits without a hardware binding: "
-                + ", ".join(mapping["unbound_readouts"])
-                if mapping["unbound_readouts"]
-                else "",
-            ]
-        )
-        if mapping["unmodeled_bound_readouts"]:
-            lines.append(
-                "Bound exits requiring a witness generator: "
-                + ", ".join(mapping["unmodeled_bound_readouts"])
-            )
+        for title, key in (("Numerical exits without a hardware binding", "unbound_readouts"),
+                           ("Bound exits requiring a witness generator", "unmodeled_bound_readouts")):
+            if mapping.get(key):
+                lines += ["", f"{title}: {', '.join(mapping[key])}"]
     if "observations" in report:
         lines += [
             "",
@@ -542,10 +609,23 @@ def _index(report):
     return "\n".join(lines) + "\n"
 
 
-def generate_support(design, out, bundles=()):
+def _outcome(outcome):
+    """One overload's matches, or the reason from the furthest stage that any of its calls reached."""
+    if outcome["witnesses"]:
+        return {"status": "matched", "matches": [
+            {"call": str(call), "found_from": call.source, "computed_in": str(compute), **record}
+            for call, compute, record in outcome["witnesses"]]}
+    reasons = dict(sorted(outcome["reasons"].items()))
+    furthest = max(reasons, key=lambda reason: STAGES.index(reason.split(":")[0]))
+    tried = STAGES.index(furthest.split(":")[0]) >= STAGES.index("eager_refused")
+    return {"status": "unmatched" if tried else "untried", "reason": furthest, "reasons": reasons}
+
+
+def generate_support(design, out, bundles=(), *, overloads=None, jobs=None):
+    """Search the installed registry, or only ``overloads``, and derive every mapping's obligations."""
     import torch
 
-    from merlin.testgen.support.registry import binary_schemas
+    from merlin.testgen.support.registry import functional_schemas
 
     out = Path(out)
     if out.exists() or out.is_symlink():
@@ -554,26 +634,27 @@ def generate_support(design, out, bundles=()):
     with tempfile.TemporaryDirectory(dir=out.parent) as scratch:
         root = Path(scratch) / "report"
         (root / "tests").mkdir(parents=True)
-        inventory, operators = binary_schemas()
+        inventory, functional, excluded = functional_schemas()
         _write(root / "registry.json", inventory)
+        outcomes = search(design, functional if overloads is None else overloads, jobs=jobs)
         rows = []
-        mappings = [
-            _mapping(root, design, name, inventory, operators, rows)
-            for name in design.software["mappings"]
-        ]
+        _witnesses(root, design, outcomes, rows)
+        mappings = [_mapping(root, design, name, outcomes, rows) for name in design.software["mappings"]]
+        mappings += [_region(root, design, name, outcomes, rows)
+                     for name in design.software.get("region_mappings", ())]
+        found = {overload: _outcome(outcome) for overload, outcome in outcomes.items()}
+        if overloads is None:
+            found |= {overload: {"status": "untried", "reason": reason} for overload, reason in excluded.items()}
         report = {
             "schema": "merlin.design_support",
             "design_sha256": design.sha256,
             "torch": str(torch.__version__),
             "registry_overloads": len(inventory),
-            "binary_functional_schemas": [str(op) for op in operators],
-            "matched_overloads": sorted({row["overload"] for row in rows
-                                         if row.get("source") in {"registry", "operator_family"}
-                                         and row["status"] == "checked"
-                                         and _region_matches(row, "raw", row["exit"])}),
-            "domain": "CPU strided signed i8 inputs, direct or widened to i32. The binary screen "
-            "uses two tensors and default options, with an i32 matrix or batched result. Family "
-            "probes use the shapes and options required by each operator",
+            "functional_schemas": functional,
+            "matched_overloads": sorted(o for o, row in found.items() if row["status"] == "matched"),
+            "domain": "Inputs use the narrowest signed integer that a local memory holds. Each call runs on them "
+            "directly, widened to the accumulator format, and in binary32 with a rounded and saturated result",
+            "overloads": dict(sorted(found.items())),
             "mappings": mappings,
             "cases": rows,
         }
