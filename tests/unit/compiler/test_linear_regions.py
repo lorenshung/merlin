@@ -1,6 +1,3 @@
-"""Linear regions leave the host only for a compiler that declares them, and never at a contraction's expense."""
-
-import random
 from dataclasses import replace
 from pathlib import Path
 

@@ -248,7 +248,6 @@ def _argument_index(value: Any) -> int | None:
 
 
 def _kind(region):
-    """The placement kind of a region whose own body is outlined, or None for contractions."""
     return "elementwise" if "elementwise" in region["parameters"] else region.get("kind")
 
 
