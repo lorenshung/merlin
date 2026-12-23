@@ -42,7 +42,6 @@ class GemminiTarget:
         ]
 
     def regions(self):
-        """Work the local memories do alone (transfer, accumulate) or with small constant weights in the mesh."""
         limit = 1 << (OPERAND_BITS - 1)
         return {
             "transfer": {
