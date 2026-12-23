@@ -1,10 +1,10 @@
 # Codex runner
 
-The Codex adapter runs one author or reviewer turn in a workspace. The CLI runner starts a process for each turn. The SDK runner uses the Python SDK and an app server for the run. Both return a `TurnOutcome` with status, thread identity, events, usage, tool calls and final message.
+The Codex adapter runs one author or reviewer turn in a workspace. The CLI runner starts a process for each turn. The SDK runner uses the Python SDK and an app server for the run. The Claude runner starts `claude -p` for each turn with the same hidden paths, network rule and broker tools. Each returns a `TurnOutcome` with status, thread identity, events, usage, tool calls and final message.
 
 | Setting | Effect |
 | --- | --- |
-| `codex.runner` | Select `exec` or `sdk` |
+| `codex.runner` | Select `exec`, `sdk` or `claude` |
 | `codex.cli_version` | Require a particular CLI version for reproducibility |
 | `codex.thread` | Resume the conversation across rounds or start a fresh thread each round |
 | `codex.helpers` | Set the number of concurrent helper agents |
