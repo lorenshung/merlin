@@ -92,7 +92,7 @@ class ClaudeRunner:
         return argv
 
     def _env(self) -> dict[str, str]:
-        env = {k: os.environ[k] for k in (*CORE_ENV, "CLAUDE_CONFIG_DIR") if k in os.environ}
+        env = {k: os.environ[k] for k in (*CORE_ENV, "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR") if k in os.environ}
         env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
         if self.settings.tools.mcp:
             env["MCP_TIMEOUT"] = str(int(1000 * max(m.startup_timeout_s for m in self.settings.tools.mcp)))
