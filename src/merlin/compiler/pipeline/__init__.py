@@ -380,8 +380,10 @@ def lower(bundle: Any, designs: list[Any], plan: dict[str, Any] | str | Path | N
         admit_region = supports_region
 
         def supports_region(region):
-            return (region.get("kind") != "bound_tile" or region["mapping"] in tile_mappings) and (
-                admit_region is None or admit_region(region))
+            kind = region.get("kind")
+            if kind == "bound_tile" and region["mapping"] not in tile_mappings:
+                return False
+            return kind != "region" if admit_region is None else admit_region(region)
 
     return _lower_programs(programs, bundle, designs, plan, intake_s=intake_s,
                            check_level=check_level, keep_stages=keep_stages, dispatch_runner=dispatch_runner,
@@ -428,8 +430,8 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
         lap, timing = clock.lap, clock.timing
         stages: dict[str, str] = {}
         units = plan["placement"].get("units", [design.name for design in designs])
-        elementwise_designs = [design for design in designs if outlined and design.name in units]
-        normalized = normalize(prepared, elementwise_designs=elementwise_designs,
+        outlined_designs = [design for design in designs if outlined and design.name in units]
+        normalized = normalize(prepared, outlined_designs=outlined_designs,
                                supports_region=supports_region)
         lap("normalize")
         if keep_stages:
@@ -500,7 +502,7 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
             identity = [source_sha, prepared.name, normalized.record()["weight_layouts"]]
         placement = place(text, designs, plan["placement"], benchmark=benchmark, identity=identity,
                           dialects=dialects, tile_recipe=tile_recipe, supports_region=supports_region,
-                          elementwise=outlined)
+                          outlined=outlined)
         _refuse_forbidden(placement, designs)
         lap("place")
         outline(function, placement.regions, kinds, structured=structured, module=module if outlined else None)
