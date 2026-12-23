@@ -1,5 +1,3 @@
-"""Out-of-tree compilers declare, receive and are graded on the linear regions their design declares."""
-
 import json
 import random
 from pathlib import Path
@@ -34,7 +32,6 @@ def design():
 
 @pytest.fixture(scope="module")
 def starter(tmp_path_factory):
-    """The workspace the compiler experiment gives its author."""
     oot = load_config(EXPERIMENT, run_dir=tmp_path_factory.mktemp("run")).oot
     repo = tmp_path_factory.mktemp("starter") / "repo"
     scaffold.create(repo, target=oot.target, flavor=oot.flavor, levels=list(oot.levels), design=GEMMINI,

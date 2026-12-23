@@ -24,7 +24,8 @@ alternatives from the repository's plan (``global-opt/plan.json``). The semantic
 boundary. Its shape and arithmetic must match a declared elementwise mapping.
 
 ``dispatch_region`` identifies a body whose every output is a weighted sum of inputs plus
-a constant. The body must match a declared region mapping the manifest lists.
+a constant, optionally read out through a declared exit. The body must match a declared
+region mapping the manifest lists.
 """
 
 from __future__ import annotations

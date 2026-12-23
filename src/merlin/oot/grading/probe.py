@@ -190,7 +190,6 @@ UNWRITTEN = 0x5A5A5A5A
 
 
 def _region(design, name: str, exit: str, rng: random.Random, max_dim: int, step: int) -> tuple[str, dict]:
-    """A legal region with one result extent of one tile, one short of it or past two, in turn."""
     from merlin.compiler.interface import regions
 
     tile = max(extent for row in design.software["mappings"].values() for extent in row["tile"])
@@ -204,7 +203,6 @@ def _region(design, name: str, exit: str, rng: random.Random, max_dim: int, step
 
 
 def _matches_unwritten(text: str) -> bool:
-    """Whether a constant of the program would make an unwritten output look right."""
     from merlin.runtime.abi import signature
     from merlin.verification import reference
 

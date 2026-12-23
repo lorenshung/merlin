@@ -99,7 +99,6 @@ class PlacedProgram:
 
 
 def _scale(scale):
-    """The readout scale, listed per output element only when the elements differ."""
     if scale is None:
         return None
     values = scale.ravel().tolist()
