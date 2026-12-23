@@ -24,7 +24,7 @@
     "target": "gemmini",
     "flavor": "xdsl",
     "input": "merlin.placed",
-    "accepts": ["dispatch", "dispatch_bias"],
+    "accepts": ["dispatch", "dispatch_bias", "dispatch_batched"],
     "design_input": "DESIGN",
     "author_lowering": true,
     "levels": [
@@ -103,7 +103,7 @@
           "--count",
           "6",
           "--families",
-          "matmul,matmul_chain",
+          "matmul,matmul_chain,dispatch_batched",
           "--sandbox"
         ]
       },
@@ -120,7 +120,7 @@
           "--count",
           "3",
           "--families",
-          "matmul,matmul_chain",
+          "matmul,matmul_chain,dispatch_batched",
           "--max-dim",
           "16",
           "--timeout",
@@ -454,7 +454,7 @@
           "--count",
           "32",
           "--families",
-          "matmul,matmul_bias,matmul_chain",
+          "matmul,matmul_bias,matmul_chain,dispatch_batched",
           "--sandbox"
         ]
       },
@@ -472,7 +472,7 @@
           "--count",
           "4",
           "--families",
-          "matmul,matmul_bias,matmul_chain",
+          "matmul,matmul_bias,matmul_chain,dispatch_batched",
           "--max-dim",
           "24",
           "--timeout",
