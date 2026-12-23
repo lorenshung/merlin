@@ -294,14 +294,10 @@ def _take_tail(tail, rows):
 def _evaluate(op, args):
     """One operation under the reference semantics.
 
-    Poison and a non-finite result of finite inputs are refused, as are unsigned comparisons of negative values and i1
-    sign extension or truncation, which the reference evaluates differently from MLIR.
+    Poison and a non-finite result of finite inputs are refused.
     """
     args = [np.asarray(arg, _storage(_element(value.type))) for arg, value in zip(args, op.operands, strict=True)]
-    types = [_element(value.type) for value in (*op.operands, *op.results)]
-    if (op.name == "arith.fptosi" and not _within(np.trunc(args[0].astype(np.float64)), _range(types[1]))
-            or op.name == "arith.cmpi" and op.predicate.value.data > 5 and min(arg.min() for arg in args) < 0
-            or op.name in ("arith.extsi", "arith.trunci") and i1 in types):
+    if op.name == "arith.fptosi" and not _within(np.trunc(args[0].astype(np.float64)), _range(op.results[0].type)):
         raise RegionRefused("undefined_value", op)
     value, = reference.evaluate_op(op, dict(zip(map(id, op.operands), args)))
     if value.dtype.kind not in "iub" and not np.isfinite(value).all() and all(
