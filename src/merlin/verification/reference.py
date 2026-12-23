@@ -473,13 +473,16 @@ def _affine(expr, index_of: Callable[[int], np.ndarray]):
 def _map_view(value: np.ndarray, amap, extents: list[int | None]) -> np.ndarray:
     """``value`` laid over the iteration space through ``amap``: a view broadcastable to it.
 
-    A map of bare dims and constants is a transpose-and-reshape (no copy); a map with a compound
-    result (a window's ``stride * out + tap``) is a gather over index arrays built from the map."""
+    A map of distinct dims and constants is a transpose-and-reshape (no copy); a map with a compound
+    result (a window's ``stride * out + tap``) or a repeated dim (a diagonal) is a gather over index
+    arrays built from the map."""
     from xdsl.ir.affine import AffineConstantExpr, AffineDimExpr
 
     n = int(amap.num_dims)
     array = np.asarray(value)
-    if any(not isinstance(e, (AffineDimExpr, AffineConstantExpr)) for e in amap.results):
+    named = [int(e.position) for e in amap.results if isinstance(e, AffineDimExpr)]
+    if (len(set(named)) != len(named)
+            or any(not isinstance(e, (AffineDimExpr, AffineConstantExpr)) for e in amap.results)):
         if any(e is None for e in extents):
             raise LinalgNumpyError(f"a gathering map {amap} reads dims no other operand bounds")
 
@@ -495,8 +498,6 @@ def _map_view(value: np.ndarray, amap, extents: list[int | None]) -> np.ndarray:
     for axis, expr in enumerate(amap.results):
         if isinstance(expr, AffineDimExpr):
             d = int(expr.position)
-            if d in dims:
-                raise LinalgNumpyError("an indexing map that names one dim twice is not evaluated")
             dims.append(d)
             size = array.shape[axis] if array.ndim else 1
             if extents[d] is None:
