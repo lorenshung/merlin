@@ -1,3 +1,4 @@
+import random
 from math import prod
 
 import numpy as np
@@ -6,7 +7,7 @@ from xdsl.dialects.builtin import IntegerType, TensorType, f32
 
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface import InterfaceError, _check_tensor_body
-from merlin.compiler.interface.regions import Access, RegionRefused, check, decode, emit, matches
+from merlin.compiler.interface.regions import Access, RegionRefused, check, decode, draw, emit, matches
 from merlin.contracts import load_design
 from merlin.contracts.numerics import readout
 from merlin.verification import reference
@@ -125,3 +126,22 @@ def test_a_tensor_reduction_is_a_pure_body():
     _check_tensor_body(body(REDUCE.format("tensor")))
     with pytest.raises(InterfaceError, match="linalg.reduce is not a pure"):
         _check_tensor_body(body(REDUCE.format("memref")))
+
+
+EXITS = [("transfer", "copy"), *((name, exit) for name in ("accumulate", "weighted") for exit in ("raw", "scaled"))]
+
+
+@pytest.mark.parametrize("mapping,exit", EXITS)
+def test_draws_are_legal_bodies_of_the_requested_row(mapping, exit):
+    for seed in range(12):
+        size = (16, 15, 33)[seed % 3]
+        block, record = draw(GEMMINI, mapping, exit, random.Random(seed), size)
+        again, _ = draw(GEMMINI, mapping, exit, random.Random(seed), size)
+        assert again.is_structurally_equivalent(block)
+        assert size in record.values() and all(type(v) is int and v > 0 for v in record.values())
+        types = list(block.arg_types)
+        _check_tensor_body(block)
+        region, = decode(GEMMINI, block)
+        assert region.exit == exit and region.linear.row.size and matches(GEMMINI, [region], types)[0] == mapping
+        inputs = draws(types, seed)
+        assert value(region, inputs) == evaluated(block, inputs)[0].ravel().tolist()
