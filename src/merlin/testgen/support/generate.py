@@ -253,7 +253,6 @@ def _family_interface(root, design, converted, wanted, index):
 
 
 def _witness(root, design, call, compute, mapping, exit_name, rows, *, source, rounding=None):
-    """Export one call that the search found and record it as a case."""
     import torch
 
     from merlin.testgen.support.registry import Program
@@ -477,7 +476,6 @@ def _region(root, design, name, outcomes, rows):
 
 
 def _emitted(root, design, name, item, index):
-    """Store one derived program with inputs and the results of the reference interpreter."""
     from xdsl.dialects.builtin import ModuleOp
     from xdsl.dialects.func import FuncOp
     from xdsl.ir import Region

@@ -1,5 +1,3 @@
-"""Torch names here are examples of what the search must find by itself."""
-
 import pytest
 
 torch = pytest.importorskip("torch")

@@ -1,8 +1,4 @@
-"""Search the installed ATen registry for calls that a design may execute.
-
-Calls are found, not listed. Arguments come from schema types and probe shapes, the meta device decides which
-combinations are legal, and tracing accepted calls under autograd supplies the arguments of the operators they reach.
-"""
+"""Search the installed ATen registry for calls that a design may execute."""
 
 from __future__ import annotations
 
@@ -263,7 +259,7 @@ def _meta(call, dtype):
 
 
 def _geometry(call, accepted=None):
-    """Which axes are equal, not how long they are. Calls that differ only in extents test the same thing."""
+    """Which axes are equal, not how long they are."""
     names = {}
     shapes = [(s.role, s.shape) for s in call.slots()]
     for dtype, signature in (accepted or {}).items():
@@ -288,8 +284,6 @@ def _slots(value):
     if isinstance(value, torch.Tensor):
         role = next((name for name, dtype in CONSTANTS.items() if dtype == value.dtype), "data")
         return Slot(tuple(value.shape), role)
-    if isinstance(value, torch.memory_format):
-        return None  # The process pool cannot pickle one, and None keeps the input's own format.
     return tuple(map(_slots, value)) if isinstance(value, (tuple, list)) else value
 
 
@@ -340,7 +334,7 @@ def screen(overload, shapes, dtypes, result_dtypes):
 
 
 def join_traced(screens):
-    """Calls to try per overload. Recorded calls lead, since a real caller chose arguments that agree."""
+    """Calls to try per overload. Recorded calls lead."""
     traced = {overload: {} for overload in screens}
     for found in screens.values():
         for call in found.traced:

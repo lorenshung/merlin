@@ -82,6 +82,11 @@ def test_a_crash_or_a_stall_costs_only_its_own_item():
     assert isolated(run_or_fail, items, 2, timeout=6) == ["A", "worker_lost", "B", "worker_lost", "C"]
 
 
+def test_an_error_in_the_search_itself_is_raised():
+    with pytest.raises(RuntimeError, match="AttributeError"):
+        isolated(run_or_fail, [1], 1)
+
+
 def test_a_design_without_integer_memories_has_nothing_to_search():
     pytest.importorskip("torch")
     assert search(load_design("examples/designs/atlas/spec"), ["aten.add.Tensor"]) == {}

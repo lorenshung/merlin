@@ -5,6 +5,7 @@ from __future__ import annotations
 import multiprocessing
 import os
 import time
+import traceback
 import warnings
 from collections import Counter
 from functools import partial
@@ -167,7 +168,7 @@ def isolated(function, items, jobs, timeout=TIMEOUT_S):
             worker = process, ours
         index, item = pending.pop()
         worker[1].send((item,))
-        live[worker[1]] = worker[0], index, time.monotonic()
+        live[worker[1]] = worker[0], index, None
 
     for _ in range(jobs):
         feed()
@@ -175,15 +176,21 @@ def isolated(function, items, jobs, timeout=TIMEOUT_S):
         for pipe in connection.wait(live, timeout=1):
             process, index, _ = live.pop(pipe)
             try:
-                results[index] = pipe.recv()
+                state, value = pipe.recv()
             except EOFError:
                 process.join()
                 results[index] = "worker_lost"
                 feed()
             else:
+                if state == "started":
+                    live[pipe] = process, index, time.monotonic()
+                    continue
+                if state == "raised":
+                    raise RuntimeError(f"{items[index]}: {value}")
+                results[index] = value
                 feed((process, pipe))
         for pipe, (process, index, since) in list(live.items()):
-            if time.monotonic() - since > timeout:
+            if since is not None and time.monotonic() - since > timeout:
                 process.kill()
                 process.join()
                 del live[pipe]
@@ -201,16 +208,19 @@ def _serve(function, pipe):
     warnings.simplefilter("ignore")
     for item, in iter(pipe.recv, None):
         with cpu_pool.slot(label="operator search"):
-            result = function(item)
-        pipe.send(result)
+            pipe.send(("started", None))
+            try:
+                reply = "done", function(item)
+            except Exception:
+                reply = "raised", traceback.format_exc()
+        pipe.send(reply)
 
 
 def search(design, overloads=None, *, jobs=None):
     """Find witnesses for each overload, by default for the whole registry.
 
-    Returns ``{overload: {"witnesses": [(call, compute, record)], "reasons": {reason: count}}}``. Workers divide the
-    overloads, and ``jobs`` does not change the outcome. A search of some overloads can miss arguments that only the
-    gradient of an omitted one supplies. A crash loses one call, because its overload runs again call by call.
+    Returns ``{overload: {"witnesses": [(call, compute, record)], "reasons": {reason: count}}}``.
+    A search of some overloads can miss arguments that only the gradient of an omitted one supplies.
     """
     import torch
 

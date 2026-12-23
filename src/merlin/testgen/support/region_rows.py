@@ -13,6 +13,7 @@ from merlin.contracts.numerics.readout import SCALED
 from merlin.contracts.numerics.regions import OPAQUE
 
 PROBE_TERMS = 1 << 17
+NOT_A_COPY = 1
 TRANSPOSED = ((0, 1), (1, 0))
 
 
@@ -34,7 +35,6 @@ def _signed_widths(design):
 
 
 def _sum_wraps(design, fmt):
-    """Whether the design's own addition in ``fmt`` wraps, as integer addition in the source program does."""
     least, greatest = signed_bounds(design.numerics["formats"][fmt]["bits"])
     adds = {rule["add"] for rule in design.numerics["reductions"].values() if rule["accumulator"] == fmt}
     return bool(adds) and all(
@@ -42,10 +42,7 @@ def _sum_wraps(design, fmt):
 
 
 def region_obligations(design, name):
-    """Yield each exit at tile and tail shapes, then programs at and just past every bound.
-
-    The least sums add a constant, since one unscaled term of the result's own type is a copy.
-    """
+    """Yield each exit at tile and tail shapes, then programs at and just past every bound."""
     edge = max(m["row_elements"] for m in design.software["memories"].values())
     shapes = {"tile": (edge, edge), "tail": (edge + 1, edge + 3)}
     row = design.software["region_mappings"][name]
@@ -96,7 +93,8 @@ def _sums(design, name, row, shapes):
         raw = raw if scaled else raw or exit
         for geometry in shapes:
             for bits in widths:
-                yield one(f"terms.least.i{bits}", exit, geometry, bits=bits, constant=1, scale=0.5 if scaled else None)
+                yield one(f"terms.least.i{bits}", exit, geometry, bits=bits, constant=NOT_A_COPY,
+                          scale=0.5 if scaled else None)
         if "relu_after_narrow" in binding:
             yield one("relu", exit, "tail", scale=0.5, relu=True)
     if raw is None:

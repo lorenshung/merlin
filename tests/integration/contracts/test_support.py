@@ -1,4 +1,4 @@
-"""Search ATen without using the application's case roster. The names below are examples, not search inputs."""
+"""Search ATen without using the application's case roster."""
 
 import json
 from copy import deepcopy
