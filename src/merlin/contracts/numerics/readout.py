@@ -53,14 +53,15 @@ def validate_readouts(design):
             and formats[path["input"]] != formats[path["output"]]
         ):
             raise ValueError(f"{name}: invalid typed readout")
+    accumulators = {
+        name: design.numerics["reductions"][row["reduction"]]["accumulator"]
+        for name, row in design.software["mappings"].items()
+    } | {name: row["result"] for name, row in design.software.get("region_mappings", {}).items()}
     for mapping, bindings in design.software.get("readout_bindings", {}).items():
-        if mapping not in design.software["mappings"]:
+        if mapping not in accumulators:
             raise ValueError("unknown readout mapping")
-        reduction = design.numerics["reductions"][
-            design.software["mappings"][mapping]["reduction"]
-        ]
         for name, binding in bindings.items():
-            if name not in paths or paths[name]["input"] != reduction["accumulator"]:
+            if name not in paths or paths[name]["input"] != accumulators[mapping]:
                 raise ValueError(f"{name}: missing arithmetic for physical readout")
             required = {"control", "scale"} if paths[name]["steps"] else {"control"}
             allowed = required | (
