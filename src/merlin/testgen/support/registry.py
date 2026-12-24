@@ -1,111 +1,392 @@
-"""Bounded registry search for functional binary tensor calls with a contraction signature."""
+"""Search the installed ATen registry for calls that a design may execute."""
 
 from __future__ import annotations
 
+import itertools
+import math
 import warnings
+from collections import Counter
+from dataclasses import dataclass, field, replace
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
+
+CONSTANTS = {"index": torch.int64, "mask": torch.bool}
+TENSORS = ("Tensor", "List[Tensor]", "List[Optional[Tensor]]")
+META_CALLS = 400
+ACCEPTED = 24
+TRACED = 6
+LAYOUTS = 64
+VARIED = 12
 
 
-def binary_schemas():
+@dataclass(frozen=True)
+class Slot:
+    """A tensor argument: program input data, or a constant index map or mask."""
+
+    shape: tuple[int, ...]
+    role: str = "data"
+
+
+@dataclass(frozen=True)
+class Call:
+    overload: str
+    args: tuple
+    kwargs: tuple = ()
+    source: str = "schema"
+
+    def __str__(self):
+        def show(value):
+            if isinstance(value, Slot):
+                return f"{value.role}{list(value.shape)}"
+            return f"[{', '.join(map(show, value))}]" if isinstance(value, tuple) else str(value)
+
+        return f"{self.overload}({', '.join([*map(show, self.args), *(f'{k}={show(v)}' for k, v in self.kwargs)])})"
+
+    def slots(self):
+        return [v for v in _leaves((self.args, [v for _, v in self.kwargs])) if isinstance(v, Slot)]
+
+    def __call__(self, *tensors):
+        """Run the overload with one tensor per slot, in slot order."""
+        tensors = iter(tensors)
+        args = _bind(self.args, tensors)
+        return resolve(self.overload)(*args, **{name: _bind(value, tensors) for name, value in self.kwargs})
+
+
+@dataclass
+class Screen:
+    """What the meta device said about one overload."""
+
+    calls: list[Call] = field(default_factory=list)
+    refusals: Counter = field(default_factory=Counter)
+    traced: list[Call] = field(default_factory=list)
+
+
+class Unfillable(ValueError):
+    """Neither the schema nor the design supplies a value of this argument type."""
+
+
+def _leaves(value):
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            yield from _leaves(item)
+    else:
+        yield value
+
+
+def _bind(value, tensors):
+    if isinstance(value, Slot):
+        return next(tensors)
+    if isinstance(value, (tuple, list)):
+        return [_bind(item, tensors) for item in value]
+    return value
+
+
+def _freeze(value):
+    return tuple(map(_freeze, value)) if isinstance(value, (tuple, list)) else value
+
+
+def resolve(overload):
+    _, name, variant = overload.split(".")
+    return getattr(getattr(torch.ops.aten, name), variant)
+
+
+def functional_schemas():
+    """The installed inventory, the overloads that only return tensors, and why the others do not qualify."""
     from m2m.coverage import registry
 
     inventory = registry()
-    selected = []
+    excluded = {}
     for key in inventory:
-        _, name, overload = key.split(".")
-        op = getattr(getattr(torch.ops.aten, name), overload)
-        schema = op._schema
-        args = schema.arguments
-        if (
-            schema.is_mutable
-            or len(schema.returns) != 1
-            or str(schema.returns[0].type) != "Tensor"
-            or len(args) < 2
-            or any(a.kwarg_only or str(a.type) != "Tensor" for a in args[:2])
-            or any(not a.has_default_value() for a in args[2:])
-            or any(a.alias_info for a in [*args, *schema.returns])
-        ):
+        schema = resolve(key)._schema
+        if schema.is_mutable:
+            excluded[key] = "mutates_an_argument"
+        elif not torch._C._dispatch_has_kernel(f"{schema.name}.{schema.overload_name}".rstrip(".")):
+            excluded[key] = "torchscript_only"
+        elif not schema.returns or any(str(r.type) not in ("Tensor", "List[Tensor]") for r in schema.returns):
+            excluded[key] = "returns_no_tensor"
+    return inventory, [key for key in inventory if key not in excluded], excluded
+
+
+def probe_shapes(tile):
+    """Shapes by rank, most telling rank first. Matrix axes cross the tile edge and differ from each other."""
+    m, k, n = tile + 1, tile + 2, tile + 3
+    batch, channels, filters, window, extent = 2, 3, 4, 3, 7
+    return [
+        [(m, k), (k, n), (m, n), (n, k)],
+        [(batch, channels, extent, extent), (filters, channels, window, window), (channels, filters, window, window)],
+        [(batch, m, k), (batch, k, n), (batch, m, n), (n, m, window)],
+        [(k,), (m,), (n,)],
+        [(batch, channels, *[extent] * 3), (filters, channels, *[window] * 3)],
+        [()],
+    ]
+
+
+def _of_total(sizes, total):
+    """Index tuples below ``sizes`` that sum to ``total``."""
+    if not sizes:
+        if not total:
+            yield ()
+        return
+    for i in range(min(total, sizes[0] - 1) + 1):
+        for rest in _of_total(sizes[1:], total - i):
+            yield (i, *rest)
+
+
+def _layouts(count, shapes):
+    """(cost, slots) for ``count`` tensors: equal ranks, mixed ranks, and one constant index or mask."""
+    pools = shapes
+    if count > 1:
+        low = sorted((s for group in shapes for s in group if len(s) < 2), key=len, reverse=True)
+        pools = [*shapes, [shapes[0][0], *low], [group[0] for group in shapes]]
+    found = {}
+    for rank, pool in enumerate(pools):
+        ordered = ((total, picks) for total in range(7) for picks in _of_total([len(pool)] * count, total))
+        for total, picks in itertools.islice(ordered, LAYOUTS):
+            found.setdefault(tuple(Slot(pool[i]) for i in picks), total + rank % len(shapes))
+    for slots, cost in list(found.items()) if count > 1 else ():
+        for i, slot in enumerate(slots):
+            for role in CONSTANTS:
+                found[*slots[:i], replace(slot, role=role), *slots[i+1:]] = cost + 3
+    return sorted(((cost, slots) for slots, cost in found.items()), key=lambda row: row[0])
+
+
+def _lists(shape, length):
+    """Axis lists, extents and window parameters that suit ``shape``; windows come first above rank two."""
+    rank, spatial = len(shape), max(len(shape) - 2, 1)
+    windows = [[v] * n for n in dict.fromkeys([length or spatial, spatial, 2 * spatial]) for v in (1, 0, 2)]
+    axes = [[0], list(range(rank))[::-1], list(shape), [2, *shape], list(shape)[::-1], [math.prod(shape)],
+            [2] * rank, [math.prod(shape[i+1:]) for i in range(rank)], [1, *(s - 1 for s in shape[:1])]]
+    return [list(v) for v in dict.fromkeys(map(tuple, axes + windows if rank < 3 else windows + axes))]
+
+
+def _values(argument, shapes, result_dtypes):
+    kind, shape = str(argument.real_type), shapes[0] if shapes else (2, 3)
+    optional = kind.startswith("Optional[")
+    if optional:
+        kind = kind[len("Optional["):-1]
+    values = {
+        "int": [0, 1, 2, -1], "bool": [False, True], "number": [2, 1, -1], "float": [1.0, 0.5, 2.0],
+        "ScalarType": list(result_dtypes), "List[int]": _lists(shape, argument.N),
+        "List[float]": [[2.0] * max(len(shape) - 2, 1)], "List[number]": [[2], [2, 2]],
+        "List[bool]": [[True] * (argument.N or 1)], "Tensor": [Slot(s) for s in dict.fromkeys(shapes)],
+    }.get(kind, [])
+    if argument.has_default_value():
+        return [argument.default_value, *(v for v in values if v != argument.default_value)]
+    if not values and not optional:
+        raise Unfillable(kind)
+    return [None, *values] if optional else values
+
+
+def candidate_calls(overload, shapes, result_dtypes):
+    """Calls with default options, in order of distance from the first value of every required argument."""
+    arguments = resolve(overload)._schema.arguments
+    counts = [{"List[Tensor]": 2}.get(str(a.real_type), 1)
+              if not a.has_default_value() and str(a.real_type) in TENSORS else 0 for a in arguments]
+    layouts = _layouts(sum(counts), shapes) if sum(counts) else [(0, ())]
+    choices = [[None if n else [a.default_value] if a.has_default_value()
+                else _values(a, [s.shape for s in slots], result_dtypes)
+                for a, n in zip(arguments, counts, strict=True)] for _, slots in layouts]
+    for total in itertools.count():
+        reachable = False
+        for (cost, slots), values in zip(layouts, choices, strict=True):
+            sizes = [len(v) if v else 1 for v in values]
+            reachable |= cost + sum(sizes) - len(sizes) > total
+            for picks in _of_total(sizes, total - cost) if cost <= total else ():
+                tensors = iter(slots)
+                filled = [
+                    values[i][pick] if not n else next(tensors) if str(a.real_type) == "Tensor"
+                    else tuple(itertools.islice(tensors, n))
+                    for i, (a, n, pick) in enumerate(zip(arguments, counts, picks, strict=True))
+                ]
+                yield _call(overload, arguments, filled)
+        if not reachable:
+            return
+
+
+def _call(overload, arguments, values):
+    split = next((i for i, a in enumerate(arguments) if a.kwarg_only), len(arguments))
+    return Call(overload, _freeze(values[:split]),
+                tuple((a.name, _freeze(v)) for a, v in zip(arguments[split:], values[split:], strict=True)))
+
+
+def variants(call, result_dtypes):
+    """The same call with one option changed, or with one of several tensors a constant index map or mask."""
+    arguments = resolve(call.overload)._schema.arguments
+    values, shapes = [*call.args, *(v for _, v in call.kwargs)], [s.shape for s in call.slots()]
+    for i, argument in enumerate(arguments):
+        if argument.has_default_value():
+            for value in _values(argument, shapes, result_dtypes)[1:]:
+                yield _call(call.overload, arguments, [*values[:i], value, *values[i+1:]])
+        elif isinstance(values[i], Slot) and len(shapes) > 1:
+            for role in CONSTANTS:
+                yield _call(call.overload, arguments, [*values[:i], replace(values[i], role=role), *values[i+1:]])
+
+
+def tensors_of(result):
+    """The tensors a call returned. A gradient that was not requested is None."""
+    return [v for v in _leaves(result) if v is not None]
+
+
+def _signature(result):
+    values = tensors_of(result)
+    if (not values or any(not isinstance(v, torch.Tensor) or v.layout != torch.strided or not v.numel()
+                          or v.dtype.is_complex or v.is_quantized for v in values)):
+        return None
+    return tuple((tuple(v.shape), v.dtype) for v in values)
+
+
+def accept(call, dtypes, refusals):
+    """Result signatures by input type, for the types whose abstract kernel returns nonempty strided tensors."""
+    accepted = {}
+    for dtype in dtypes:
+        try:
+            with warnings.catch_warnings(), torch.no_grad():
+                warnings.simplefilter("ignore")
+                signature = _signature(call(*_meta(call, dtype)))
+        except Exception as error:
+            refusals["meta_refused:" + type(error).__name__] += 1
             continue
-        selected.append(op)
-    return inventory, selected
+        if signature is None:
+            refusals["result_not_dense"] += 1
+        else:
+            accepted[dtype] = signature
+    return accepted
 
 
-def screen(operators, shape, batched, widened):
-    """Run abstract kernels on storage-free tensors before considering numerical execution."""
-    return matrix_schemas(
-        operators, shape, batched, torch.int32 if widened else torch.int8, torch.int32,
-    )
+def _meta(call, dtype):
+    return [torch.empty(s.shape, device="meta", dtype=CONSTANTS.get(s.role, dtype)) for s in call.slots()]
 
 
-def matrix_schemas(operators, shape, batched, input_dtype, result_dtype):
-    """Find functional schemas whose abstract result has the chosen matrix signature."""
+def _geometry(call, accepted=None):
+    """Which axes are equal, not how long they are."""
+    names = {}
+    shapes = [(s.role, s.shape) for s in call.slots()]
+    for dtype, signature in (accepted or {}).items():
+        shapes += [((dtype, result), shape) for shape, result in signature]
+    return tuple((role, tuple(names.setdefault(size, len(names)) for size in shape)) for role, shape in shapes)
+
+
+class _Recorder(TorchDispatchMode):
+    def __init__(self, source):
+        super().__init__()
+        self.source = source
+        self.calls = {}
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        slots = tuple((name, _slots(value)) for name, value in kwargs.items())
+        self.calls.setdefault(Call(str(func), _slots(args), slots, self.source))
+        return func(*args, **kwargs)
+
+
+def _slots(value):
+    if isinstance(value, torch.Tensor):
+        role = next((name for name, dtype in CONSTANTS.items() if dtype == value.dtype), "data")
+        return Slot(tuple(value.shape), role)
+    return tuple(map(_slots, value)) if isinstance(value, (tuple, list)) else value
+
+
+def _trace(call):
+    """The ATen calls that this call and its gradient make, up to the first one without an abstract kernel."""
+    recorder = _Recorder(call.overload)
+    tensors = [t.requires_grad_() if t.dtype.is_floating_point else t for t in _meta(call, torch.float32)]
+    try:
+        with recorder:
+            outputs = [v for v in tensors_of(call(*tensors)) if v.requires_grad]
+            if outputs:
+                torch.autograd.grad(outputs, [t for t in tensors if t.requires_grad],
+                                    [torch.ones_like(v) for v in outputs], allow_unused=True)
+    except Exception:
+        pass
+    return [c for c in recorder.calls if c.overload != call.overload]
+
+
+def screen(overload, shapes, dtypes, result_dtypes):
+    """Find legal calls of one overload on storage-free tensors."""
+    found = Screen()
+    for tag in (torch.Tag.nondeterministic_seeded, torch.Tag.dynamic_output_shape):
+        if tag in resolve(overload).tags:
+            found.refusals["unsupported_tag:" + tag.name] += 1
+            return found
+    seen = set()
+
+    def keep(call):
+        accepted = accept(call, dtypes, found.refusals)
+        geometry = _geometry(call, accepted)
+        if not accepted or geometry in seen or len(found.calls) == ACCEPTED:
+            return False
+        seen.add(geometry)
+        found.calls.append(call)
+        found.traced += _trace(call)
+        return True
+
+    try:
+        for call in itertools.islice(candidate_calls(overload, shapes, result_dtypes), META_CALLS):
+            if keep(call) and len(found.calls) <= VARIED:
+                for variant in variants(call, result_dtypes):
+                    keep(variant)
+            if len(found.calls) == ACCEPTED:
+                break
+    except Unfillable as error:
+        found.refusals["unfillable:" + str(error)] += 1
+    return found
+
+
+def join_traced(screens):
+    """Calls to try per overload. Recorded calls lead."""
+    traced = {overload: {} for overload in screens}
+    for found in screens.values():
+        for call in found.traced:
+            if call.overload in traced:
+                traced[call.overload].setdefault(_geometry(call), call)
+    return {overload: [*itertools.islice(traced[overload].values(), TRACED), *found.calls]
+            for overload, found in screens.items()}
+
+
+def matrix_calls(overloads, shape, batched, input_dtype, result_dtype):
+    """Two-tensor calls whose abstract result has the matrix product's shape and type."""
     m, k, n = shape
     prefix = (2,) if batched else ()
-    lhs, rhs = [
-        torch.empty((*prefix, *dims), device="meta", dtype=input_dtype)
-        for dims in ((m, k), (k, n))
-    ]
-    outcomes = {}
-    matches = []
-    with warnings.catch_warnings(), torch.no_grad():
-        warnings.simplefilter("ignore")
-        for op in operators:
-            try:
-                result = op(lhs, rhs)
-            except (
-                RuntimeError,
-                NotImplementedError,
-                ValueError,
-                TypeError,
-                IndexError,
-                AssertionError,
-            ) as error:
-                outcomes[str(op)] = "meta_refused:" + type(error).__name__
-                continue
-            if (
-                isinstance(result, torch.Tensor)
-                and result.device.type == "meta"
-                and result.layout == torch.strided
-                and result.dtype == result_dtype
-                and tuple(result.shape) == (*prefix, m, n)
-            ):
-                matches.append(op)
-            else:
-                outcomes[str(op)] = "other_result_signature"
-    return matches, outcomes
+    refusals, matches = Counter(), []
+    for overload in overloads:
+        call = Call(overload, (Slot((*prefix, m, k)), Slot((*prefix, k, n))))
+        signature = accept(call, (input_dtype,), refusals).get(input_dtype)
+        if signature == (((*prefix, m, n), result_dtype),):
+            matches.append(resolve(overload))
+        elif signature:
+            refusals["other_result_signature"] += 1
+    return matches, dict(sorted(refusals.items()))
 
 
-def contraction_calls(inventory, shape):
-    """Supply required parameters for functional contracts missed by binary call screening."""
-    aten = torch.ops.aten
-    m, k, n = shape
-    batch = 3
-    matrix = ((m, k), (k, n))
-    conv = ((1, 3, 9, 9), (4, 3, 3, 3))
+class Program(torch.nn.Module):
+    """One call on narrow integers, converted to ``compute`` first. A floating result is rounded and saturated."""
 
-    def same_conv(x, weight):
-        return aten.conv2d.padding(x, weight, None, [1, 1], "same")
+    def __init__(self, call, narrow, compute, rounding=torch.round):
+        super().__init__()
+        self.call, self.narrow, self.compute, self.rounding = call, narrow, compute, rounding
+        self.bound = min((n for s in call.slots() if s.role == "data" for n in s.shape if n > 1), default=1)
 
-    def strided_conv(x, weight):
-        return aten.convolution.default(x, weight, None, [2, 2], [1, 1], [1, 1], False, [0, 0], 1)
+    def results(self, *inputs):
+        """What the call itself returns, before any readout."""
+        inputs = iter(inputs)
+        return tensors_of(self.call(*[next(inputs).to(self.compute) if s.role == "data" else _constant(s, self.bound)
+                                      for s in self.call.slots()]))
 
-    signatures = {
-        aten.addmm.default: (((m, n), *matrix), None),
-        aten.baddbmm.default: (((batch, m, n), (batch, m, k), (batch, k, n)), None),
-        aten.addbmm.default: (((m, n), (batch, m, k), (batch, k, n)), None),
-        aten.addmv.default: (((m,), (m, k), (k,)), None),
-        aten.mv.default: (((m, k), (k,)), None),
-        aten.dot.default: (((k,), (k,)), None),
-        aten.einsum.default: (matrix, lambda lhs, rhs: aten.einsum.default("mk,kn->mn", [lhs, rhs])),
-        aten.linalg_multi_dot.default: (matrix, lambda lhs, rhs: aten.linalg_multi_dot.default([lhs, rhs])),
-        aten.linear.default: (((m, k), (n, k), (n,)), None),
-        aten.conv2d.default: ((*conv, (4,)), None),
-        aten.conv2d.padding: (conv, same_conv),
-        aten.convolution.default: (conv, strided_conv),
-    }
-    return {str(op): (shapes, WidenedCall(call or op))
-            for op, (shapes, call) in signatures.items() if str(op) in inventory}
+    def forward(self, *inputs):
+        results = self.results(*inputs)
+        if self.compute.is_floating_point:
+            limits = torch.iinfo(self.narrow)
+            results = [self.rounding(r).clamp(limits.min, limits.max).to(self.narrow)
+                       if r.dtype.is_floating_point else r for r in results]
+        return results[0] if len(results) == 1 else tuple(results)
+
+
+def _constant(slot, bound):
+    """Computed in the program, because a stored tensor would import as one more input."""
+    count = math.prod(slot.shape)
+    values = torch.arange(count).reshape(slot.shape)
+    return values < (count + 1) // 2 if slot.role == "mask" else values.clamp(max=bound - 1)
 
 
 class WidenedCall(torch.nn.Module):

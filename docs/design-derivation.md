@@ -25,12 +25,13 @@ Run the operator screen in the frontend environment with Merlin, PyTorch and mod
 
 ## How the operator screen selects a subset
 
-1. Inventory the installed PyTorch ATen overloads. For dense contractions, select functional, non-aliasing schemas callable with two tensors and default remaining arguments, returning one tensor.
-2. On PyTorch meta tensors, retain calls with the expected matrix result shape and dtype. For Gemmini this means a strided i32 result from signed i8 operands or from their exact widening to i32.
-3. Execute each candidate on the CPU and compare it with the spec-derived reference. Export and import it through model2MLIR, compare the imported computation to the same reference, and require Merlin to recognize the matching arithmetic and legal region.
-4. Exercise tile and tail dimensions, batching, and positive and negative composition obligations. These include bias, ReLU and rounding, a distinct floor exit, side uses that keep an intermediate live, and shared operands.
+1. Inventory the installed PyTorch ATen overloads. Keep every dispatcher operator that mutates nothing and returns only tensors.
+2. Fill the arguments from schema types, defaults and probe shapes that cross the design's tile edge. The PyTorch meta device decides which combinations are legal. Running each accepted call under autograd records the operators that it and its gradient call, with arguments that agree.
+3. Try each call on the narrowest signed integers that a local memory holds, widened to the accumulator format, and as a quantized call (binary32 inputs, then a rounded and saturated integer result).
+4. Execute the call on the CPU, import it through model2MLIR, and decode it. A match needs a declared `region_mappings` row or a matrix mapping. PyTorch, the interpreted MLIR and, for a region, the design reference must return equal results.
+5. Keep a few calls for each way of reaching a mapping. Exercise matrix mappings at tile, tail and batched shapes with positive and negative composition obligations. Emit each region row's own programs: every exit, the least and greatest term counts, tile and tail shapes, and a refusal just past each bound.
 
-The report records the registry size, schema candidates, rejection reasons, and checked cases separately. The binary screen covers its tested domain. Application capture supplies evidence for source operators with other signatures. For example, convolution may contribute an int8 product produced by im2col, with layout and other operations still on the host. Source-operator admission records which pieces have device candidates.
+The report lists every overload with its matching calls or the reason from the furthest stage it reached. Operators are an output of the search. `MERLIN_CPUS` sets the number of worker processes. The complete Gemmini search took about three minutes with 12 workers on a shared 48-core machine. Source-operator admission records which pieces have device candidates.
 
 ## Derive workload coverage
 
