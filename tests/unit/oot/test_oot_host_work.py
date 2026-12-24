@@ -126,3 +126,12 @@ def test_grading_fails_a_correct_program_above_a_limit(measured, passes, monkeyp
     grading._limit_host_work(outcome, SimpleNamespace(module=module), Limits(), None, None, 1, None)
     assert outcome.passed is passes
     assert ("the host does the work" in outcome.detail) is not passes
+
+
+def test_the_task_states_the_limits_that_the_design_sets():
+    gemmini = designs.root() / "gemmini"
+    task = (gemmini / "experiments/compiler/task.md").read_text()
+    stated = limits(load_design(gemmini / "spec"))
+    assert (f"at most {stated.arithmetic_per_element} arithmetic operation, of which at most "
+            f"{stated.float_per_element} floating-point") in task
+    assert f"at most {stated.data_bytes_per_output_byte} bytes of data per output byte" in task
