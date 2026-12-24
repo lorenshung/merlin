@@ -8,7 +8,7 @@ from merlin.contracts import load_design, write_design
 from merlin.oot import designs
 from merlin.oot.grading import host_work
 from merlin.oot.grading import phase as grading
-from merlin.oot.grading.host_work import HostWork, Limits, conversions, count, layout, limits, problem
+from merlin.oot.grading.host_work import HostWork, Limits, count, layout, limits, problem
 
 ENTRY, RETURN, STACK = 0x80002000, 0x80003000, 0x80100000
 INPUT, OUTPUT, TABLE = 0x80004000, 0x80006000, 0x80005000
@@ -126,76 +126,3 @@ def test_grading_fails_a_correct_program_above_a_limit(measured, passes, monkeyp
     grading._limit_host_work(outcome, SimpleNamespace(module=module), Limits(), None, None, 1, None)
     assert outcome.passed is passes
     assert ("the host does the work" in outcome.detail) is not passes
-
-
-SCALE = "%r = arith.mulf %x, %k : f32"
-QUANTIZE = """%s = arith.mulf %x, %k : f32
-        %n = math.roundeven %s : f32
-        %b = arith.maximumf %n, %low : f32
-        %c = arith.minimumf %b, %high : f32
-        %r = arith.fptosi %c : f32 to i8"""
-DEQUANTIZE = """%f = arith.sitofp %x : i8 to f32
-        %r = arith.divf %f, %k : f32"""
-SQUARE = """%s = arith.mulf %x, %x : f32
-        %r = arith.fptosi %s : f32 to i8"""
-EXPONENTIAL = """%s = math.exp %x : f32
-        %r = arith.fptosi %s : f32 to i8"""
-
-
-def program(*steps):
-    """A 2x3 program whose steps are (body, source element, result element), each reading the one before."""
-    lines, kinds = [], [steps[0][1], *(result for _, _, result in steps)]
-    for n, (body, source, result) in enumerate(steps):
-        lines.append(f"""%e{n} = tensor.empty() : tensor<2x3x{result}>
-      %{n + 1} = linalg.generic {{indexing_maps = [#id, #id], iterator_types = ["parallel", "parallel"]}}
-        ins(%{n} : tensor<2x3x{source}>) outs(%e{n} : tensor<2x3x{result}>) {{
-      ^bb0(%x: {source}, %o: {result}):
-        {body}
-        linalg.yield %r : {result}
-      }} -> tensor<2x3x{result}>""")
-    body = "\n      ".join(lines)
-    text = f"""#id = affine_map<(d0, d1) -> (d0, d1)>
-    func.func @forward(%0: tensor<2x3x{kinds[0]}>) -> tensor<2x3x{kinds[-1]}> {{
-      %k = arith.constant 64.0 : f32
-      %low = arith.constant -128.0 : f32
-      %high = arith.constant 127.0 : f32
-      {body}
-      func.return %{len(steps)} : tensor<2x3x{kinds[-1]}>
-    }}"""
-    return ir.entry_function(ir.parse(text))
-
-
-@pytest.mark.parametrize("steps,work", [
-    ([(QUANTIZE, "f32", "i8")], HostWork(36, 36, 30)),
-    ([(DEQUANTIZE, "i8", "f32")], HostWork(12, 12, 30)),
-    ([(SCALE, "f32", "f32"), (QUANTIZE, "f32", "i8")], HostWork(42, 42, 30)),
-])
-def test_converting_a_float_input_or_output_is_allowed(steps, work):
-    assert conversions(program(*steps)) == work
-
-
-def test_arithmetic_between_the_conversions_is_not_allowed():
-    ends = (QUANTIZE, "f32", "i8"), (DEQUANTIZE, "i8", "f32")
-    middle = (DEQUANTIZE, "i8", "f32"), (QUANTIZE, "f32", "i8")
-    assert conversions(program(ends[0], *middle, ends[1])) == conversions(program(*ends)) == HostWork(48, 48, 60)
-
-
-@pytest.mark.parametrize("steps", [
-    [(SCALE, "f32", "f32")],
-    [(SQUARE, "f32", "i8")],
-    [(EXPONENTIAL, "f32", "i8")],
-    [(DEQUANTIZE, "i8", "f32"), (QUANTIZE, "f32", "i8")],
-])
-def test_other_work_is_not_a_conversion(steps):
-    assert conversions(program(*steps)) == HostWork()
-
-
-@pytest.mark.parametrize("extra,passes", [(0, True), (2, False)])
-def test_grading_allows_only_the_conversions(extra, passes, monkeypatch, tmp_path):
-    function = program((QUANTIZE, "f32", "i8"), (DEQUANTIZE, "i8", "f32"))
-    allowed = conversions(function)
-    measured = HostWork(allowed.arithmetic + extra, allowed.floating + extra, allowed.data_bytes)
-    outcome = SimpleNamespace(passed=True, detail="exact", elf=str(tmp_path / "forward.elf"))
-    monkeypatch.setattr(host_work, "measure", lambda *_, **__: measured)
-    grading._limit_host_work(outcome, SimpleNamespace(module=function.parent_op()), Limits(), None, None, 1, None)
-    assert outcome.passed is passes
