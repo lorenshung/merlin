@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import shutil
 import tempfile
-from collections import Counter, defaultdict
+from collections import Counter
+from functools import partial
 from pathlib import Path
 
 import numpy as np
 from xdsl.utils.exceptions import VerifyException
 
+from merlin.common import cpu_pool
 from merlin.compiler.discovery.space import analyze_dispatch
 from merlin.compiler.frontend import ir
 from merlin.contracts.numerics.arithmetic import bounded_signed_dot, signed_bounds
@@ -20,9 +23,10 @@ from merlin.verification import reference
 from merlin.verification.design_reference import matmul
 from merlin.verification.design_reference import region as region_reference
 from merlin.testgen.support.programs import write_programs
-from merlin.testgen.support.search import classify_region, exact as _exact, inputs as _probe_inputs, probe_types, search
+from merlin.testgen.support.search import (
+    classify_region, exact as _exact, inputs as _probe_inputs, isolated, limit_witnesses, probe_types, search,
+)
 
-PER_GROUP = 2
 STAGES = [
     "unsupported_tag", "unfillable", "meta_refused", "result_not_dense", "worker_lost", "eager_refused",
     "nonfinite_result", "result_type", "export_refused", "frontend_opaque", "discovery_refused", "region_refused",
@@ -253,38 +257,61 @@ def _family_interface(root, design, converted, wanted, index):
     return result
 
 
-def _witness(root, design, call, compute, mapping, exit_name, rows, *, source, rounding=None):
+def _witness(root, design, item, rounding=None):
+    """Capture case ``index`` from one witness of the search, given as ``(index, call, compute, record)``."""
     import torch
 
     from merlin.testgen.support.registry import Program
 
+    index, call, compute, record = item
     narrow, wide = probe_types(design)
     model = Program(call, getattr(torch, f"int{narrow}"), compute, *([rounding] if rounding else []))
     arrays = _probe_inputs(call, narrow)
     row = {
         "overload": call.overload, "call": str(call), "form": rounding.__name__ if rounding else "raw",
-        "mapping": mapping, "exit": exit_name, "source": source, "widened": compute == getattr(torch, f"int{wide}"),
+        "mapping": record["mapping"], "exit": record["exit"],
+        "source": "region" if "terms" in record else "operator_family", "widened": compute == getattr(torch, f"int{wide}"),
         "quantized": compute.is_floating_point, "batched": any(a.ndim > 2 for a in arrays),
         "input_shapes": [list(a.shape) for a in arrays], "device_execution": "unverified",
     }
-    rows.append(capture_operator(root, design, row, model, tuple(torch.from_numpy(a.copy()) for a in arrays),
-                                 arrays, len(rows)))
-    return len(rows) - 1
+    return capture_operator(root, design, row, model, tuple(torch.from_numpy(a.copy()) for a in arrays), arrays, index)
 
 
-def _witnesses(root, design, outcomes, rows):
-    """Keep a few overloads for each way that the search reached a mapping."""
-    groups = defaultdict(dict)
-    for overload, outcome in outcomes.items():
-        for call, compute, record in outcome["witnesses"]:
-            key = (record["mapping"], record["exit"], record["inputs"], tuple(record.get("ranks", ())),
-                   tuple(min(n, 2) for n in record.get("terms", ())),
-                   tuple(max(-2, min(w, 2)) for w in record.get("weights", ())), record.get("relu", False))
-            groups[key].setdefault(overload, (call, compute, record))
-    for _, found in sorted(groups.items()):
-        for call, compute, record in list(found.values())[:PER_GROUP]:
-            _witness(root, design, call, compute, record["mapping"], record["exit"], rows,
-                     source="region" if "terms" in record else "operator_family")
+def _witnesses(root, design, outcomes, jobs):
+    """Capture one call for each thing that a call proves. Calls that prove two new things go first."""
+    found = [witness for outcome in outcomes.values() for witness in outcome["witnesses"]]
+    shown, kept = set(), []
+
+    def keep(witness, new=1):
+        call, _, record = witness
+        proves = _proves(call.overload, record)
+        if len(proves - shown) >= new:
+            shown.update(proves)
+            kept.append(witness)
+
+    for new in (2, 1):
+        for witness in found:
+            keep(witness, new)
+    for witness in limit_witnesses(design, found):
+        keep(witness)
+    items = [(index, *witness) for index, witness in enumerate(kept)]
+    rows = isolated(partial(_witness, root, design), items, jobs or cpu_pool.capacity(), timeout=300)
+    if lost := [str(call) for (_, call, *_), row in zip(items, rows, strict=True) if row == "worker_lost"]:
+        raise RuntimeError("no worker finished capturing " + ", ".join(lost))
+    return rows
+
+
+def _proves(overload, record):
+    """The operator, the kind of computation that the mapping executes, and what a compiler reads it from."""
+    mapped = record["mapping"], record["exit"]
+    scales = record.get("scales", ())
+    rounds = any(abs(math.frexp(scale)[0]) != 0.5 for scale in scales)
+    return {("computes", *mapped, record["inputs"], tuple(record.get("ranks", ())),
+             tuple(min(n, 2) for n in record.get("terms", ())),
+             tuple(max(-2, min(w, 2)) for w in record.get("weights", ())),
+             tuple((scale < 0, abs(scale) > 1) for scale in scales), record.get("relu", False)),
+            ("written", *mapped, record["written_as"], rounds), ("overload", overload),
+            *(("past", *mapped, limit) for limit in record["past"])}
 
 
 def _obligations(design, mapping, raw, bindings):
@@ -467,12 +494,12 @@ def _region(root, design, name, outcomes, rows):
     for item in region_obligations(design, name):
         rows.append(_emitted(root, design, name, item, len(rows)))
         oblige(len(rows) - 1, item.form, item.exit, item.geometry, item.expect_match)
-    fractional = next(((call, compute, record["exit"]) for call, compute, record in found
+    fractional = next(((call, compute, record) for call, compute, record in found
                        if compute.is_floating_point and any(not s.is_integer() for s in record["scales"])), None)
     if fractional:
-        call, compute, exit_name = fractional
-        index = _witness(root, design, call, compute, name, exit_name, rows, source="region", rounding=torch.floor)
-        oblige(index, "floor", exit_name, "tail", False)
+        call, compute, record = fractional
+        rows.append(_witness(root, design, (len(rows), call, compute, record | {"mapping": name}), torch.floor))
+        oblige(len(rows) - 1, "floor", record["exit"], "tail", False)
     return dict(result, status="probed")
 
 
@@ -525,13 +552,9 @@ def satisfies(row, obligation):
 
 
 def _observations(design, bundles, root):
-    from m2m.coverage import report as inventory
-
     from merlin.testgen.support.coverage import coverage
 
-    path = root / "workload-inventory.json"
-    _write(path, inventory(bundles))
-    results = coverage(design, path, bundles)
+    results = coverage(design, root / "workload-inventory.json", bundles)
     _write(root / "workload-coverage.json", results)
     return {
         "bundles": len(bundles),
@@ -622,8 +645,12 @@ def _outcome(outcome):
 
 
 def generate_support(design, out, bundles=(), *, overloads=None, jobs=None):
-    """Search the installed registry, or only ``overloads``, and derive every mapping's obligations."""
+    """Search the installed registry, or only ``overloads``, and derive every mapping's obligations.
+
+    The calls that the workloads in ``bundles`` make are probed too.
+    """
     import torch
+    from m2m import coverage as m2m_coverage
 
     from merlin.testgen.support.registry import functional_schemas
 
@@ -636,9 +663,13 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None):
         (root / "tests").mkdir(parents=True)
         inventory, functional, excluded = functional_schemas()
         _write(root / "registry.json", inventory)
-        outcomes = search(design, functional if overloads is None else overloads, jobs=jobs)
-        rows = []
-        _witnesses(root, design, outcomes, rows)
+        sites = ()
+        if bundles:
+            workloads = m2m_coverage.report(bundles)
+            _write(root / "workload-inventory.json", workloads)
+            sites = workloads["sites"]
+        outcomes = search(design, functional if overloads is None else overloads, jobs=jobs, sites=sites)
+        rows = _witnesses(root, design, outcomes, jobs)
         mappings = [_mapping(root, design, name, outcomes, rows) for name in design.software["mappings"]]
         mappings += [_region(root, design, name, outcomes, rows)
                      for name in design.software.get("region_mappings", ())]

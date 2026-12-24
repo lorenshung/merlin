@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import multiprocessing
 import os
 import time
 import traceback
 import warnings
 from collections import Counter
+from dataclasses import replace
 from functools import partial
 from multiprocessing import connection
 
@@ -20,8 +22,9 @@ from merlin.compiler.interface.regions import RegionRefused, decode, matches
 from merlin.verification import reference
 from merlin.verification.design_reference import region as region_reference
 
-REFUSED_IMPORTS = 2
+REFUSED_IMPORTS = 4
 WITNESSES = 2
+PROBED = 8
 TIMEOUT_S = 60
 
 
@@ -33,10 +36,16 @@ def probe_types(design):
     return (min(bits), max(bits)) if bits else None
 
 
+def tile_edge(design):
+    return max(m["row_elements"] for m in design.software["memories"].values())
+
+
 def inputs(call, bits):
-    """Full-range values that differ between slots."""
+    """Full-range values that differ between slots, or the smallest value everywhere."""
     rng = np.random.default_rng(42)
     limit = 1 << (bits - 1)
+    if call.lowest:
+        return [np.full(s.shape, -limit, f"int{bits}") for s in call.slots() if s.role == "data"]
     return [rng.integers(-limit, limit, size=s.shape, dtype=f"int{bits}") for s in call.slots() if s.role == "data"]
 
 
@@ -63,7 +72,56 @@ def classify_region(design, module):
         "scales": sorted({float(s) for scale in scales for s in (scale.min(), scale.max())}),
         "relu": any(r.relu for r in regions),
         "inputs": len(block.args),
+        "plain": not counts.any() or all(map(_identity, regions)),
     }
+
+
+def _identity(region):
+    """Whether the result holds the elements of one input unchanged and in order."""
+    linear, order = region.linear, np.arange(region.linear.rows)
+    return bool(np.array_equal(linear.row, order) and np.array_equal(linear.column, order) and not region.relu
+                and (linear.operand == linear.operand[:1]).all() and (linear.weight == 1).all()
+                and not linear.constant.any() and (region.scale is None or (region.scale == 1).all()))
+
+
+def _stores(design):
+    """Each local memory with its rows, the elements in one, and whether it holds sums."""
+    formats = design.numerics["formats"]
+    _, wide = probe_types(design)
+    for name, memory in design.software["memories"].items():
+        bits = formats[memory["format"]]["bits"]
+        yield name, memory["bytes"] * 8 // (bits * memory["row_elements"]), memory["row_elements"], bits == wide
+
+
+def _partial_bits(design):
+    """The widths of the running sums that a multiply-accumulate array keeps."""
+    formats = design.numerics["formats"]
+    return {formats[r["partial_sum"]]["bits"] for r in design.numerics["reductions"].values()}
+
+
+def _past(design, arrays, results):
+    """The hardware limits that this program crosses: a store that one argument or result overfills, and a sum's width."""
+    crossed = []
+    for name, rows, width, sums in _stores(design):
+        for role, held in [("result", results)] if sums else [("input", arrays)]:
+            crossed += [f"{name}:{role}{i}" for i, a in enumerate(held)
+                        if a.ndim and math.prod(a.shape[:-1]) * math.ceil(a.shape[-1] / width) > rows]
+    peak = max((abs(int(e)) for a in results if a.dtype.kind == "i" and a.size for e in (a.min(), a.max())), default=0)
+    return crossed + [f"partial_sum:{bits}" for bits in sorted(_partial_bits(design)) if peak >= 1 << (bits - 1)]
+
+
+def _limit_calls(design, call):
+    """Small versions of a probed call that may cross one hardware limit each, by one long axis."""
+    from merlin.testgen.support.registry import resized, tile_axes
+
+    narrow, _ = probe_types(design)
+    axes = tile_axes(tile_edge(design))
+    for bits in _partial_bits(design):
+        for axis in axes:
+            yield replace(resized(call, {axis: 1 << (bits - 1) - 2 * (narrow - 1)}), lowest=True)
+    for _, rows, _, _ in _stores(design):
+        for axis in axes:
+            yield resized(call, dict.fromkeys(axes, 1) | {axis: rows + 1})
 
 
 def _classify(design, module, sites, overload):
@@ -114,7 +172,8 @@ def attempt(design, call, narrow, compute, held):
             return "mlir_numerical_mismatch"
         if regions is not None and not exact(region_reference(design, regions, arrays), eager):
             return "reference_numerical_mismatch"
-        return record
+        return record | {"past": _past(design, arrays, eager),
+                         "written_as": " ".join(sorted({op.name for op in converted.module.walk()}))}
     except Exception as error:
         return f"{stage}_refused:{type(error).__name__}"
 
@@ -127,15 +186,21 @@ def _screen(config, overload):
 
 
 def _probe(design, types, item):
-    """Try the calls of one overload every way until enough have a mapping or their kind keeps being refused."""
-    from merlin.testgen.support.registry import accept
+    """Try the calls of one overload every way until enough have a mapping or their kind keeps being refused.
+
+    A plain call returns its input unchanged or reads none. Enough means two calls that are not plain and that together
+    show two kinds of computation. The most telling call is tried again with each scalar that rounds.
+    """
+    from merlin.testgen.support.registry import accept, rescaled
 
     _, calls = item
     narrow, wide, _ = types
-    found, reasons, refused = [], Counter(), Counter()
+    found, reasons, refused, tried = [], Counter(), Counter(), 0
     for call in calls:
-        if len({c for c, _, _ in found}) >= WITNESSES:
+        told = [(c, _kind(record)) for c, _, record in found if not record.get("plain")]
+        if tried == PROBED or told and all(len(set(column)) >= WITNESSES for column in zip(*told, strict=True)):
             break
+        tried += bool(found)
         roles = tuple(slot.role for slot in call.slots())
         for compute in accept(call, types, Counter()):
             if refused[compute, roles] >= REFUSED_IMPORTS:
@@ -146,7 +211,20 @@ def _probe(design, types, item):
                 refused[compute, roles] += not result.startswith(("eager", "nonfinite", "result_type"))
             else:
                 found.append((call, compute, result))
+    found.sort(key=lambda witness: (witness[2].get("plain", False), -_kind(witness[2])[-1]))
+    for call in rescaled(found[0][0]) if found else ():
+        for compute in accept(call, types, Counter()):
+            result = attempt(design, call, narrow, compute, (narrow, wide))
+            if isinstance(result, str):
+                reasons[result] += 1
+            else:
+                found.append((call, compute, result))
     return found, reasons
+
+
+def _kind(record):
+    """The mapping, its exit, and whether one result element combines several input elements."""
+    return record["mapping"], record["exit"], max(record.get("terms", (2,))) > 1
 
 
 def isolated(function, items, jobs, timeout=TIMEOUT_S):
@@ -216,15 +294,15 @@ def _serve(function, pipe):
         pipe.send(reply)
 
 
-def search(design, overloads=None, *, jobs=None):
-    """Find witnesses for each overload, by default for the whole registry.
+def search(design, overloads=None, *, jobs=None, sites=()):
+    """Find witnesses for each overload, by default for the whole registry, and for the calls at workload ``sites``.
 
     Returns ``{overload: {"witnesses": [(call, compute, record)], "reasons": {reason: count}}}``.
     A search of some overloads can miss arguments that only the gradient of an omitted one supplies.
     """
     import torch
 
-    from merlin.testgen.support.registry import functional_schemas, join_traced
+    from merlin.testgen.support.registry import functional_schemas, join_traced, workload_calls
 
     if overloads is None:
         _, overloads, _ = functional_schemas()
@@ -234,13 +312,13 @@ def search(design, overloads=None, *, jobs=None):
         return {}
     narrow, wide = (getattr(torch, f"int{b}") for b in bits)
     types = (narrow, wide, torch.float32)
-    tile = max(m["row_elements"] for m in design.software["memories"].values())
-    screened = isolated(partial(_screen, (tile, types, (wide,))), overloads, jobs)
+    screened = isolated(partial(_screen, (tile_edge(design), types, (wide,))), overloads, jobs)
     outcomes = {o: {"witnesses": [], "reasons": Counter({s: 1} if isinstance(s, str) else s.refusals)}
                 for o, s in zip(overloads, screened, strict=True)}
     calls = join_traced({o: s for o, s in zip(overloads, screened, strict=True) if not isinstance(s, str)})
     probe = partial(_probe, design, types)
     items = [(o, c) for o, c in calls.items() if c]
+    items += [(call.overload, [call]) for call in workload_calls(sites) if call.overload in outcomes]
     retry = []
     for (overload, tried), result in zip(items, isolated(probe, items, jobs), strict=True):
         if isinstance(result, str):
@@ -250,6 +328,25 @@ def search(design, overloads=None, *, jobs=None):
     for (overload, _), result in zip(retry, isolated(probe, retry, jobs), strict=True):
         _merge(outcomes[overload], ([], Counter({result: 1})) if isinstance(result, str) else result)
     return outcomes
+
+
+def limit_witnesses(design, found):
+    """For each mapping and exit, the ways that the first probed call able to crosses a hardware limit."""
+    import torch
+
+    if not found:
+        return
+    narrow, wide = (getattr(torch, f"int{b}") for b in probe_types(design))
+    crossed = set()
+    for call, compute, record in found:
+        mapped = record["mapping"], record["exit"]
+        if mapped in crossed or call.source == "workload":
+            continue
+        for limited in _limit_calls(design, call):
+            result = attempt(design, limited, narrow, compute, (narrow, wide))
+            if not isinstance(result, str) and result["past"] and (result["mapping"], result["exit"]) == mapped:
+                crossed.add(mapped)
+                yield limited, compute, result
 
 
 def _merge(outcome, result):
