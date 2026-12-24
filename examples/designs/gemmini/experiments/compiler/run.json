@@ -237,6 +237,7 @@
           "functional",
           "--bundle-env",
           "MERLIN_OPERATOR_PROGRAMS",
+          "--limit-host-work",
           "--timeout",
           "240",
           "--sandbox"

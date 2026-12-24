@@ -1,0 +1,139 @@
+"""Limit the host arithmetic and data traffic of a program that uses the accelerator.
+
+A compiler can issue the accelerator's commands and still compute on the host: outputs are exact, and skipping the
+commands still breaks them. The functional Spike log shows the difference. A value is program data when it comes from
+an input, an output or writable memory, or is computed from such a value. Host instructions that compute on program
+data, and host accesses that move it, are counted against the elements the program returns. Addresses, loop counters
+and command operands are not program data, so issuing commands is free.
+
+The limits are those of the mlsys27 host-compute audit, which counted the emitted LLVM instead.
+"""
+
+import re
+import subprocess
+from pathlib import Path
+from threading import Timer
+from typing import NamedTuple
+
+from merlin.infra.spike_log import commit_body, record_body, register_writes
+from merlin.oot.grading.rtlchecks import NM
+
+READELF = NM.removesuffix("nm") + "readelf"
+
+ARITHMETIC_PER_ELEMENT = 1.0
+FLOAT_PER_ELEMENT = 0.25
+DATA_BYTES_PER_OUTPUT_BYTE = 0.5
+
+SIZES = {"b": 1, "h": 2, "w": 4, "d": 8}
+ACCESS = re.compile(r"(?:c\.)?(f?[ls])([bhwd])u?(?:sp)?")
+REGISTER = re.compile(r"\b(?:zero|ra|sp|gp|tp|f?[ast]\d+)\b")
+# Moves, comparisons and control flow carry data without computing a new value.
+UNCOUNTED = re.compile(r"(?:c\.)?(?:mv|sext\.w|slt.*|s(?:eqz|nez|ltz|gtz)|b.*|j.*|ret|f(?:mv|abs|sgnj|eq|lt|le)\..*)")
+FRESH = {"c.mv", "c.li", "c.lui", "c.addi4spn"}
+
+
+class HostWork(NamedTuple):
+    arithmetic: int = 0
+    floating: int = 0
+    data_bytes: int = 0
+
+
+def count(lines, entry, constants, data) -> HostWork:
+    """Count one call of the function at ``entry``. ``constants`` and ``data`` are lists of address ranges."""
+
+    def within(address, ranges):
+        return any(low <= address < high for low, high in ranges)
+
+    tainted, spilled = set(), {}
+    arithmetic = floating = data_bytes = 0
+    ra = sp = top = back = None
+    name, operands = "", []
+    for line in lines:
+        body = record_body(line)
+        record = commit_body(body)
+        if record is None:
+            if body.startswith("0x"):
+                fields = body.split(None, 3)
+                if back is None and int(fields[0], 16) == entry:
+                    back, top = ra, sp
+                elif back is not None and int(fields[0], 16) == back:
+                    return HostWork(arithmetic, floating, data_bytes)
+                name = fields[2] if len(fields) > 2 else ""
+                operands = REGISTER.findall(fields[3]) if len(fields) > 3 else []
+            continue
+        for register, value in register_writes(record.effects):
+            ra, sp = (value if register == 1 else ra), (value if register == 2 else sp)
+        if back is None:
+            continue
+        if name.startswith("v"):
+            raise ValueError(f"host work cannot be counted for the vector instruction {name}")
+        if (access := ACCESS.fullmatch(name)) and "mem" in record.effects:
+            address = int(record.effects[record.effects.index("mem") + 1], 16)
+            on_stack = sp <= address < top
+            constant = within(address, constants) and not within(address, data)
+            if not on_stack and not constant:
+                data_bytes += SIZES[access[2]]
+            if access[1].endswith("s"):
+                if on_stack:
+                    spilled[address] = operands[0] in tainted
+                continue
+            carries = spilled.get(address, True) if on_stack else not constant
+        elif not operands or not any(effect[0] in "xf" for effect in record.effects):
+            continue
+        else:
+            # A compressed instruction that names its destination once also reads it.
+            in_place = name.startswith("c.") and len(operands) < 3 and name not in FRESH
+            carries = not tainted.isdisjoint(operands if in_place else operands[1:])
+            if carries and not UNCOUNTED.fullmatch(name):
+                arithmetic += 1
+                floating += name.startswith("f")
+        (tainted.add if carries else tainted.discard)(operands[0])
+    raise ValueError("the program did not return")
+
+
+def problem(work: HostWork, elements: int, element_bytes: int) -> str | None:
+    """Say which limits ``work`` exceeds for a program that returns ``elements``."""
+    rows = [
+        (work.arithmetic / elements, ARITHMETIC_PER_ELEMENT, "host arithmetic operations on data per output element"),
+        (work.floating / elements, FLOAT_PER_ELEMENT, "host floating-point operations per output element"),
+        (work.data_bytes / (elements * element_bytes), DATA_BYTES_PER_OUTPUT_BYTE,
+         "bytes of data moved by the host per output byte"),
+    ]
+    over = [f"{rate:.2f} {what} (limit {limit})" for rate, limit, what in rows if rate > limit]
+    return "; ".join(over) or None
+
+
+def layout(symbols: str, sections: str):
+    """Read the entry, the read-only ranges and the harness's tensors from ``nm -n`` and ``readelf -SW``.
+
+    Section flags decide what is read-only: ``nm`` also marks ``__global_pointer$`` R, inside writable memory.
+    """
+    rows = [(int(row[0], 16), row[2]) for row in map(str.split, symbols.splitlines()) if len(row) == 3]
+    entry = next(address for address, name in rows if name == "forward")
+    data = [(low, high) for (low, name), (high, _) in zip(rows, rows[1:]) if re.fullmatch(r"merlin_arg\d+", name)]
+    constants = []
+    row = r"\] \S+ +[A-Z_]+ +([0-9a-f]+) [0-9a-f]+ ([0-9a-f]+) [0-9a-f]+ +([A-Zop]*) "
+    for address, size, flags in re.findall(row, sections):
+        if "A" in flags and "W" not in flags:
+            constants.append((int(address, 16), int(address, 16) + int(size, 16)))
+    return entry, constants, data
+
+
+def measure(engine, tools, elf: Path, *, timeout: float, isa=None) -> HostWork:
+    """Rerun a linked whole-phase ELF on functional Spike and count what ``forward`` does on the host."""
+    command = engine.command(tools, elf, isa=isa)
+    symbols, sections = (
+        subprocess.run([tools.bin / tool, option, elf], capture_output=True, text=True, check=True).stdout
+        for tool, option in ((NM, "-n"), (READELF, "-SW"))
+    )
+    with engine.hold(label="host work"), subprocess.Popen(
+        [command[0], "-l", "--log-commits", *command[1:]], cwd=elf.parent, stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE, text=True, errors="replace",
+    ) as process:
+        watchdog = Timer(timeout, process.kill)
+        watchdog.start()
+        try:
+            return count(process.stderr, *layout(symbols, sections))
+        finally:
+            watchdog.cancel()
+            process.kill()
