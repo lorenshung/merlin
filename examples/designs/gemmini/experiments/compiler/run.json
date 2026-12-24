@@ -238,6 +238,7 @@
           "--bundle-env",
           "MERLIN_OPERATOR_PROGRAMS",
           "--limit-host-work",
+          "--exact-float",
           "--timeout",
           "240",
           "--sandbox"

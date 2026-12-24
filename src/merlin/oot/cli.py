@@ -650,6 +650,8 @@ def _qualify(args) -> int:
             raise ValueError("--runtime-evidence requires --whole-phase or --blocks")
         if args.limit_host_work and not args.whole_phase:
             raise ValueError("--limit-host-work requires --whole-phase")
+        if args.exact_float and not args.whole_phase:
+            raise ValueError("--exact-float requires --whole-phase")
         if args.whole_phase:
             if not (args.fidelity or args.engine):  # a whole phase is graded on RTL unless told otherwise; a
                 # compile-only check executes nothing, so any engine of the target will do for its link
@@ -659,6 +661,7 @@ def _qualify(args) -> int:
             options["runtime_evidence"] = args.runtime_evidence
             options["paired"] = args.paired
             options["limit_host_work"] = args.limit_host_work
+            options["exact_float"] = args.exact_float
             if args.paired and not (args.fidelity or args.engine):
                 options["fidelity"] = "cycle-approx"
             if args.out:
@@ -1262,6 +1265,8 @@ def register(commands) -> None:
                     help="with --whole-phase or --blocks: require Gemmini compute in the measured execution")
     qu.add_argument("--limit-host-work", action="store_true",
                     help="with --whole-phase on functional Spike: fail a program whose host computes on its data")
+    qu.add_argument("--exact-float", action="store_true",
+                    help="with --whole-phase: compare floating outputs byte for byte, not within the float policy")
     qu.add_argument("--paired", action="store_true",
                     help="warm, measure and resume the baseline and candidate separately on Annotated Spike")
     qualified = qu.add_mutually_exclusive_group()

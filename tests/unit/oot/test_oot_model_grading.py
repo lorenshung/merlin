@@ -252,7 +252,7 @@ SPEED = {"slow": 4, "fast": 1, "fast_copy": 1, "picky": 2, "broken": 1}
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
     """Compilers named for their speed; ``fast_copy`` links the same ELFs as ``fast``. Nothing is compiled or run."""
-    state = {"built": [], "executed": [], "running": 0, "peak": 0, "building": 0, "most_built": 0}
+    state = {"built": [], "exact": [], "executed": [], "running": 0, "peak": 0, "building": 0, "most_built": 0}
     lock = threading.Lock()
 
     class Local(engines.Engine):
@@ -280,6 +280,7 @@ def fake(tmp_path, monkeypatch):
         with lock:
             state["building"] += 1
             state["most_built"] = max(state["most_built"], state["building"])
+            state["exact"].append(program.exact_float)
             state["built"].append((repo.name, program.name, kwargs["inputs"], kwargs["goldens"]))
         time.sleep(state.get("build_sleep", 0))
         with lock:
@@ -345,6 +346,14 @@ def test_the_cli_takes_sites_all(tmp_path, fake, capsys):
     assert json.loads(capsys.readouterr().out)["metrics"]["sites_chosen"] == 3
     with pytest.raises(SystemExit):
         cli.main(["qualify", "--sites", "none"])
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_the_cli_compares_whole_phases_exactly_on_request(tmp_path, fake, phases, exact):
+    argv = ["qualify", str(fake["repos"]["fast"]), "--bundle", str(BUNDLE), "--fidelity", "functional",
+            "--sims", str(fake["sims"]), "--verdict", *["--exact-float"] * exact]  # fmt: skip
+    assert cli.main([*argv, "--whole-phase", "--out", str(tmp_path / "o")]) == 0
+    assert fake["exact"] == [exact] * len(phases)
 
 
 # ---- a baseline -----------------------------------------------------------------------------------------

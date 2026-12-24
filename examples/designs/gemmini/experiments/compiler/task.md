@@ -12,7 +12,7 @@ For regions, the following must hold:
 - Every result element equals the reference exactly, floating elements included. Integer inputs cover the full range of their type.
 - Gemmini computes the result. The grader reruns each program with the accelerator commands skipped, and the outputs must then be wrong.
 
-If `tests/capsules/operators` exists, it holds PyTorch calls derived from the design, imported the way a user's program is, with their inputs and expected outputs. Its `README.md` lists them. Run them early and all of them before you finish. The `operators` check compiles and runs the same programs.
+If `tests/capsules/operators` exists, it holds PyTorch calls derived from the design, imported the way a user's program is, with their inputs and expected outputs. Its `README.md` lists them. Run them early and all of them before you finish. The `operators` check compiles and runs the same programs. Every result must have the type that the program returns and equal the reference exactly, floating elements included.
 
 The `operators` check also limits what the host does with a program's data. Per output element, the host may perform at most 1.0 arithmetic operation, of which at most 0.25 floating-point. It may load and store at most 0.5 bytes of data per output byte. Data means inputs, outputs, intermediate tensors and anything computed from them. Computing addresses and issuing commands is free. Copy, pad, widen, scale and rearrange data with Gemmini's own loads and stores, even next to a product.
 
