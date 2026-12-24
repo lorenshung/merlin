@@ -1,0 +1,948 @@
+"""Decode a pure tensor body into the weighted sums it computes, and draw bodies of that form.
+
+``decode`` runs a body on symbolic inputs. An element is a sum of input elements plus a constant until a scalar
+operation makes it anything else. The scalar operations from there on are a tail over that sum, admitted only when it
+equals a declared readout on every value the sum can reach. Known values, tails and movement are evaluated with the
+semantics of ``verification.reference``. Whatever cannot be shown exact raises ``RegionRefused``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import math
+
+import numpy as np
+from xdsl.dialects import arith, func, tensor
+from xdsl.dialects.builtin import (
+    AffineMapAttr, DenseIntOrFPElementsAttr, FixedBitwidthType, Float32Type, Float64Type, FloatAttr, IndexType,
+    IntegerAttr, IntegerType, TensorType, f32, i1, i8, i32,
+)
+from xdsl.dialects.linalg.abstract_ops import LinalgStructuredOperation
+from xdsl.dialects.linalg.attrs import IteratorTypeAttr
+from xdsl.dialects.linalg.ops import GenericOp, IndexOp, ReduceOp, YieldOp
+from xdsl.dialects import math as xmath
+from xdsl.ir import Block
+from xdsl.ir import Region as Body
+from xdsl.ir.affine import AffineDimExpr, AffineExpr, AffineMap
+
+from merlin.compiler.interface import InterfaceError
+from merlin.compiler.interface.structured import _tensor_map
+from merlin.compiler.lower.quant.anchored import Scalar
+from merlin.contracts.numerics.arithmetic import evaluate_scalar, signed_bounds
+from merlin.contracts.numerics.readout import SCALED
+from merlin.contracts.numerics.regions import OPAQUE
+from merlin.verification import reference
+
+COPY = "copy"
+MAX_ELEMENTS = 1 << 22
+MAX_ENUMERATED_SUMS = 1 << 20
+MAX_DISTINCT_TAILS = 1 << 11
+MAX_DRAWN_ITERATIONS = 1 << 14
+
+_MANTISSA = {Float32Type: 24, Float64Type: 53}
+_CONVERSIONS = {
+    "arith.extsi", "arith.trunci", "arith.index_cast", "arith.sitofp", "arith.fptosi", "arith.extf", "arith.truncf",
+}
+_PRODUCTS = {"arith.muli", "arith.mulf", "arith.divf"}
+_SUMS = {"arith.addi": 1, "arith.addf": 1, "arith.subi": -1, "arith.subf": -1}
+_MONOTONE_IN_VARIABLE = {
+    "arith.sitofp", "arith.fptosi", "arith.extf", "arith.truncf", "arith.mulf", "arith.maximumf", "arith.minimumf",
+    "arith.maxsi", "arith.minsi", "math.roundeven",
+}
+_SEES_SIGN_OF_ZERO = {"arith.bitcast", "math.copysign"}
+_ORDERED = {"arith.cmpi": range(2, 6), "arith.cmpf": (*range(2, 6), *range(9, 13))}
+
+
+class RegionRefused(InterfaceError):
+    """A body or region outside the declared linear regions, with a short reason code."""
+
+    def __init__(self, code, op=None, detail=""):
+        self.code, self.op = code, op
+        super().__init__(": ".join(str(part) for part in (code, getattr(op, "name", None), detail) if part))
+
+
+@dataclass(frozen=True)
+class Linear:
+    """``rows`` sums in row-major order. Terms are sorted by row and merged, with no zero weights."""
+
+    rows: int
+    row: np.ndarray
+    operand: np.ndarray
+    column: np.ndarray
+    weight: np.ndarray
+    constant: np.ndarray
+
+
+@dataclass(frozen=True)
+class Region:
+    """One dispatch result. A sum wraps in the accumulator format before its readout.
+
+    ``linear.constant`` has the result's own type for a copy and is int64 for a sum.
+    """
+
+    linear: Linear
+    result: TensorType
+    exit: str
+    scale: np.ndarray | None
+    relu: bool
+
+
+@dataclass(frozen=True)
+class Access:
+    """Source index = matrix @ (output dims + taps) + offset. Outside the source it contributes nothing."""
+
+    operand: int
+    matrix: tuple[tuple[int, ...], ...]
+    offset: tuple[int, ...]
+    weight: int = 1
+
+
+@dataclass(frozen=True)
+class _Step:
+    """A tail operation. Each argument is another step, one constant per row, or None for the sum itself."""
+
+    op: object
+    args: tuple
+
+
+@dataclass(frozen=True)
+class _Value:
+    """One sum per row, then a tail.
+
+    ``terms`` has four rows: output row, operand, input column and weight. Terms and constant count multiples of
+    2**-shift. ``wraps`` is the accumulator type a sum is modulo, when it is not exact.
+    """
+
+    terms: np.ndarray
+    constant: np.ndarray
+    tail: _Step | None = None
+    shift: int = 0
+    wraps: IntegerType | None = None
+
+    @property
+    def known(self):
+        return self.tail is None and not self.terms.size
+
+
+@dataclass(frozen=True)
+class _Case:
+    """Rows sharing one tail. ``unit * sums`` decide it, ``values`` are its results and ``gain`` its rough factor."""
+
+    rows: np.ndarray
+    unit: int
+    sums: np.ndarray
+    values: np.ndarray
+    gain: float
+
+
+def _bounded(size, op=None):
+    if size > MAX_ELEMENTS:
+        raise RegionRefused("oversize", op, size)
+
+
+def _shape(typ):
+    return tuple(typ.get_shape()) if isinstance(typ, TensorType) else ()
+
+
+def _size(typ):
+    shape = _shape(typ)
+    if min(shape, default=1) < 1:
+        raise RegionRefused("unsupported_shape", detail=shape)
+    _bounded(math.prod(shape))
+    return math.prod(shape)
+
+
+def _element(typ):
+    return typ.element_type if isinstance(typ, TensorType) else typ
+
+
+def _storage(element):
+    return reference.storage_dtype(str(element))
+
+
+def _range(element):
+    """The integers an element type holds exactly, or None. A 64-bit type loses one bit to binary64 intervals."""
+    if type(element) in _MANTISSA:
+        return -(1 << _MANTISSA[type(element)]), 1 << _MANTISSA[type(element)]
+    width = 64 if isinstance(element, IndexType) else element.width.data if isinstance(element, IntegerType) else 1
+    return signed_bounds(min(width, 63)) if width > 1 else None
+
+
+def _within(values, bounds):
+    return bounds is not None and bool(((values >= bounds[0]) & (values <= bounds[1])).all())
+
+
+def _bits(design, name):
+    return design.numerics["formats"][name]["bits"]
+
+
+def _known(constant):
+    return _Value(np.zeros((4, 0), np.int64), np.ravel(constant))
+
+
+def _merge(terms):
+    """Sort terms, add up repeated ones and drop zero weights."""
+    _bounded(terms.shape[1])
+    if terms.size:
+        row, operand, column, weight = terms
+        key = (row * (operand.max() + 1) + operand) * (column.max() + 1) + column
+        if (key[1:] <= key[:-1]).any():
+            order = np.argsort(key, kind="stable")
+            start = np.flatnonzero(np.diff(key[order], prepend=-1))
+            weight = np.add.reduceat(weight[order], start)
+            terms = np.stack((*terms[:3, order[start]], weight))
+        if not weight.all():
+            terms = terms[:, weight != 0]
+    return terms
+
+
+def _join(values, constant):
+    """Put the terms of several values into the same rows."""
+    terms = _merge(np.concatenate([value.terms for value in values], axis=1))
+    return _Value(terms, constant, None, values[0].shift,
+                  next((value.wraps for value in values if value.wraps), None))
+
+
+def _add(left, right):
+    return _join([left, right], left.constant + right.constant)
+
+
+def _times(value, factor):
+    """Multiply each row's sum by its integer factor."""
+    largest = max(np.abs(part).max(initial=0) for part in (value.terms[3], value.constant))
+    if float(largest) * float(np.abs(factor).max(initial=0)) >= 2.0**62:
+        raise RegionRefused("may_wrap")
+    factor = np.broadcast_to(factor, value.constant.shape)
+    terms = np.stack((*value.terms[:3], value.terms[3] * factor[value.terms[0]]))
+    return replace(value, terms=_merge(terms), constant=value.constant * factor)
+
+
+def _take(value, rows):
+    """Select rows, repeating their terms and tail constants."""
+    terms = value.terms
+    if terms.size:
+        counts = np.bincount(terms[0], minlength=value.constant.size)
+        starts, counts = (np.cumsum(counts) - counts)[rows], counts[rows]
+        _bounded(int(counts.sum()))
+        at = np.arange(counts.sum()) + np.repeat(starts - np.cumsum(counts) + counts, counts)
+        terms = np.stack((np.repeat(np.arange(rows.size), counts), *terms[1:, at]))
+    return replace(value, terms=terms, constant=value.constant[rows], tail=_take_tail(value.tail, rows))
+
+
+def _integers(constant):
+    """The same values as int64, or None when they are not all integers."""
+    if constant.dtype.kind in "iub":
+        return constant.astype(np.int64, copy=False)
+    wide = constant.astype(np.float64)
+    exact = (np.abs(wide) <= 2.0**53) & (wide == np.rint(wide))
+    return wide.astype(np.int64) if exact.all() else None
+
+
+def _whole(value):
+    """The value as integer sums over a power of two, or None."""
+    constant, shift = _integers(value.constant), 0
+    if constant is None:
+        constant, shift = _integers(value.constant.astype(np.float64) * 2.0**24), 24
+        if constant is None:
+            return None
+        low = int(np.bitwise_or.reduce(constant))
+        shift -= min(24, (low & -low).bit_length() - 1)
+        constant >>= 24 - shift
+    terms = value.terms * [[1], [1], [1], [1 << shift]]
+    return replace(value, terms=terms, constant=constant, shift=value.shift + shift)
+
+
+def _aligned(values):
+    """The values as integer sums over one power of two, or None."""
+    parts = [_whole(value) for value in values]
+    if any(part is None for part in parts):
+        return None
+    shift = max(part.shift for part in parts)
+    return [replace(_times(part, 1 << shift - part.shift), shift=shift) if part.shift < shift else part
+            for part in parts]
+
+
+def _alike(values):
+    """The values with constants of one type over one power of two, or None."""
+    return values if len({(value.constant.dtype, value.shift) for value in values}) == 1 else _aligned(values)
+
+
+def _same_sum(left, right):
+    return left.terms is right.terms and left.constant is right.constant or (
+        (left.shift, left.wraps) == (right.shift, right.wraps)
+        and np.array_equal(left.terms, right.terms) and np.array_equal(left.constant, right.constant))
+
+
+def _steps(tail, found=None):
+    """Every distinct step and constant of a tail by identity, arguments first."""
+    found = {} if found is None else found
+    if tail is not None and id(tail) not in found:
+        for arg in tail.args if isinstance(tail, _Step) else ():
+            _steps(arg, found)
+        found[id(tail)] = tail
+    return found
+
+
+def _take_tail(tail, rows):
+    built = {id(None): None}
+    for key, node in _steps(tail).items():
+        built[key] = (replace(node, args=tuple(built[id(arg)] for arg in node.args)) if isinstance(node, _Step)
+                      else node[rows])
+    return built[id(tail)]
+
+
+def _evaluate(op, args):
+    """One operation under the reference semantics.
+
+    Poison and a non-finite result of finite inputs are refused.
+    """
+    args = [np.asarray(arg, _storage(_element(value.type))) for arg, value in zip(args, op.operands, strict=True)]
+    if op.name == "arith.fptosi" and not _within(np.trunc(args[0].astype(np.float64)), _range(op.results[0].type)):
+        raise RegionRefused("undefined_value", op)
+    value, = reference.evaluate_op(op, dict(zip(map(id, op.operands), args)))
+    if value.dtype.kind not in "iub" and not np.isfinite(value).all() and all(
+            arg.dtype.kind in "iub" or np.isfinite(arg).all() for arg in args):
+        raise RegionRefused("undefined_value", op)
+    return value
+
+
+def _run(value, sums):
+    """What a value and each step of its tail are for each of ``sums``, by step identity."""
+    values = {id(None): np.ldexp(sums, -value.shift) if value.shift else sums}
+    for key, node in _steps(value.tail).items():
+        values[key] = _evaluate(node.op, [values[id(arg)] for arg in node.args]) if isinstance(node, _Step) else node
+    return values
+
+
+def _is_clamp(step):
+    """``select(x < c, c, x)`` and its variants: the larger or the smaller of a value and a constant."""
+    condition, *chosen = step.args
+    if not isinstance(condition, _Step) or not any(isinstance(arg, np.ndarray) for arg in chosen):
+        return False
+    return (condition.op.predicate.value.data in _ORDERED.get(condition.op.name, ())
+            and {id(arg) for arg in condition.args} == {id(arg) for arg in chosen})
+
+
+def _is_monotone(value, ends):
+    """Whether every step of the tail is monotone in the sum between its two extreme values."""
+    values = _run(value, ends)
+    for node in _steps(value.tail).values():
+        if not isinstance(node, _Step) or node.op.name in _ORDERED:
+            continue
+        name = node.op.name
+        varying = [arg for arg in node.args if not isinstance(arg, np.ndarray)]
+        if name == "arith.select":
+            monotone = _is_clamp(node)
+        elif name == "arith.trunci":
+            monotone = np.array_equal(values[id(node)], values[id(node.args[0])])
+        else:
+            by_constant = name == "arith.divf" and isinstance(node.args[1], np.ndarray)
+            monotone = len(varying) == 1 and (by_constant or name in _MONOTONE_IN_VARIABLE)
+        if not monotone:
+            return False
+    return True
+
+
+def _run_ends(result, low, high):
+    """Both ends of every run of a monotone ``result``. A monotone readout equal there is equal everywhere."""
+    first, last = (int(end) for end in result(np.array([low, high])))
+    sign = 1 if first <= last else -1
+    if abs(last - first) >= MAX_ENUMERATED_SUMS:
+        raise RegionRefused("tail_domain")
+    level = np.arange(sign * first + 1, sign * last + 1)
+    below, above = np.full(level.size, low), np.full(level.size, high)
+    while (above - below > 1).any():
+        middle = (below + above) // 2
+        reached = sign * result(middle) >= level
+        below, above = np.where(reached, below, middle), np.where(reached, middle, above)
+    return np.unique(np.concatenate(([low, high], below, above)))
+
+
+def _gain(tail):
+    """The factor a tail multiplies its sum by, ignoring rounding, offsets and clamps."""
+    if not isinstance(tail, _Step):
+        return 1.0
+    gain = _gain(next(arg for arg in reversed(tail.args) if not isinstance(arg, np.ndarray)))
+    factor = next((float(arg.item()) for arg in tail.args if isinstance(arg, np.ndarray)), 1.0) or 1.0
+    return {"arith.mulf": gain * factor, "arith.divf": gain / factor}.get(tail.op.name, gain)
+
+
+def _narrow(sums, scale, bits, relu):
+    """The declared scaled readout: binary32 product, round to nearest even, saturate."""
+    low, high = signed_bounds(bits)
+    return np.clip(np.rint(np.asarray(sums, np.float32) * scale), 0 if relu else low, high).astype(np.int64)
+
+
+def _scale(case, bits, relu):
+    """``(scale, divisor)`` whose readout of ``sum / divisor`` is the tail on every sum, or None."""
+    for divisor, sums in ((case.unit, case.sums), (1, case.unit * case.sums)):
+        near = np.float32(case.gain * divisor)
+        for scale in (near, np.nextafter(near, np.float32(0)), np.nextafter(near, np.float32(np.inf))):
+            if abs(float(scale)) < 2.0**96 and np.array_equal(_narrow(sums, scale, bits, relu), case.values):
+                return scale, divisor
+    return None
+
+
+def _wrapping(design):
+    """The accumulator types of regions whose declared addition wraps."""
+    formats = {row["result"] for row in design.software.get("region_mappings", {}).values()}
+    for reduction in design.numerics.get("reductions", {}).values():
+        if reduction["accumulator"] in formats:
+            bits = _bits(design, reduction["accumulator"])
+            low, high = signed_bounds(bits)
+            if evaluate_scalar(design.numerics["functions"][reduction["add"]], high, 1) == low:
+                yield IntegerType(bits)
+
+
+class _Decoder:
+    def __init__(self, design, block):
+        self.design = design
+        self.wrapping = set(_wrapping(design))
+        self.inputs = [_element(arg.type) for arg in block.args]
+        bounds = [signed_bounds(e.width.data) if isinstance(e, IntegerType) and e != i1 else (np.nan, np.nan)
+                  for e in self.inputs]
+        self.low, self.high = np.array(bounds, np.float64).reshape(-1, 2).T
+        self.env = {}
+        for operand, arg in enumerate(block.args):
+            rows = np.arange(_size(arg.type))
+            terms = np.stack((rows, np.full_like(rows, operand), rows, np.ones_like(rows)))
+            self.env[arg] = _Value(terms, np.zeros(rows.size, _storage(self.inputs[operand])))
+
+    def interval(self, value):
+        """Each row's smallest and largest sum over all input values. NaN when an input is not an integer."""
+        row, operand, _, weight = value.terms
+        ends = weight * self.low[operand], weight * self.high[operand]
+        return tuple(value.constant + np.bincount(row, side(*ends), value.constant.size)
+                     for side in (np.minimum, np.maximum))
+
+    def fits(self, value, element):
+        return value.shift <= 64 and all(_within(side, _range(element)) for side in self.interval(value))
+
+    def settle(self, value, element, op):
+        """Admit a sum that is exact, or wraps as the accumulator does. None when a float would round."""
+        if not value.wraps and self.fits(value, element):
+            return value
+        if element in self.wrapping and not np.isnan(self.interval(value)[0]).any():
+            return replace(value, wraps=element)
+        if isinstance(element, (IntegerType, IndexType)):
+            raise RegionRefused("may_wrap", op)
+        return None
+
+    def scalar(self, op, args):
+        """Apply one operation row by row."""
+        if len(op.results) != 1 or op.regions or op.name in _SEES_SIGN_OF_ZERO:
+            raise RegionRefused("unsupported_operation", op)
+        if all(arg.known for arg in args):
+            return _known(_evaluate(op, [arg.constant for arg in args]))
+        summed = self.summed(op, args) if all(arg.tail is None for arg in args) else None
+        if summed is not None:
+            return summed
+        base, *others = (arg for arg in args if not arg.known)
+        if not all(_same_sum(arg, base) for arg in others):
+            raise RegionRefused("not_linear", op)
+        return replace(base, tail=_Step(op, tuple(arg.constant if arg.known else arg.tail for arg in args)))
+
+    def summed(self, op, args):
+        """The result when it is a sum again, or None."""
+        name, element = op.name, _element(op.results[0].type)
+        if name in _CONVERSIONS:
+            value, = args
+            whole = not value.shift or name in ("arith.extf", "arith.truncf")
+            return value if whole and not value.wraps and self.fits(value, element) else None
+        if name == "arith.select":
+            condition, *sides = args
+            sides = _alike(sides)
+            if not condition.known or sides is None:
+                return None
+            mask = condition.constant.astype(bool)
+            kept = [replace(side, terms=side.terms[:, chosen[side.terms[0]]])
+                    for side, chosen in zip(sides, (mask, ~mask))]
+            return _join(kept, np.where(mask, sides[0].constant, sides[1].constant))
+        if name in _PRODUCTS:
+            value, factor = args
+            if value.known and name != "arith.divf":
+                value, factor = factor, value
+            if not factor.known:
+                raise RegionRefused("product_of_inputs", op)
+            if name == "arith.divf":
+                divisor = factor.constant.astype(np.float64)
+                if not (np.abs(np.frexp(divisor)[0]) == 0.5).all():
+                    return None
+                factor = _known(1 / divisor)
+            value, factor = _whole(value), _whole(factor)
+            if value is None or factor is None:
+                return None
+            product = replace(_times(value, factor.constant), shift=value.shift + factor.shift)
+            return self.settle(product, element, op)
+        if name not in _SUMS or (args := _aligned(args)) is None:
+            return None
+        left, right = args
+        return self.settle(_add(left, _times(right, _SUMS[name])), element, op)
+
+    def extract(self, op, source, indices):
+        if not all(index.known for index in indices):
+            raise RegionRefused("data_dependent_index", op)
+        return _take(source, self.elements([index.constant for index in indices], op.operands[0], op))
+
+    @staticmethod
+    def elements(indices, tensor_value, op):
+        """Row-major element numbers of one index array per axis."""
+        try:
+            return np.ravel_multi_index(tuple(indices), _shape(tensor_value.type)) if indices else np.zeros(1, np.int64)
+        except ValueError as error:
+            raise RegionRefused("index_out_of_bounds", op) from error
+
+    def structured(self, op):
+        """Run a loop nest over its whole iteration space at once."""
+        if isinstance(op, ReduceOp):
+            rank = len(_shape(op.input.type))
+            axes = [AffineExpr.dimension(i) for i in range(rank) if i not in op.dimensions.get_values()]
+            maps, parallel = [AffineMap.identity(rank), AffineMap(rank, 0, tuple(axes))], len(axes) == rank
+        else:
+            maps = [attr.data for attr in op.get_indexing_maps()]
+            parallel = all(attr.data.value == "parallel" for attr in op.get_iterator_types())
+        extents = {expr.position: size for value, indexing in zip(op.operands, maps, strict=True)
+                   for expr, size in zip(indexing.results, _shape(value.type)) if isinstance(expr, AffineDimExpr)}
+        if any(indexing.num_symbols or indexing.num_dims != len(extents) for indexing in maps):
+            raise RegionRefused("unsupported_operation", op)
+        dims = tuple(extents[i] for i in range(len(extents)))
+        points = math.prod(dims)
+        _bounded(points, op)
+        index = [axis.ravel() for axis in np.indices(dims)] if dims else []
+
+        def at(value, indexing):
+            """The element each point touches. None when point ``i`` touches element ``i``."""
+            if indexing == AffineMap.identity(len(dims)) and _shape(value.type) == dims:
+                return None
+            axes = [np.broadcast_to(expr.eval(index, []), points) for expr in indexing.results]
+            return np.broadcast_to(self.elements(axes, value, op), points)
+
+        body = op.regions[0].block
+        outputs = list(zip(op.operands, body.args, maps))[-len(op.results):]
+        accumulators = () if parallel else [arg for _, arg, _ in outputs]
+        combiners = [self.combiner(op, value, arg) for value, arg in zip(body.last_op.operands, accumulators)]
+        local = {}
+        for value, arg, indexing in zip(op.operands, body.args, maps, strict=True):
+            if arg.uses and arg not in accumulators:
+                where = at(value, indexing)
+                local[arg] = self.env[value] if where is None else _take(self.env[value], where)
+        for inner in body.ops:
+            if inner is body.last_op or inner in combiners:
+                continue
+            args = [local[v] if v in local else self.widened(v, points, inner) for v in inner.operands
+                    if not isinstance(v.type, TensorType)]
+            if isinstance(inner, IndexOp):
+                local[inner.results[0]] = _known(index[inner.dim.value.data])
+            elif isinstance(inner, tensor.ExtractOp):
+                local[inner.results[0]] = self.extract(inner, self.env[inner.tensor], args)
+            elif isinstance(inner, arith.ConstantOp):
+                local[inner.results[0]] = self.constant(inner, points)
+            else:
+                local[inner.results[0]] = self.scalar(inner, args)
+        results = []
+        for i, (init, arg, indexing) in enumerate(outputs):
+            source = body.last_op.operands[i] if parallel else next(v for v in combiners[i].operands if v is not arg)
+            value, to = local[source] if source in local else self.widened(source, points, op), at(init, indexing)
+            if not parallel:
+                value = self.reduced(op, value, np.arange(points) if to is None else to, init)
+            elif to is not None:
+                size = _size(init.type)
+                if points != size or not np.bincount(to, minlength=size).all():
+                    raise RegionRefused("partial_write", op)
+                value = _take(value, np.argsort(to))
+            results.append(value)
+        return results
+
+    @staticmethod
+    def combiner(op, value, accumulator):
+        """The addition that folds one point into the running result."""
+        add = value.owner
+        if (getattr(add, "name", None) not in ("arith.addi", "arith.addf") or accumulator not in add.operands
+                or len(list(accumulator.uses)) != 1 or len(list(value.uses)) != 1):
+            raise RegionRefused("not_linear", op)
+        return add
+
+    def reduced(self, op, value, to, init):
+        """Add points into the rows ``to``. Every partial sum has to be exact, whatever the order."""
+        parts = _aligned([value, self.env[init]])
+        if parts is None or any(part.tail is not None for part in parts):
+            raise RegionRefused("not_linear", op)
+        points, start = parts
+        constant = np.zeros_like(start.constant)
+        np.add.at(constant, to, points.constant)
+        moved = _merge(np.stack((to[points.terms[0]], *points.terms[1:])))
+        total = _add(replace(points, terms=moved, constant=constant), start)
+        element = _element(init.type)
+        partial = [first + np.bincount(to, side(each, 0), start.constant.size) for first, each, side in
+                   zip(self.interval(start), self.interval(points), (np.minimum, np.maximum))]
+        if not all(_within(side, _range(element)) for side in partial):
+            if isinstance(element, (Float32Type, Float64Type)):
+                raise RegionRefused("inexact_float", op)
+            total = replace(total, wraps=element)
+        return self.settle(total, element, op)
+
+    def widened(self, value, points, op):
+        """A scalar from outside a loop nest, at every point."""
+        if value not in self.env:
+            raise RegionRefused("unsupported_operation", op)
+        return _take(self.env[value], np.zeros(points, np.int64))
+
+    @staticmethod
+    def constant(op, points):
+        return _known(np.broadcast_to(np.ravel(_evaluate(op, [])), points))
+
+    def moved(self, op):
+        """Follow element numbers through a movement operation, then gather those elements."""
+        parts = [self.env[value] for value in op.operands]
+        starts = np.cumsum([0, *(part.constant.size for part in parts)])
+        if isinstance(op, tensor.FromElementsOp):
+            at = np.arange(starts[-1])
+        else:
+            env = {id(value): np.arange(start, end).reshape(_shape(value.type))
+                   for value, start, end in zip(op.operands, starts, starts[1:])}
+            at = reference.evaluate_op(op, env)[0].ravel()
+        first, last = np.searchsorted(starts, (at.min(), at.max()), side="right") - 1
+        if first == last:
+            return _take(parts[first], at - starts[first])
+        parts = _alike(parts)
+        if parts is None or any(part.tail is not None for part in parts):
+            raise RegionRefused("not_linear", op)
+        placed = [replace(part, terms=part.terms + [[start], [0], [0], [0]]) for part, start in zip(parts, starts)]
+        return _take(_join(placed, np.concatenate([part.constant for part in parts])), at)
+
+    def run(self, op):
+        sizes = [_size(value.type) for value in (*op.operands, *op.results)]
+        if isinstance(op, (LinalgStructuredOperation, ReduceOp)):
+            return self.structured(op)
+        args = [self.env[value] for value in op.operands]
+        if op.name in ("tensor.empty", "arith.constant"):
+            return [self.constant(op, sizes[-1])]
+        if op.name in ("tensor.collapse_shape", "tensor.expand_shape"):
+            return args
+        if op.name == "tensor.splat":
+            return [self.widened(op.operands[0], sizes[-1], op)]
+        if isinstance(op, tensor.ExtractOp):
+            return [self.extract(op, *args[:1], args[1:])]
+        if op.name.startswith("tensor."):
+            return [self.moved(op)]
+        if op.name.startswith(("arith.", "math.")):
+            return [self.scalar(op, args)]
+        raise RegionRefused("unsupported_operation", op)
+
+    def cases(self, value):
+        """Split rows by tail constants and pick the sums that decide each tail."""
+        rows, constant = value.constant.size, _integers(value.constant)
+        low, high = self.interval(value)
+        if constant is None or np.isnan(low).any():
+            raise RegionRefused("not_integer", getattr(value.tail, "op", None))
+        unit = np.ones(rows, np.int64)
+        if value.wraps:
+            low, high = (np.full(rows, bound) for bound in _range(value.wraps))
+        elif value.terms.size:
+            start = np.flatnonzero(np.diff(value.terms[0], prepend=-1))
+            row = value.terms[0, start]
+            unit[row] = np.gcd(np.gcd.reduceat(value.terms[3], start), constant[row])
+        group = np.zeros(rows, np.int64)
+        for part in (unit, *_steps(value.tail).values()):
+            if isinstance(part, np.ndarray) and (part != part[0]).any():
+                part = np.unique(part, return_inverse=True)[1]
+                group = np.unique(group * (part.max() + 1) + part, return_inverse=True)[1]
+        order = np.argsort(group, kind="stable")
+        if group.max() >= MAX_DISTINCT_TAILS:
+            raise RegionRefused("oversize", getattr(value.tail, "op", None))
+        groups = np.split(order, np.flatnonzero(np.diff(group[order])) + 1)
+        return [self.case(value, at, int(unit[at[0]]), int(low[at].min()), int(high[at].max()),
+                          min(MAX_ENUMERATED_SUMS, MAX_ELEMENTS // len(groups))) for at in groups]
+
+    @staticmethod
+    def case(value, rows, unit, low, high, budget):
+        low, high = low // unit, high // unit
+        shared = replace(value, tail=_take_tail(value.tail, rows[:1]))
+
+        def result(sums):
+            return _run(shared, unit * sums)[id(shared.tail)]
+
+        if high - low < budget:
+            sums = np.arange(low, high + 1)
+        elif value.tail is None:
+            sums = np.array([low, high])
+        elif _is_monotone(shared, unit * np.array([low, high])):
+            sums = _run_ends(result, low, high)
+        else:
+            raise RegionRefused("tail_domain", value.tail.op)
+        return _Case(rows, unit, sums, result(sums), _gain(shared.tail) / 2.0**value.shift)
+
+    def region(self, value, result):
+        """Match one result with a copy or a declared exit."""
+        element, cases = _element(result), None
+        if value.tail is not None:
+            cases = self.cases(value)
+            if all(np.array_equal(case.unit * case.sums, case.values) for case in cases):
+                value = replace(value, tail=None)
+        if self.copies(value, element):
+            constant = value.constant.astype(_storage(element))
+            return Region(Linear(constant.size, *value.terms, constant), result, COPY, None, False)
+        exits = {name: binding for mapping in self.design.software.get("region_mappings", {})
+                 for name, binding in self.design.software.get("readout_bindings", {}).get(mapping, {}).items()}
+        code = "no_readout"
+        for name, binding in exits.items():
+            readout = self.design.numerics["readouts"][name]
+            bits = _bits(self.design, readout["output"])
+            if element != IntegerType(bits) or readout["steps"] not in ([], SCALED):
+                continue
+            row, operand, column, weight = value.terms
+            constant = _integers(value.constant)
+            if not readout["steps"]:
+                if value.tail is None:
+                    linear = Linear(constant.size, row, operand, column, weight, constant)
+                    return Region(linear, result, name, None, False)
+            else:
+                cases = cases or self.cases(value)
+                for relu in (False, True)[:1 + ("relu_after_narrow" in binding)]:
+                    found = [_scale(case, bits, relu) for case in cases]
+                    if None in found:
+                        continue
+                    scale, divisor = np.empty(constant.size, np.float32), np.empty(constant.size, np.int64)
+                    for case, pair in zip(cases, found):
+                        scale[case.rows], divisor[case.rows] = pair
+                    linear = Linear(constant.size, row, operand, column, weight // divisor[row], constant // divisor)
+                    return Region(linear, result, name, scale, relu)
+            code = "tail_mismatch"
+        raise RegionRefused(code, getattr(value.tail, "op", None), element)
+
+    def copies(self, value, element):
+        """Whether every row is one unchanged input element, or a constant of the result's own type."""
+        row, operand, _, weight = value.terms
+        return (value.tail is None and not value.wraps and not value.shift
+                and isinstance(element, FixedBitwidthType) and element.bitwidth % 8 == 0
+                and (isinstance(element, IntegerType) or value.constant.dtype == _storage(element))
+                and all(self.inputs[i] == element for i in np.unique(operand))
+                and bool((weight == 1).all()) and bool((row[1:] > row[:-1]).all()) and not value.constant[row].any())
+
+
+def decode(design, block):
+    """The regions a pure tensor body computes, one per result. Raises ``RegionRefused``."""
+    op = None
+    try:
+        decoder = _Decoder(design, block)
+        for op in block.ops:
+            if op is not block.last_op:
+                decoder.env.update(zip(op.results, decoder.run(op), strict=True))
+        return tuple(decoder.region(decoder.env[value], value.type) for value in block.last_op.operands)
+    except reference.ReferenceError as error:
+        raise RegionRefused("unsupported_operation", op, error) from error
+
+
+def check(design, name, regions, input_types):
+    """Raise ``RegionRefused`` unless the declared row admits every region.
+
+    A sum is bounded only by its result format. A path through the mesh also has to keep each partial sum in the
+    design's ``partial_sum`` format. Splitting a sum into panels that do is the target compiler's work.
+    """
+    row = design.software.get("region_mappings", {}).get(name)
+    if row is None:
+        raise RegionRefused("undeclared_mapping", detail=name)
+    for region in regions:
+        if row["result"] == OPAQUE or region.exit == COPY:
+            if row["result"] != OPAQUE or region.exit != COPY:
+                raise RegionRefused("undeclared_exit", detail=f"{name} {region.exit}")
+            continue
+        linear, binding = region.linear, design.software["readout_bindings"][name].get(region.exit)
+        if binding is None or region.relu and "relu_after_narrow" not in binding:
+            raise RegionRefused("undeclared_exit", detail=f"{name} {region.exit}")
+        formats = {IntegerType(_bits(design, fmt)) for fmt in row["inputs"]}
+        if any(_element(input_types[operand]) not in formats for operand in np.unique(linear.operand)):
+            raise RegionRefused("input_format", detail=name)
+        low, high = row["weights"]
+        if not _within(linear.weight, (low, high)):
+            raise RegionRefused("weight_range", detail=name)
+        if row["terms"] is not None and np.bincount(linear.row).max(initial=0) > row["terms"]:
+            raise RegionRefused("term_count", detail=name)
+
+
+def matches(design, regions, input_types):
+    """The declared rows that admit every region, in declaration order."""
+    names = []
+    for name in design.software.get("region_mappings", {}):
+        try:
+            check(design, name, regions, input_types)
+        except RegionRefused:
+            continue
+        names.append(name)
+    return names
+
+
+def emit(design, result_shape, taps, accesses, input_types, *, constant=0, exit=COPY, scale=None, relu=False):
+    """Build a body from affine accesses.
+
+    A copy overlays its accesses in order on ``constant``. Any other exit adds them to ``constant`` over every tap and
+    applies the declared readout. A copy without inputs is a byte tensor.
+    """
+    copied = exit == COPY
+    if copied:
+        element = _element(input_types[0]) if input_types else i8
+    else:
+        readout = design.numerics["readouts"][exit]
+        element = IntegerType(_bits(design, readout["input"]))
+    block = Block(arg_types=input_types)
+    outer = Scalar(block)
+    fill = arith.ConstantOp((IntegerAttr if isinstance(element, IntegerType) else FloatAttr)(constant, element))
+    block.add_op(fill)
+    result = outer.emit(tensor.SplatOp, fill.result, [], TensorType(element, result_shape))
+
+    dims = (*result_shape, *taps)
+    window = [outer.emit(tensor.EmptyOp, [], TensorType(i8, taps))] if taps else []
+    body = Block(arg_types=[*[i8] * len(window), element])
+    b, accumulator = Scalar(body), body.args[-1]
+    index = [b.emit(IndexOp, i) for i in range(len(dims))]
+    total = accumulator if copied else None
+    for access in accesses:
+        value, inside = _read(b, block.args[access.operand], access, dims, index)
+        if copied:
+            total = value if inside is None else b.emit(arith.SelectOp, inside, value, total)
+            continue
+        if value.type != element:
+            value = b.emit(arith.ExtSIOp, value, element)
+        if access.weight != 1:
+            value = b.emit(arith.MuliOp, value, b.constant(access.weight, element))
+        if inside is not None:
+            value = b.emit(arith.SelectOp, inside, value, b.constant(0, element))
+        total = value if total is None else b.emit(arith.AddiOp, total, value)
+    if not copied:
+        total = accumulator if total is None else b.emit(arith.AddiOp, accumulator, total)
+    body.add_op(YieldOp(total))
+    axes = [AffineExpr.dimension(i) for i in range(len(dims))]
+    maps = [axes[len(result_shape):]] * len(window) + [axes[:len(result_shape)]]
+    result = outer.emit(
+        GenericOp, window, [result], Body(body), [AffineMapAttr(AffineMap(len(dims), 0, tuple(m))) for m in maps],
+        [IteratorTypeAttr.parallel()] * len(result_shape) + [IteratorTypeAttr.reduction()] * len(taps), [result.type])
+    if scale is not None:
+        result = _scaled(block, result, scale, _bits(design, readout["output"]), relu)
+    block.add_op(func.ReturnOp(result))
+    return block
+
+
+def _read(b, source, access, dims, index):
+    """One input element and whether it exists. The flag is None when every index is inside."""
+    inside, position = None, []
+    for coefficients, offset, extent in zip(access.matrix, access.offset, _shape(source.type), strict=True):
+        ends = [sorted((0, factor * (size - 1))) for factor, size in zip(coefficients, dims, strict=True)]
+        at = b.constant(offset, IndexType())
+        for factor, axis in zip(coefficients, index):
+            if factor:
+                at = b.emit(arith.AddiOp, at, b.emit(arith.MuliOp, axis, b.constant(factor, IndexType())))
+        if offset + sum(low for low, _ in ends) < 0 or offset + sum(high for _, high in ends) >= extent:
+            clamped = b.emit(arith.MinSIOp, b.emit(arith.MaxSIOp, at, b.constant(0, IndexType())),
+                             b.constant(extent - 1, IndexType()))
+            exists = b.emit(arith.CmpiOp, at, clamped, "eq")
+            inside, at = exists if inside is None else b.emit(arith.AndIOp, inside, exists), clamped
+        position.append(at)
+    return b.emit(tensor.ExtractOp, source, position, source.type.element_type), inside
+
+
+def _scaled(block, result, scale, bits, relu):
+    """Append the declared scaled readout with one binary32 scale, or one per output."""
+    scales = np.broadcast_to(np.asarray(scale, np.float32).ravel(), _size(result.type)).tolist()
+    gains = arith.ConstantOp(DenseIntOrFPElementsAttr.from_list(TensorType(f32, _shape(result.type)), scales))
+    block.add_op(gains)
+
+    def compute(body):
+        b, (value, gain, _) = Scalar(body), body.args
+        if relu:
+            value = b.emit(arith.MaxSIOp, value, b.constant(0, value.type))
+        value = b.emit(xmath.RoundEvenOp, b.emit(arith.MulfOp, b.emit(arith.SIToFPOp, value, f32), gain))
+        low, high = (b.emit(arith.ConstantOp, FloatAttr(float(bound), f32)) for bound in signed_bounds(bits))
+        value = b.emit(arith.MinimumfOp, b.emit(arith.MaximumfOp, value, low), high)
+        body.add_op(YieldOp(b.emit(arith.FPToSIOp, value, IntegerType(bits))))
+
+    identity = AffineMap.identity(len(_shape(result.type)))
+    return _tensor_map(block, [result, gains.result], IntegerType(bits), compute, input_maps=[identity, identity])
+
+
+def draw(design, name, exit, rng, max_dim):
+    """A random body whose first legal row is ``name``, with this exit and one result dimension of ``max_dim``.
+
+    The record gives its result and tap sizes and its input count. A copy is sometimes a fill, which has no inputs and
+    records no count.
+    """
+    row = design.software["region_mappings"][name]
+    copied = exit == COPY
+    for _ in range(1000):
+        loops = [max_dim]
+        for _ in range(rng.randrange(4)):
+            loops.append(rng.randint(1, max(1, min(max_dim, MAX_DRAWN_ITERATIONS // math.prod(loops)))))
+        summed = 0 if copied else rng.randrange(min(3, len(loops)))
+        taps, shape = loops[1:summed + 1], loops[:1] + loops[summed + 1:]
+        rng.shuffle(shape)
+        shared = rng.choice((i8, i32, f32))
+        filled = copied and rng.random() < 1 / 8
+        accesses, types = [], []
+        for operand in range(0 if filled else rng.randint(1, 3)):
+            access, extents = _drawn_access(rng, operand, shape, taps, rng.randint(*row["weights"]) or 1)
+            accesses.append(access)
+            element = shared if copied else IntegerType(_bits(design, rng.choice(row["inputs"])))
+            types.append(TensorType(element, extents))
+        options = {"constant": rng.choice((0, rng.randint(-128, 127))), "exit": exit}
+        if not copied and design.numerics["readouts"][exit]["steps"]:
+            options |= _drawn_readout(design, name, exit, rng, shape, taps, accesses, types)
+        block = _drawn_fill(rng, shape, shared) if filled else emit(design, shape, taps, accesses, types, **options)
+        try:
+            regions = decode(design, block)
+        except RegionRefused:
+            continue
+        if (regions[0].exit == exit and (filled or regions[0].linear.row.size)
+                and next(iter(matches(design, regions, types)), None) == name):
+            record = {f"d{i}": size for i, size in enumerate(shape)} | {f"tap{i}": size for i, size in enumerate(taps)}
+            return block, record if filled else record | {"inputs": len(types)}
+    raise RegionRefused("no_legal_draw", detail=f"{name} {exit}")
+
+
+def _drawn_fill(rng, shape, element):
+    """One random constant of ``element`` in every output."""
+    if element == f32:
+        value = FloatAttr(float(np.float32(rng.uniform(-128, 128))), f32)
+    else:
+        value = IntegerAttr(rng.randint(*signed_bounds(element.width.data)), element)
+    block = Block()
+    outer = Scalar(block)
+    fill = outer.emit(arith.ConstantOp, value)
+    block.add_op(func.ReturnOp(outer.emit(tensor.SplatOp, fill, [], TensorType(element, shape))))
+    return block
+
+
+def _drawn_access(rng, operand, shape, taps, weight):
+    """Pair input axes with loops at random strides, then slice or pad each axis."""
+    dims = (*shape, *taps)
+    chosen = rng.sample(range(len(shape)), rng.randint(1, len(shape)))
+    matrix = [[0] * len(dims) for _ in chosen]
+    for coefficients, axis in zip(matrix, chosen):
+        coefficients[axis] = rng.choice((1, 1, 1, 2, -1))
+    for tap in range(len(shape), len(dims)):
+        if rng.random() < 0.5:
+            matrix.append([0] * len(dims))
+            chosen.append(tap)
+        rng.choice(matrix)[tap] = rng.choice((1, 1, 2, -1))
+    offsets, extents = [], []
+    for coefficients, axis in zip(matrix, chosen):
+        ends = [sorted((0, factor * (size - 1))) for factor, size in zip(coefficients, dims)]
+        low, span = sum(end[0] for end in ends), sum(end[1] - end[0] for end in ends) + 1
+        if rng.random() < 0.25:
+            offset, extent = 0, dims[axis]
+        else:
+            offset = rng.choice((0, 0, 0, -1, 1, 2, -(dims[axis] // 2))) - low
+            extent = max(1, span + rng.choice((0, 0, 0, -1, 1, 2)))
+        offsets.append(offset)
+        extents.append(extent)
+    return Access(operand, tuple(map(tuple, matrix)), tuple(offsets), weight), extents
+
+
+def _drawn_readout(design, name, exit, rng, shape, taps, accesses, types):
+    """A scale that spreads the sums over the result format, sometimes different in the first slice."""
+    reach = math.sqrt(math.prod(taps) * len(accesses)) * max(
+        abs(access.weight) * 2.0**(_element(typ).width.data - 1) for access, typ in zip(accesses, types))
+    high = signed_bounds(_bits(design, design.numerics["readouts"][exit]["output"]))[1]
+    scale = np.full(shape, rng.uniform(0.3, 2) * high / reach, np.float32)
+    if rng.random() < 0.25:
+        scale[0] /= 2
+    relu = "relu_after_narrow" in design.software["readout_bindings"][name][exit] and rng.random() < 0.5
+    return {"scale": scale, "relu": relu}
