@@ -2,7 +2,7 @@
 
 Start with the same four design views used by the compiler. The numerical formats and reduction in `nums.py`, the iteration order, storage and readout bindings in `sw.py`, and the field layouts in `isa.py` determine the numerical and machine obligations. An application case in `app.py` supplies a shape and seed for a calibrated layer. The frontend discovers concrete PyTorch operators by screening the installed ATen registry and checking their exported computation. The design author supplies no list of operator names, fusions, or proof scripts.
 
-The binary matrix screen handles two-tensor calls. Additional contraction probes supply the arguments required by convolution, biased products, matrix-vector products and tensor-list APIs. Each checked probe records its operand shapes, CPU PyTorch golden, imported IR, and lowered interface. A matched region can cover part of an ATen call. The interface census shows remaining host operations, and physical execution requires its own receipt.
+The operator search finds PyTorch calls for each matrix mapping and region row, including their arguments. Programs emitted from a region row cover its exits and bounds, and `expect_match` in their origin marks the ones that the row must refuse. Each checked probe records its operand shapes, CPU PyTorch golden, imported IR, and lowered interface. A matched region can cover part of an ATen call. The interface census shows remaining host operations, and physical execution requires its own receipt.
 
 ## Generate and replay
 
