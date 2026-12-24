@@ -21,6 +21,13 @@ LAYOUTS = 64
 VARIED = 12
 WORKLOAD_ELEMENTS = 1 << 16  # A larger recorded call shows nothing that a smaller one or a hardware limit does not.
 ROUNDING = (3, 0.1)  # Neither is a power of two, so a product with one or a quotient by it has to round.
+SCALARS = (  # Negative, whole, fractional, tiny and huge.
+    lambda rng: rng.choice((-rng.randint(1, 100), -rng.uniform(0.01, 100))),
+    lambda rng: rng.randint(2, 127),
+    lambda rng: rng.choice((rng.uniform(0.01, 1), rng.uniform(1, 100))),
+    lambda rng: rng.choice((-1, 1)) * 10 ** rng.uniform(-30, -6),
+    lambda rng: rng.choice((rng.randint(1 << 20, (1 << 31) - 1), 10 ** rng.uniform(5, 30))),
+)
 
 
 @dataclass(frozen=True)
@@ -38,6 +45,7 @@ class Call:
     kwargs: tuple = ()
     source: str = "schema"
     lowest: bool = False  # Every input holds the smallest value of its type.
+    seed: int = 42  # Of the input values.
 
     def __str__(self):
         def show(value):
@@ -255,6 +263,13 @@ def resized(call, sizes):
         return sizes.get(value, value) if type(value) is int else value
 
     return replace(call, args=change(call.args), kwargs=change(call.kwargs), source="limit")
+
+
+def drawn(call, rng, tile):
+    """The same call with random lengths for the axes that cross the tile, one random number, and random inputs."""
+    call = resized(call, dict(zip(tile_axes(tile), rng.sample(range(1, 3 * tile), 3), strict=True)))
+    calls = list(rescaled(call, (rng.choice(SCALARS)(rng),))) or [call]
+    return replace(rng.choice(calls), seed=rng.randrange(1 << 32), source="draw")
 
 
 def emptied(call):

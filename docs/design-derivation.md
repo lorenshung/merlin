@@ -31,6 +31,8 @@ Run the operator screen in the frontend environment with Merlin, PyTorch and mod
 4. Execute the call on the CPU, import it through model2MLIR, and decode it. A match needs a declared `region_mappings` row or a matrix mapping. PyTorch, the interpreted MLIR and, for a region, the design reference must return the same bytes. A result may also be `int64`, which PyTorch returns when it adds narrow integers. A call without an integer CPU kernel is computed in binary64, and is kept only if every value is a whole number below 2^53.
 5. Keep a call only if it shows something new: its operator, a kind of computation, a way of writing one, or a hardware limit. Each mapping also gets a call that overfills each local memory and one whose running sum passes the partial-sum width. Number arguments include 3 and 0.1, which have to round. Exercise matrix mappings at tile, tail and batched shapes with positive and negative composition obligations. Emit each region row's own programs: every exit, the least and greatest term counts, tile and tail shapes, and a refusal just past each bound.
 
+With `--seed N`, the cases are random calls of the matched overloads instead: other shapes, numbers and input values. The same seed gives the same cases. Use a seed that no compiler author has seen for a final grade.
+
 The report lists every overload with its matching calls or the reason from the furthest stage it reached. Operators are an output of the search. `MERLIN_CPUS` sets the number of worker processes. Source-operator admission records which pieces have device candidates.
 
 ## Derive workload coverage
