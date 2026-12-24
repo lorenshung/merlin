@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -435,6 +436,22 @@ def test_the_spend_cap_stops_before_paying_for_another_round(tmp_path):
     (tmp_path / "run.json").write_text(json.dumps(raw))
     with raises(ConfigError, contains="needs a price"):
         load_config(tmp_path / "run.json")
+
+
+def test_the_functional_experiment_starts_with_the_derived_operator_tests(tmp_path, monkeypatch):
+    support = tmp_path / "support"
+    for name in ("programs/bundle.json", "tests/case-000/program.mlir", "support.json"):
+        (support / name).parent.mkdir(parents=True, exist_ok=True)
+        (support / name).write_text(name)
+    monkeypatch.setenv("MERLIN_OPERATOR_PROGRAMS", str(support / "programs"))
+    monkeypatch.setenv("MERLIN_GEMMINI_FACTS", str(support))
+    experiment = Path(__file__).resolve().parents[3] / "examples/designs/gemmini/experiments/compiler"
+    config = load_config(experiment / "run-functional.json", run_dir=tmp_path / "run")
+    arch = Architect(config, runners={"author": ScriptedRunner(config.workspace, [])})
+    arch._init_workspace(RunState("functional"))
+    started = config.workspace / "tests/capsules/operators"
+    assert (started / "tests/case-000/program.mlir").read_text() == "tests/case-000/program.mlir"
+    assert not (started / "programs").exists()
 
 
 def test_an_operator_notice_is_delivered_once_and_kept_with_its_round(tmp_path):

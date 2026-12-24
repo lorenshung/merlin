@@ -266,6 +266,7 @@ class RunConfig:
     # Inputs owned by grading. They must never be visible to the candidate or author.
     private_inputs: tuple[Path, ...] = ()
     public_tests: Path | None = None
+    operator_programs: Path | None = None
     compiler_profile: str | None = None
     native_target: str | None = None
     authoring_deadline: float | None = None
@@ -714,6 +715,8 @@ def load_config(path: Path, *, run_dir: Path | None = None, latest: bool = False
         tool_inputs=_tool_inputs(task.get("tool_inputs", {}), rel),
         private_inputs=tuple(private_inputs),
         public_tests=rel(config_env(task["public_tests_env"])) if task.get("public_tests_env") else None,
+        operator_programs=(rel(config_env(task["operator_programs_env"]))
+                           if task.get("operator_programs_env") else None),
         compiler_profile=raw.get("compiler_profile"),
         native_target=raw.get("design") if raw.get("compiler_profile") == "native" else None,
         oot=oot,
