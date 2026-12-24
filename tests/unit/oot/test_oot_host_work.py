@@ -1,11 +1,14 @@
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
 from merlin.compiler.frontend import ir
+from merlin.contracts import load_design, write_design
+from merlin.oot import designs
 from merlin.oot.grading import host_work
 from merlin.oot.grading import phase as grading
-from merlin.oot.grading.host_work import HostWork, conversions, count, layout, problem
+from merlin.oot.grading.host_work import HostWork, Limits, conversions, count, layout, limits, problem
 
 ENTRY, RETURN, STACK = 0x80002000, 0x80003000, 0x80100000
 INPUT, OUTPUT, TABLE = 0x80004000, 0x80006000, 0x80005000
@@ -99,8 +102,18 @@ def test_an_uncountable_program_is_refused():
     (HostWork(0, 0, 33), "0.52 bytes of data"),
 ])
 def test_each_limit_applies_per_output_element(measured, message):
-    found = problem(measured, elements=16, element_bytes=4)
+    found = problem(measured, Limits(), elements=16, element_bytes=4)
     assert found is None if message is None else message in found
+
+
+def test_a_design_replaces_only_the_limits_it_states(tmp_path):
+    atlas = load_design(designs.root() / "atlas/spec")
+    assert limits(atlas) == Limits(1.0, 0.25, 0.5)
+    stated = {"float_per_element": 0, "data_bytes_per_output_byte": 1.5}
+    one, both = (replace(atlas, software={**atlas.software, "host_work_limits": chosen})
+                 for chosen in ({"arithmetic_per_element": 2}, stated))
+    assert limits(one) == Limits(2, 0.25, 0.5)
+    assert limits(load_design(write_design(both, tmp_path / "spec"))) == Limits(1.0, 0, 1.5)
 
 
 @pytest.mark.parametrize("measured,passes", [(HostWork(6, 0, 8), True), (HostWork(7, 0, 8), False)])
@@ -110,7 +123,7 @@ def test_grading_fails_a_correct_program_above_a_limit(measured, passes, monkeyp
     }""")
     outcome = SimpleNamespace(passed=True, detail="exact", elf=str(tmp_path / "forward.elf"))
     monkeypatch.setattr(host_work, "measure", lambda *_, **__: measured)
-    grading._limit_host_work(outcome, SimpleNamespace(module=module), None, None, 1, None)
+    grading._limit_host_work(outcome, SimpleNamespace(module=module), Limits(), None, None, 1, None)
     assert outcome.passed is passes
     assert ("the host does the work" in outcome.detail) is not passes
 
@@ -184,5 +197,5 @@ def test_grading_allows_only_the_conversions(extra, passes, monkeypatch, tmp_pat
     measured = HostWork(allowed.arithmetic + extra, allowed.floating + extra, allowed.data_bytes)
     outcome = SimpleNamespace(passed=True, detail="exact", elf=str(tmp_path / "forward.elf"))
     monkeypatch.setattr(host_work, "measure", lambda *_, **__: measured)
-    grading._limit_host_work(outcome, SimpleNamespace(module=function.parent_op()), None, None, 1, None)
+    grading._limit_host_work(outcome, SimpleNamespace(module=function.parent_op()), Limits(), None, None, 1, None)
     assert outcome.passed is passes

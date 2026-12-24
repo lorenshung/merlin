@@ -9,8 +9,8 @@ and command operands are not program data, so issuing commands is free.
 A program with float inputs or outputs around integer tensors makes the host convert them. :func:`conversions` reads
 that work from the source program, and it does not count against the limits.
 
-The limits are those of the mlsys27 host-compute audit, which counted the emitted LLVM instead and has no such
-allowance.
+A design's software view may state its own limits (:func:`limits`). The defaults are those of the mlsys27
+host-compute audit, which counted the emitted LLVM instead and has no such allowance.
 """
 
 import math
@@ -29,10 +29,6 @@ from merlin.infra.spike_log import commit_body, record_body, register_writes
 from merlin.oot.grading.rtlchecks import NM
 
 READELF = NM.removesuffix("nm") + "readelf"
-
-ARITHMETIC_PER_ELEMENT = 1.0
-FLOAT_PER_ELEMENT = 0.25
-DATA_BYTES_PER_OUTPUT_BYTE = 0.5
 
 SIZES = {"b": 1, "h": 2, "w": 4, "d": 8}
 ACCESS = re.compile(r"(?:c\.)?(f?[ls])([bhwd])u?(?:sp)?")
@@ -53,6 +49,19 @@ class HostWork(NamedTuple):
     arithmetic: int = 0
     floating: int = 0
     data_bytes: int = 0
+
+
+class Limits(NamedTuple):
+    """The most host work a program may do for each element, or byte, it returns."""
+
+    arithmetic_per_element: float = 1.0
+    float_per_element: float = 0.25
+    data_bytes_per_output_byte: float = 0.5
+
+
+def limits(design) -> Limits:
+    """The limits for ``design``: each one its ``host_work_limits`` states, and the default for the others."""
+    return Limits(**design.software.get("host_work_limits", {}))
 
 
 def count(lines, entry, constants, data) -> HostWork:
@@ -164,13 +173,15 @@ def conversions(function) -> HostWork:
     return HostWork(instructions, instructions, data_bytes)
 
 
-def problem(work: HostWork, elements: int, element_bytes: int, converting: HostWork = HostWork()) -> str | None:
-    """Say which limits ``work`` exceeds, less ``converting``, for a program that returns ``elements``."""
-    work = HostWork(*(max(0, done - allowed) for done, allowed in zip(work, converting)))
+def problem(work: HostWork, allowed: Limits, elements: int, element_bytes: int,
+            converting: HostWork = HostWork()) -> str | None:
+    """Say which ``allowed`` limits ``work`` exceeds, less ``converting``, for a program that returns ``elements``."""
+    work = HostWork(*(max(0, done - free) for done, free in zip(work, converting)))
     rows = [
-        (work.arithmetic / elements, ARITHMETIC_PER_ELEMENT, "host arithmetic operations on data per output element"),
-        (work.floating / elements, FLOAT_PER_ELEMENT, "host floating-point operations per output element"),
-        (work.data_bytes / (elements * element_bytes), DATA_BYTES_PER_OUTPUT_BYTE,
+        (work.arithmetic / elements, allowed.arithmetic_per_element,
+         "host arithmetic operations on data per output element"),
+        (work.floating / elements, allowed.float_per_element, "host floating-point operations per output element"),
+        (work.data_bytes / (elements * element_bytes), allowed.data_bytes_per_output_byte,
          "bytes of data moved by the host per output byte"),
     ]
     over = [f"{rate:.2f} {what} (limit {limit})" for rate, limit, what in rows if rate > limit]
