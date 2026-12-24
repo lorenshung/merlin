@@ -4,6 +4,7 @@ import json
 from copy import deepcopy
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from tests.assertions import raises
@@ -44,6 +45,21 @@ def design():
 def searched(design, tmp_path_factory):
     out = tmp_path_factory.mktemp("support") / "discovery"
     return out, generate_support(design, out, overloads=[*MATCHED, *REFUSED], jobs=4)
+
+
+def test_the_admitted_cases_form_one_bundle_with_the_same_outputs(searched):
+    from merlin.api import load_bundle, prepare
+
+    out, report = searched
+    cases = {row["directory"].rpartition("/")[2].replace("-", "_"): row for row in report["cases"]}
+    programs = {program.name: program for program in prepare(load_bundle(out / "programs"))}
+    assert programs.keys() == {name for name, row in cases.items() if row["frontend_refusal"] is None}
+    assert any(row["source"] == "region" for name, row in cases.items() if name in programs)
+    for name in programs:
+        with (np.load(out / cases[name]["directory"] / "tensors.npz") as case,
+              np.load(out / "programs" / name / "outputs.npz") as packed):
+            for index, key in enumerate(packed.files):
+                np.testing.assert_array_equal(packed[key], case[f"out{index}"], strict=True)
 
 
 def test_every_overload_has_a_mapping_or_a_reason(searched):

@@ -19,6 +19,7 @@ from merlin.contracts.numerics.readout import SCALED, equivalent_round_clamp_ord
 from merlin.verification import reference
 from merlin.verification.design_reference import matmul
 from merlin.verification.design_reference import region as region_reference
+from merlin.testgen.support.programs import write_programs
 from merlin.testgen.support.search import classify_region, exact as _exact, inputs as _probe_inputs, probe_types, search
 
 PER_GROUP = 2
@@ -557,7 +558,8 @@ def _index(report):
         "",
         (
             "[Registry](registry.json) · [Every overload with its calls or its reasons, cases and obligations]"
-            "(support.json) · [Generated pytest suite](tests/test_support.py)"
+            "(support.json) · [Generated pytest suite](tests/test_support.py) · "
+            "[Programs for a compiler grader](programs/)"
         ),
         "",
         (
@@ -658,6 +660,7 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None):
         }
         if bundles:
             report["observations"] = _observations(design, bundles, root)
+        write_programs(root, rows)
         _write(root / "support.json", report)
         (root / "README.md").write_text(_index(report))
         shutil.copyfile(
