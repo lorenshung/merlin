@@ -130,7 +130,8 @@ def _is_free(region, operands, returned):
 
 
 def _claimed(ops, reports):
-    taken = {op for op in ops if contraction(op) or ir.op_name(op) == SOURCE}
+    taken = {op for op in ops if ir.op_name(op) == SOURCE
+             or contraction(op) and not any(_constant(value) for value in op.operands[:2])}
     for report in reports:
         direct = report.get("direct_convolutions", ())
         for row in (*report["regions"], *direct, *report.get("elementwise", ())):

@@ -85,6 +85,14 @@ def test_an_imported_linear_program_becomes_one_verified_dispatch(function, shap
     assert_same_values(result, source, random_inputs(source))
 
 
+def test_products_with_constant_matrices_may_form_a_region():
+    source = imported(lambda t, x: t.nn.functional.interpolate(x[None].float(), scale_factor=2)[0].to(t.int8), (3, 4, 5))
+    result = place(source)
+    assert [row.mapping for row in regions(result)] == ["transfer"]
+    assert result.record["interface"]["host_ops"] == 0
+    assert_same_values(result, source, random_inputs(source))
+
+
 CHAIN = """func.func @forward(%x: tensor<4x6xi8>, %y: tensor<4x6xi8>) -> (tensor<6x4xf32>, tensor<4x6xi32>) {
   %e = tensor.empty() : tensor<4x6xi32>
   %sum = linalg.generic {indexing_maps = [affine_map<(a,b) -> (a,b)>, affine_map<(a,b) -> (a,b)>,
