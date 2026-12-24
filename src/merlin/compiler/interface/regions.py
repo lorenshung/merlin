@@ -595,9 +595,12 @@ class _Decoder:
         """Follow element numbers through a movement operation, then gather those elements."""
         parts = [self.env[value] for value in op.operands]
         starts = np.cumsum([0, *(part.constant.size for part in parts)])
-        env = {id(value): np.arange(start, end).reshape(_shape(value.type))
-               for value, start, end in zip(op.operands, starts, starts[1:])}
-        at = reference.evaluate_op(op, env)[0].ravel()
+        if isinstance(op, tensor.FromElementsOp):
+            at = np.arange(starts[-1])
+        else:
+            env = {id(value): np.arange(start, end).reshape(_shape(value.type))
+                   for value, start, end in zip(op.operands, starts, starts[1:])}
+            at = reference.evaluate_op(op, env)[0].ravel()
         first, last = np.searchsorted(starts, (at.min(), at.max()), side="right") - 1
         if first == last:
             return _take(parts[first], at - starts[first])

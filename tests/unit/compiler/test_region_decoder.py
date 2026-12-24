@@ -324,6 +324,8 @@ CAPTURES = {
     "mean_of_an_odd_count": (lambda x: narrowed(x.float().mean(0)), ["7x8xi8"], ("accumulate", "scaled")),
     "mean_of_an_even_count": (lambda x: narrowed(x.float().mean(0)), ["6x8xi8"], ("accumulate", "scaled")),
     "mean_past_the_enumerated_sums": (lambda x: narrowed(x.float().mean()), ["128x128xi8"], ("accumulate", "scaled")),
+    "mean_kept_as_a_one_element_tensor": (
+        lambda x: narrowed(x.float().mean((0, 1), keepdim=True)), ["6x8xi8"], ("accumulate", "scaled")),
     "division": (lambda x: narrowed(x.float() / 3), ["6x8xi8"], ("accumulate", "scaled")),
     "sum_of_quarters": (lambda x: narrowed((x.float() / 4).sum(0)), ["6x8xi8"], ("accumulate", "scaled")),
     "requantized_i32": (lambda x: narrowed(x.float() * 5e-8), ["6x8xi32"], ("accumulate", "scaled")),
