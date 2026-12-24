@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 
 from .numerics.arithmetic import validate_scalar
@@ -13,6 +14,7 @@ from .isa.stream import stream_rules
 
 SCHEMA = "merlin.design"
 VIEWS = {"sw": "SOFTWARE", "nums": "NUMERICS", "isa": "ISA", "app": "APPLICATION"}
+HOST_WORK_LIMITS = {"arithmetic_per_element", "float_per_element", "data_bytes_per_output_byte"}
 
 
 def canonical(value) -> bytes:
@@ -88,7 +90,8 @@ class Design:
             "app": {"matmuls", "workloads", "acceptance"},
         }
         optional = {
-            "sw": {"readout_bindings", "storage_resources", "elementwise_mappings", "region_mappings"},
+            "sw": {"readout_bindings", "storage_resources", "elementwise_mappings", "region_mappings",
+                   "host_work_limits"},
             "app": {"reference_kernels"},
             "isa": {"stream", "configuration_sha256"},
             "nums": {"readouts", "regression", "elementwise"},  # absent budgets select exact comparison
@@ -188,6 +191,13 @@ class Design:
                 raise ValueError(f"{name}: expected a storage fact id")
             if resource["bytes"] % (resource["banks"] * resource["row_bytes"]):
                 raise ValueError(f"{name}: inconsistent physical bank/row geometry")
+        if "host_work_limits" in self.software:
+            limits = self.software["host_work_limits"]
+            if not isinstance(limits, dict) or not limits or not set(limits) <= HOST_WORK_LIMITS:
+                raise ValueError(f"host_work_limits must state one or more of {sorted(HOST_WORK_LIMITS)}")
+            for name, limit in limits.items():
+                if type(limit) not in (int, float) or not math.isfinite(limit) or limit < 0:
+                    raise ValueError(f"host_work_limits.{name} must be a finite number of at least 0")
         _positive(self.isa["xlen"], "host register width")
         if self.isa["xlen"] > 64:
             raise ValueError("host register width exceeds the supported domain")

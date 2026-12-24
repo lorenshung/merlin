@@ -20,6 +20,7 @@ import numpy as np
 from merlin.api import load_bundle, prepare
 from merlin.common import cache
 from merlin.compiler.frontend import ir
+from merlin.contracts import load_design
 from merlin.oot.grading import forbidden, host_work, measurement, versions
 from merlin.oot.grading.input import design_path
 from merlin.oot.grading import run as execution
@@ -372,6 +373,7 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
         check_runtime_evidence(choice, compile_only=compile_only)
     if limit_host_work and (compile_only or runner.driver != "spike"):
         raise ValueError("the host work limit requires execution on functional Spike")
+    limits = host_work.limits(load_design(design_path(runner.option.target, design))) if limit_host_work else None
     if places is not None and len(places) != len(found_versions):
         raise ValueError(f"{len(places)} output directories for {len(found_versions)} versions")
     admitted = load_bundle(bundle)
@@ -403,7 +405,7 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
                              shares=list(range(len(phases))), prunes=False)  # fmt: skip
         lane.finish = _settle(lane, phases, policy, keep or paired or warm, placement_evidence=placement_evidence,
                               runtime_evidence=runtime_evidence,
-                              host_limit=(runner, tools, timeout_s, isa) if limit_host_work else None)
+                              host_limit=(limits, runner, tools, timeout_s, isa) if limit_host_work else None)
         lanes.append(lane)
 
     def materials(index: int) -> tuple[list, None, list]:  # read when the first version builds the phase
@@ -530,14 +532,14 @@ def require_device_work(outcome) -> None:
         outcome.detail = "the measured invocation did not establish Gemmini compute"
 
 
-def _limit_host_work(outcome, phase, engine, tools, timeout, isa) -> None:
+def _limit_host_work(outcome, phase, limits, engine, tools, timeout, isa) -> None:
     function = ir.entry_function(phase.module)
     results = function.function_type.outputs.data
     elements = sum(math.prod(kind.get_shape()) for kind in results)
     width = max(np.dtype(reference.storage_dtype(str(kind.element_type))).itemsize for kind in results)
     try:
         problem = host_work.problem(host_work.measure(engine, tools, Path(outcome.elf), timeout=timeout, isa=isa),
-                                    elements, width, host_work.conversions(function))
+                                    limits, elements, width, host_work.conversions(function))
     except ValueError as error:
         problem = str(error)
     if problem:
@@ -589,9 +591,9 @@ def _settle(lane, phases, policy, keep: bool, *, placement_evidence=False, runti
         if runtime_evidence:
             require_device_work(outcome)
         if host_limit and outcome.passed:
-            engine, tools, timeout, isa = host_limit
-            _limit_host_work(outcome, phases[index], engine, tools or execution.Tools.find(repo=lane.version.repo),
-                             timeout, isa)
+            limits, engine, tools, timeout, isa = host_limit
+            _limit_host_work(outcome, phases[index], limits, engine,
+                             tools or execution.Tools.find(repo=lane.version.repo), timeout, isa)
         if placement_evidence and outcome.passed:
             def read(path):
                 return json.loads(path.read_text()) if path.is_file() else {}
