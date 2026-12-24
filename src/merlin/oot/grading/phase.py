@@ -21,6 +21,7 @@ from merlin.api import load_bundle, prepare
 from merlin.common import cache
 from merlin.compiler.frontend import ir
 from merlin.contracts import load_design
+from merlin.oot.engines import NotMeasured
 from merlin.oot.grading import forbidden, host_work, measurement, versions
 from merlin.oot.grading.input import design_path
 from merlin.oot.grading import run as execution
@@ -414,7 +415,7 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
 
     def decorate(index: int, result: dict) -> dict:
         if compile_only:  # no cycles to report: say what was checked
-            ok = sum(c["passed"] for c in result["checks"])
+            ok = sum(bool(c["passed"]) for c in result["checks"])
             timed = ("cycles", "cycles_by_program", "untimed", "untimed_count", "engine_build")
             result = result | {"summary": f"{ok}/{len(result['checks'])} phases compile and link (not executed)",
                                "metrics": {k: v for k, v in result["metrics"].items() if k not in timed}
@@ -539,6 +540,9 @@ def _limit_host_work(outcome, phase, limits, engine, tools, timeout, isa) -> Non
     try:
         problem = host_work.problem(host_work.measure(engine, tools, Path(outcome.elf), timeout=timeout, isa=isa),
                                     limits, elements, width)
+    except NotMeasured as error:
+        outcome.passed, outcome.detail = None, f"correct, but the host work was {error}"
+        return
     except ValueError as error:
         problem = str(error)
     if problem:

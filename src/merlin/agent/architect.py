@@ -1117,7 +1117,7 @@ def _never_passed(state: RunState) -> list[str]:
         for c in v.checks:
             if c.passed:
                 passed.add(c.name)
-            else:
+            elif c.passed is False:
                 failed.setdefault(c.name)
     return [name for name in failed if name not in passed]
 

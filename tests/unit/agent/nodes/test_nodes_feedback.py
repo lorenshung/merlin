@@ -1,6 +1,8 @@
 """Feedback levels, per-tier measurements and advisory tiers: what the brief tells the author, and what never gates."""
 
+import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -225,3 +227,23 @@ def test_every_level_keeps_the_report_and_the_error_note(level):
     record = RoundRecord(0, "completed", "T", v, {"clean": True}, {"summary": "tiled by 16"}, None, 1.0)
     text = build(RunState("x", rounds=[record]), level)
     assert "## Your last report\n\ntiled by 16" in text and "could not be computed" in text
+
+
+# ---- programs nobody measured ---------------------------------------------------------------
+
+
+def test_the_brief_keeps_an_unmeasured_check_apart_from_the_failures():
+    printed = {"passed": False, "checks": [{"name": "a", "passed": False, "detail": "3 elements wrong"},
+                                           {"name": "b", "passed": None, "detail": "not measured: spike"}]}  # fmt: skip
+    argv = (sys.executable, "-c", f"print({json.dumps(json.dumps(printed))})")
+    verdict = ladder_from_tiers([GradeTier("run", argv, Path.cwd(), 30)]).grade(Path.cwd(), 0, Path.cwd())
+    before = Verdict(True, (Check("run/a", True), Check("run/b", True)))
+    state = _state(before.to_dict(), json.loads(json.dumps(verdict.to_dict())))
+    text = build(state)
+    failing, _, unmeasured = text.partition("## Not measured after round 1")
+    assert "| 1 | no | 0/2 (1 not measured) |" in text and "| 1 | no | 0/2 (1 not measured) |" in build(state, "verdict")
+    assert "`run/a`: 3 elements wrong" in failing and "run/b" not in failing
+    unmeasured, _, regressions = unmeasured.partition("## Regressions")
+    assert "`run/b`: not measured: spike" in unmeasured and "nobody saw a wrong answer" in unmeasured
+    assert "`run/a`" in regressions and "run/b" not in regressions
+    assert not verdict.passed

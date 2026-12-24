@@ -306,7 +306,8 @@ class RunReport:
         return self.build_error is None and bool(self.results) and all(r.passed for r in self.results)
 
     def to_dict(self) -> dict:
-        return {**asdict(self), "passed": self.passed}
+        return {**asdict(self), "passed": self.passed,
+                **tally([{"name": r.program, "passed": r.passed} for r in self.results])}  # fmt: skip
 
 
 def run(
@@ -400,15 +401,17 @@ def run(
     return prune(report, out, keep=keep)
 
 
-#: How an engine run that read no result reads (merlin.oot.engines.base.read_result, Engine.run_one).
-NO_RESULT = ("with no result (a trap, hang or crash)", "timed out after")
+def gave_no_result(outcome: Outcome) -> bool:
+    """Whether the engine crashed on the program or the clock stopped it: another engine may still judge it."""
+    crashed = not outcome.passed and outcome.cycles is None and "with no result (a trap, hang or crash)" in outcome.detail
+    return outcome.passed is None or crashed
 
 
 def escalate(repo: Path, report: RunReport, *, fidelity: str, count: int, families: tuple[str, ...] | None = None,
              max_dim: int = 96, sandbox: bool = False, timeout_s: float = 300.0, isa: str | None = None,
              tools: Tools | None = None, unpinned: bool = False, sims: Path | None = None, design: Path | None = None,
              jobs: int | None = None, priority: int | None = None, deny: tuple[Path, ...] = ()) -> RunReport:  # fmt: skip
-    """Run again on ``fidelity`` each program ``report``'s engine read no result for (a trap, crash or hang).
+    """Run again on ``fidelity`` each program ``report``'s engine read no result for (a trap, a crash or the time limit).
 
     For an engine that may reject code the hardware runs (chipyard's Gemmini Spike model crashed on
     the RTL-legal no-op address ``0xE0007FFF``; the vendored one does not, and escalation stays as the
@@ -417,8 +420,7 @@ def escalate(repo: Path, report: RunReport, *, fidelity: str, count: int, famili
     but is left out of the geomean and the speedup (``metrics.untimed``); its profile says ``escalated``.
     The programs are drawn again as ``report`` drew them (same count, seed, families and bound).
     """
-    crashed = [i for i, r in enumerate(report.results)
-               if not r.passed and r.cycles is None and any(m in r.detail for m in NO_RESULT)]  # fmt: skip
+    crashed = [i for i, r in enumerate(report.results) if gave_no_result(r)]
     if not crashed:
         return report
     manifest, plan = load(repo), resolve(repo)
@@ -778,6 +780,20 @@ def geomean(values) -> float | None:
     return round(math.exp(sum(math.log(v) for v in values) / len(values)), 3) if values else None
 
 
+def tally(checks: list[dict]) -> dict:
+    """How many programs passed, failed and were not measured (``passed`` None), and the names of the last."""
+    states = [c["passed"] for c in checks]
+    return {"counts": {"passed": states.count(True), "failed": states.count(False), "not_measured": states.count(None)},
+            "not_measured": [c["name"] for c in checks if c["passed"] is None]}
+
+
+def unmeasured(checks: list[dict]) -> str:
+    """What a summary adds when a check was not measured, so nobody reads it as a wrong program; else nothing."""
+    found = tally(checks)
+    names = ", ".join(found["not_measured"])
+    return f"; {found['counts']['failed']} failed, {found['counts']['not_measured']} not measured ({names})" if names else ""
+
+
 def verdict(report: RunReport, baseline: RunReport | None = None, *, gate: bool = True,
             require_full_timing: bool = False, require_candidate_timing: bool = False) -> dict:
     """A grading verdict: one check per program, cycles (and speedups over ``baseline``) and the ELFs.
@@ -789,6 +805,9 @@ def verdict(report: RunReport, baseline: RunReport | None = None, *, gate: bool 
     A correct program the engine could not time (an estimate may be missing) is neither a failure nor
     free: it passes, it is left out of the geomeans and the speedup (taken over the programs both
     versions were timed on), and it is named in ``metrics.untimed`` (``untimed_count``) and the summary.
+
+    A program the clock stopped is neither correct nor wrong: its check's ``passed`` is None, ``counts`` and
+    ``not_measured`` keep it apart from the failures, and the verdict does not pass.
 
     Candidate timing can be required independently to let a compiler recover cases the baseline
     could not time. The speedup still uses only cases with a genuine estimate on both sides.
@@ -810,7 +829,7 @@ def verdict(report: RunReport, baseline: RunReport | None = None, *, gate: bool 
             if gate:
                 passed = passed and b is not None and b.passed
             if b is not None and not b.passed:  # a failing check is shown at every level: no cycles in it
-                detail = f"{'correct' if r.passed and gate else detail}; baseline failed: {b.detail}"
+                detail = f"{'correct' if r.passed and gate else detail}; baseline {'' if b.passed is None else 'failed: '}{b.detail}"
             if r.passed and b is not None and b.passed and r.cycles and b.cycles:  # an estimate may be missing
                 speedups[r.program] = round(b.cycles / r.cycles, 4)
                 detail += f", baseline {b.cycles} cycles, speedup {speedups[r.program]}x"
@@ -818,6 +837,7 @@ def verdict(report: RunReport, baseline: RunReport | None = None, *, gate: bool 
         b = others.get(r.program)
         if r.passed and (not r.cycles or (b is not None and b.passed and not b.cycles)):
             untimed.append(r.program)
+    found = tally(checks)
     for name, failed in (("build", report.build_error), ("baseline build", gate and baseline and baseline.build_error)):
         if failed:
             checks.insert(0, {"name": name, "passed": False, "detail": failed})
@@ -853,16 +873,16 @@ def verdict(report: RunReport, baseline: RunReport | None = None, *, gate: bool 
     artifacts = [{"path": r.elf, "sha256": r.sha256, "run": f"fpga-run-elf {r.elf} {r.program}"}
                  | ({"pruned": True} if r.pruned else {}) for r in report.results if r.elf]  # fmt: skip
     passed = bool(checks) and all(c["passed"] for c in checks)
-    correct = sum(c["passed"] for c in checks)
+    correct = sum(bool(c["passed"]) for c in checks)
     # The summary says only what is correct: the agent's brief shows it at every feedback level, while
     # cycles and speedups (in metrics) reach the agent only at the performance level.
-    summary = f"{correct}/{len(checks)} programs correct on {report.engine} (seed {report.seed})"
+    summary = f"{correct}/{len(checks)} programs correct on {report.engine} (seed {report.seed}){unmeasured(checks)}"
     if untimed:
         summary += f"; {len(untimed)} correct with no cycle estimate (not timed, not scored)"
     if report.engine_build is not None and not engine_build["pinned"]:
         summary += f"; engine build {engine_build['state']}, not pinned"
     return {"passed": passed, "summary": summary, "checks": checks, "metrics": metrics, "artifacts": artifacts,
-            "seed": report.seed, "engine": report.engine, "programs": report.programs}  # fmt: skip
+            **found, "seed": report.seed, "engine": report.engine, "programs": report.programs}  # fmt: skip
 
 
 __all__ = [

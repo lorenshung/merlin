@@ -17,7 +17,7 @@ A program passes when ``forward()`` issued at least one accelerator command and 
 than ``max_host_fraction`` (default one half) of its output elements are right with
 every command skipped. A program that keeps issuing commands (more than
 :data:`SPIN_LIMIT`, for example while it waits on a command's result) depends on the
-accelerator and passes. A program that does not return within the time limit fails.
+accelerator and passes. A program that does not return within the time limit is not measured, and never passes.
 
 The check applies to RoCC accelerators and to program families whose every output
 depends on a device computation (the probe's families and dispatch forms). It says nothing
@@ -34,7 +34,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from merlin.oot import designs
-from merlin.oot.engines import ToolsMissing
+from merlin.oot.engines import NotMeasured, ToolsMissing
 from merlin.oot.grading import forbidden
 from merlin.oot.grading.input import compile_case
 from merlin.oot.grading.probe import (
@@ -54,6 +54,8 @@ from merlin.oot.grading.run import (
     program_inputs,
     prototype,
     signature,
+    tally,
+    unmeasured,
 )
 from merlin.oot.repository.composition import resolve
 from merlin.oot.repository.manifest import load
@@ -121,7 +123,7 @@ class Result:
     program: str
     family: str
     shape: dict[str, int]
-    passed: bool = False
+    passed: bool | None = False  # None: not measured
     detail: str = ""
     commands: int | None = None
     right: int | None = None
@@ -139,11 +141,8 @@ class Report:
     out: str = ""
 
 
-def judge(result: Result, stdout: str, returncode: int | None, max_host_fraction: float) -> Result:
-    """Fill in ``result`` from one Spike run of the harness (``returncode`` None: it timed out)."""
-    if returncode is None:
-        result.detail = "forward() did not return on Spike with every accelerator command skipped"
-        return result
+def judge(result: Result, stdout: str, returncode: int, max_host_fraction: float) -> Result:
+    """Fill in ``result`` from one Spike run of the harness."""
     if returncode == SPIN_EXIT and MARKER not in stdout:
         result.passed = True
         result.detail = f"forward() issued more than {SPIN_LIMIT} accelerator commands: it waits on the accelerator"
@@ -211,7 +210,7 @@ def offload(
                 proc = subprocess.run(command, capture_output=True, text=True, timeout=timeout_s, check=False)
                 judge(result, proc.stdout, proc.returncode, max_host_fraction)
             except subprocess.TimeoutExpired:
-                judge(result, "", None, max_host_fraction)
+                result.passed, result.detail = None, str(NotMeasured("spike", timeout_s))
         report.results.append(result)
     return report
 
@@ -253,16 +252,15 @@ def _link(repo, command, plan, program: Program, index: int, seed: int, dest: Pa
 
 def verdict(report: Report) -> dict:
     """A gating verdict: one check per program, named ``<program>/offload``."""
-    checks = []
+    checks = [{"name": f"{r.program}/offload", "passed": r.passed, "detail": r.detail} for r in report.results]
+    found = tally(checks)
     if report.build_error:
-        checks.append({"name": "build", "passed": False, "detail": f"build: {report.build_error}"})
-    checks += [{"name": f"{r.program}/offload", "passed": r.passed, "detail": r.detail} for r in report.results]
-    passed = sum(r.passed for r in report.results)
-    summary = (f"offload: {passed} of {len(report.results)} program(s) compute on the {report.target} accelerator "
-               f"(seed {report.seed})")  # fmt: skip
+        checks.insert(0, {"name": "build", "passed": False, "detail": f"build: {report.build_error}"})
+    summary = (f"offload: {found['counts']['passed']} of {len(report.results)} program(s) compute on the {report.target} accelerator "
+               f"(seed {report.seed}){unmeasured(checks)}")  # fmt: skip
     return {
         "passed": bool(checks) and all(c["passed"] for c in checks), "summary": summary, "checks": checks,
-        "seed": report.seed, "programs": report.programs,
+        "seed": report.seed, "programs": report.programs, **found,
         "metrics": {"commands_by_program": {r.program: r.commands for r in report.results if r.commands is not None},
                     "host_right_by_program": {r.program: [r.right, r.total] for r in report.results
                                               if r.total is not None},

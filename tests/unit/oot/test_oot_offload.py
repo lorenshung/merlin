@@ -45,8 +45,7 @@ def test_a_program_spinning_on_commands_depends_on_the_accelerator():
     assert _judge("", offload.SPIN_EXIT).passed
 
 
-def test_a_program_that_never_returns_or_traps_fails():
-    assert "did not return" in _judge("", None).detail and not _judge("", None).passed
+def test_a_program_that_traps_fails():
     assert not _judge("", 3).passed
 
 

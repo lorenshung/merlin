@@ -215,11 +215,12 @@ def _run(args) -> int:
             {"program": r.program, "family": r.family, "shape": r.shape, "passed": r.passed, "detail": r.detail,
              "cycles": r.cycles, **{k: str(p) for k, p in files.items() if p.exists()}}
         )  # fmt: skip
-    correct = sum(r.passed for r in report.results)
-    summary = f"{correct}/{len(report.results)} programs correct on {report.engine} (seed {args.seed})"
+    summary = (f"{verdict['counts']['passed']}/{len(report.results)} programs correct on {report.engine} "
+               f"(seed {args.seed}){execution.unmeasured(verdict['checks'])}")  # fmt: skip
     if verdict["metrics"]["fidelity"] == "cycle-approx":
         summary += "; cycles are cycle-approx estimates, not measurements"
     print(json.dumps({"passed": verdict["passed"], "summary": summary, "build_error": report.build_error,
+                      "counts": verdict["counts"], "not_measured": verdict["not_measured"],
                       "metrics": verdict["metrics"], "out": str(out), "programs": programs}, indent=1))  # fmt: skip
     return 0 if verdict["passed"] else 1
 

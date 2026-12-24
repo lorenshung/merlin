@@ -9,7 +9,8 @@ Tiers run in order, cheapest first. The ladder stops at the first failed gate
 or at the end of its named group. Peer gates in a group produce independent
 diagnostics. A tier that times out, prints no verdict, or prints a pass and then
 exits nonzero is a *grader error*, which is reported separately from a failing
-grade: it says nothing about the agent's work.
+grade: it says nothing about the agent's work. A check whose ``passed`` is null was not
+measured: it does not pass, and feedback does not call it a failure.
 
 The command sees these environment variables:
 
@@ -91,7 +92,7 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class Check:
     name: str
-    passed: bool
+    passed: bool | None  # None: not measured
     detail: str = ""
 
 
@@ -116,7 +117,13 @@ class Verdict:
 
     @property
     def n_passed(self) -> int:
-        return sum(c.passed for c in self.checks)
+        return sum(bool(c.passed) for c in self.checks)
+
+    @property
+    def tally(self) -> str:
+        """``3/5``, and how many of the others nobody measured."""
+        missing = sum(c.passed is None for c in self.checks)
+        return f"{self.n_passed}/{len(self.checks)}" + (f" ({missing} not measured)" if missing else "")
 
     def progress_key(self) -> tuple[int, float]:
         """Higher is better. Used to detect a plateau, never to decide success."""
@@ -160,7 +167,7 @@ def parse_verdict(stdout: str) -> Verdict:
             checks = tuple(
                 Check(
                     str(c.get("name", f"check{i}")),
-                    bool(c.get("passed")),
+                    None if c.get("passed", False) is None else bool(c.get("passed")),
                     str(c.get("detail", "")),
                 )
                 for i, c in enumerate(data.get("checks") or ())
@@ -168,7 +175,7 @@ def parse_verdict(stdout: str) -> Verdict:
             )
             score = data.get("score")
             if not isinstance(score, (int, float)) or isinstance(score, bool):
-                score = (sum(c.passed for c in checks) / len(checks)) if checks else float(data["passed"])
+                score = (sum(bool(c.passed) for c in checks) / len(checks)) if checks else float(data["passed"])
             metrics = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
             artifacts = tuple(a for a in data.get("artifacts") or () if isinstance(a, dict))
             return Verdict(

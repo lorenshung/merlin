@@ -5,10 +5,10 @@ import subprocess
 import tempfile
 from collections import deque
 from pathlib import Path
-from threading import Timer
 
 from merlin.common.digest import sha256_file
 from merlin.infra.spike_log import commit_body, memory_write, record_body, register_writes
+from merlin.oot.engines import watchdog
 from merlin.oot.grading import measurement, run
 from merlin.oot.grading.rtlchecks import CUSTOM, NM
 
@@ -158,9 +158,7 @@ def _run_trace(outcome, scope, tools, target, design, timeout, read, *, choice=N
     with engine.hold(label="dispatch command replay"), tempfile.TemporaryFile(mode="w+t", dir=elf.parent) as output:
         with subprocess.Popen([command[0], "-l", "--log-commits", *command[1:]], cwd=elf.parent,
                               stdout=output, stderr=subprocess.PIPE, text=True, env=engine.env(job)) as proc:
-            watchdog = Timer(timeout, proc.kill)
-            watchdog.start()
-            try:
+            with watchdog(proc, timeout, engine.name):
                 result = read(proc.stderr)
                 tail = "".join(deque((line for line in proc.stderr if not line.startswith("core")), maxlen=12))
                 status = proc.wait()
@@ -168,9 +166,4 @@ def _run_trace(outcome, scope, tools, target, design, timeout, read, *, choice=N
                 passed, _, detail = run.read_result(output.read() + tail, status, engine.name)
                 if not passed:
                     raise ValueError(f"functional command replay: {detail}")
-            finally:
-                watchdog.cancel()
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
     return result

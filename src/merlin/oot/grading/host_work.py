@@ -13,10 +13,10 @@ host-compute audit, which counted the emitted LLVM instead.
 import re
 import subprocess
 from pathlib import Path
-from threading import Timer
 from typing import NamedTuple
 
 from merlin.infra.spike_log import commit_body, record_body, register_writes
+from merlin.oot.engines import watchdog
 from merlin.oot.grading.rtlchecks import NM
 
 READELF = NM.removesuffix("nm") + "readelf"
@@ -140,11 +140,5 @@ def measure(engine, tools, elf: Path, *, timeout: float, isa=None) -> HostWork:
     with engine.hold(label="host work"), subprocess.Popen(
         [command[0], "-l", "--log-commits", *command[1:]], cwd=elf.parent, stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE, text=True, errors="replace",
-    ) as process:
-        watchdog = Timer(timeout, process.kill)
-        watchdog.start()
-        try:
-            return count(process.stderr, *layout(symbols, sections))
-        finally:
-            watchdog.cancel()
-            process.kill()
+    ) as process, watchdog(process, timeout, engine.name):
+        return count(process.stderr, *layout(symbols, sections))

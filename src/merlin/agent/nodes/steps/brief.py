@@ -103,10 +103,10 @@ def build(state: RunState, level: str = DEFAULT_FEEDBACK_LEVEL, *, group_failure
         v = r.verdict_obj
         status = "error" if v.error else ("yes" if v.passed else "no")
         if not names:
-            lines.append(f"| {r.index} | {status} | {v.n_passed}/{len(v.checks)} |")
+            lines.append(f"| {r.index} | {status} | {v.tally} |")
             continue
         lines.append(
-            f"| {r.index} | {status} | {v.n_passed}/{len(v.checks)} | "
+            f"| {r.index} | {status} | {v.tally} | "
             f"{'' if v.score is None else f'{v.score:.3g}'} | {v.tier or '-'} |"
             + "".join(f" {c.cell(r.index)} |" for c in columns)
         )
@@ -143,10 +143,16 @@ def _verdict_lines(graded, level: str, *, group_failures: bool = False) -> list[
     if names:
         if v.summary:
             lines += ["", "## Grader summary", "", v.summary]
-        failing = v.failing()
+        failing = [c for c in v.failing() if c.passed is not None]
         if failing:
             lines += ["", f"## Failing checks after round {last.index}", ""]
             lines += _check_lines(failing, group=group_failures)
+        unmeasured = [c for c in v.failing() if c.passed is None]
+        if unmeasured:
+            lines += ["", f"## Not measured after round {last.index}", "",
+                      "The time limit stopped the simulator first, so nobody saw a wrong answer. These do not pass "
+                      "until they are measured.", ""]  # fmt: skip
+            lines += _check_lines(unmeasured, group=group_failures)
         if regressed:
             lines += ["", "## Regressions", "", "These passed in an earlier round and fail now:", ""]
             lines += [f"- `{name}`" for name in regressed]
@@ -189,7 +195,7 @@ def seed_brief(seed: dict, level: str = DEFAULT_FEEDBACK_LEVEL, *, group_failure
         grade = "The grader could not score it (grader error)."
     else:
         state = "passed" if verdict.passed else "failed"
-        grade = f"It {state} {verdict.n_passed}/{len(verdict.checks)} checks."
+        grade = f"It {state} {verdict.tally} checks."
         failing = verdict.failing()
         if failing and _at_least(level, "checks"):
             grade += "\n\n" + "\n".join(_check_lines(failing, group=group_failures))
@@ -332,7 +338,7 @@ def _regressions(graded) -> list[str]:
     if len(graded) < 2:
         return []
     ever_passed = {c.name for r in graded[:-1] for c in r.verdict_obj.checks if c.passed}
-    return [c.name for c in graded[-1].verdict_obj.failing() if c.name in ever_passed]
+    return [c.name for c in graded[-1].verdict_obj.failing() if c.passed is False and c.name in ever_passed]
 
 
 # ---- advisory tiers ------------------------------------------------------------------------
@@ -351,7 +357,7 @@ def _advisory_lines(v: Verdict) -> list[str]:
         if a.error:
             lines.append(f"- `{name}`: could not be computed (grader error); it does not affect the run.")
             continue
-        count = f"{a.n_passed}/{len(a.checks)} checks pass" if a.checks else ("passed" if a.passed else "failed")
+        count = f"{a.tally} checks pass" if a.checks else ("passed" if a.passed else "failed")
         lines.append(f"- `{name}`: {count}" + (f". {clip(a.summary, DETAIL_CAP)}" if a.summary else ""))
         failing = [Check(f"{name}/{c.name}", c.passed, c.detail) for c in a.failing()]
         lines += ["  " + line for line in _check_lines(failing)]

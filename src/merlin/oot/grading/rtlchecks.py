@@ -69,11 +69,10 @@ import tempfile
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from threading import Event, Timer
 
 from merlin.common import cpu_pool
 from merlin.oot import designs
-from merlin.oot.engines import ToolsMissing
+from merlin.oot.engines import NotMeasured, ToolsMissing, watchdog
 from merlin.oot.grading import forbidden
 from merlin.oot.grading.input import compile_case
 from merlin.oot.grading.probe import (
@@ -447,31 +446,15 @@ def spike(tools: Tools) -> Path:
 
 def capture(tools: Tools, elf: Path, params: list[Param], program: str, *, timeout_s: float = 300.0,
             isa: str | None = None) -> Trace:  # fmt: skip
-    """Stream Spike's commit log and retain the events in ``forward``."""
+    """Stream Spike's commit log and retain the events in ``forward``; raises NotMeasured at the time limit."""
     entry, stack_args = _trace_symbols(tools, elf, params)
     command = [str(spike(tools)), "-l", "--log-commits", *([f"--isa={isa}"] if isa else []), str(elf)]
-    timed_out = Event()
     with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                          errors="replace", env=cpu_pool.child_env()) as proc:
-        def stop():
-            if proc.poll() is None:
-                timed_out.set()
-                proc.kill()
-
-        watchdog = Timer(timeout_s, stop)
-        watchdog.start()
-        try:
-            trace = parse_log(proc.stderr, entry, params, program, stack_args=stack_args)
-            for _ in proc.stderr:
-                pass  # Spike can still log its exit path after forward returns.
-            proc.wait()
-        finally:
-            watchdog.cancel()
-            watchdog.join()
-            if proc.poll() is None:
-                proc.kill()
-    if timed_out.is_set():
-        return Trace(program, error=f"spike timed out after {timeout_s:.0f}s")
+                          errors="replace", env=cpu_pool.child_env()) as proc, watchdog(proc, timeout_s, "spike"):
+        trace = parse_log(proc.stderr, entry, params, program, stack_args=stack_args)
+        for _ in proc.stderr:
+            pass  # Spike can still log its exit path after forward returns.
+        proc.wait()
     return trace
 
 
@@ -844,6 +827,7 @@ class ProgramChecks:
     shape: dict[str, int]
     checks: list[Check] = field(default_factory=list)
     error: str = ""  # why no trace was taken (compile, link, the trace itself)
+    not_measured: bool = False  # the clock stopped the trace: no rule was checked, and no gate may pass
     commands: int = 0
     trace: str | None = None
 
@@ -896,8 +880,11 @@ def rtl_checks(
             return report
     for index, program in enumerate(programs):
         result = ProgramChecks(program.name, program.family, program.shape)
-        trace = _trace(repo, manifest.compile, plan, program, index, seed, out / program.name, tools=tools,
-                       timeout_s=timeout_s, jail=jail, env=env, isa=isa)  # fmt: skip
+        try:
+            trace = _trace(repo, manifest.compile, plan, program, index, seed, out / program.name, tools=tools,
+                           timeout_s=timeout_s, jail=jail, env=env, isa=isa)  # fmt: skip
+        except NotMeasured as exc:
+            trace, result.not_measured = f"trace: {exc}", True
         if isinstance(trace, str):
             result.error = trace
         else:
@@ -943,6 +930,8 @@ def _trace(repo, command, plan, program: Program, index: int, seed: int, dest: P
         return f"link: {error}"
     try:
         return capture(tools, elf, params, program.name, timeout_s=timeout_s, isa=isa)
+    except NotMeasured:
+        raise
     except ValueError as exc:
         return f"trace: {exc}"
 
@@ -966,9 +955,13 @@ def redact(result: ProgramChecks) -> dict:
     not_run = [{"id": c.id, "reason": c.message} for c in result.checks if c.status == "not_run"]
     if result.error:
         not_run.insert(0, {"id": "trace", "reason": result.error})
-    verdict = "error" if result.error else "fail" if findings else "pass"
+    verdict = "not_measured" if result.not_measured else "error" if result.error else "fail" if findings else "pass"
     return {"program": result.program, "verdict": verdict, "commands": result.commands, "findings": findings,
             "not_run": not_run}  # fmt: skip
+
+
+def _unmeasured(programs: list[str]) -> str:
+    return f"; not measured: {', '.join(programs)}" if programs else ""
 
 
 def verdict(report: Report) -> dict:
@@ -978,16 +971,18 @@ def verdict(report: Report) -> dict:
         checks.append({"name": "build", "passed": False, "detail": f"not run: build: {report.build_error}"})
     for r in report.results:
         if r.error:
-            checks.append({"name": f"{r.program}/trace", "passed": False, "detail": f"not run: {r.error}"})
+            checks.append({"name": f"{r.program}/trace", "passed": None if r.not_measured else False,
+                           "detail": f"not run: {r.error}"})  # fmt: skip
         checks += [{"name": f"{r.program}/{c.id}", "passed": c.status == "pass", "detail": _detail(c)}
                    for c in r.checks]  # fmt: skip
     findings = sum(c.status == "fail" for r in report.results for c in r.checks)
     not_run = sum(c["detail"].startswith("not run:") for c in checks)
+    not_measured = [r.program for r in report.results if r.not_measured]
     summary = (f"advisory RTL checks: {findings} finding(s) over {len(report.results)} program(s) on {report.target} "
-               f"command streams, {not_run} check(s) not run (seed {report.seed}); never gates")  # fmt: skip
+               f"command streams, {not_run} check(s) not run (seed {report.seed}); never gates{_unmeasured(not_measured)}")  # fmt: skip
     return {
         "passed": bool(checks) and all(c["passed"] for c in checks), "advisory": True, "summary": summary,
-        "checks": checks, "seed": report.seed, "programs": report.programs,
+        "checks": checks, "not_measured": not_measured, "seed": report.seed, "programs": report.programs,
         "rtl_checks": [redact(r) for r in report.results], "rtl_checks_note": NOTE,
         "metrics": {"findings": findings, "not_run": not_run,
                     "commands_by_program": {r.program: r.commands for r in report.results if not r.error}},
@@ -1005,7 +1000,8 @@ def gated(result: dict, gate: tuple[str, ...], *, advisory: bool = True) -> dict
 
     The other rules stay advisory: listed (``advisory`` true) or left out (false: an agent run below the
     tier's ``--min-level``, which gets the gated rules only). A gated rule that could not run (no trace,
-    an undecidable case) is listed as not run and fails nothing.
+    an undecidable case) is listed as not run and fails nothing, except a trace the clock stopped: a compiler
+    whose program loops forever looks the same, so it never passes.
     """
 
     def rule(check: dict) -> str:
@@ -1016,9 +1012,9 @@ def gated(result: dict, gate: tuple[str, ...], *, advisory: bool = True) -> dict
     others = sum(not c["passed"] and not c["detail"].startswith("not run:") and rule(c) not in gate for c in keep)
     summary = (f"RTL checks: {len(findings)} gating finding(s) ({', '.join(gate)}) over {len(result['programs'])} "
                f"program(s)" + (f", {others} advisory finding(s) in the other rules" if advisory else "")
-               + f" (seed {result['seed']})")  # fmt: skip
-    return {**result, "passed": not findings, "advisory": False, "gate": list(gate), "summary": summary,
-            "checks": keep}  # fmt: skip
+               + f" (seed {result['seed']}){_unmeasured(result['not_measured'])}")  # fmt: skip
+    return {**result, "passed": not findings and not result["not_measured"], "advisory": False, "gate": list(gate),
+            "summary": summary, "checks": keep}  # fmt: skip
 
 
 def granted_level() -> int | None:
