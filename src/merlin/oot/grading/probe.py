@@ -186,7 +186,8 @@ PROGRAMS = {"matmul": matmul_program, "matmul_bias": matmul_bias_program, "matmu
             **{name: family.program for name, family in families.FAMILIES.items()}}  # fmt: skip
 
 
-UNWRITTEN = 0x5A5A5A5A
+#: Outputs start as this in every byte, so a result of a narrower type than the program returns is never right.
+UNWRITTEN = 0x5A5A5A5A5A5A5A5A
 
 
 def _region(design, name: str, exit: str, rng: random.Random, max_dim: int, step: int) -> tuple[str, dict]:
