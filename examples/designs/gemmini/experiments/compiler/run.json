@@ -223,6 +223,26 @@
         ]
       },
       {
+        "name": "operators",
+        "cwd": "grader",
+        "timeout_s": 1800,
+        "argv": [
+          "{python}",
+          "-m",
+          "merlin.oot",
+          "qualify",
+          "--verdict",
+          "--whole-phase",
+          "--fidelity",
+          "functional",
+          "--bundle-env",
+          "MERLIN_OPERATOR_PROGRAMS",
+          "--timeout",
+          "240",
+          "--sandbox"
+        ]
+      },
+      {
         "name": "translation-proof",
         "cwd": "grader",
         "timeout_s": 360,
@@ -670,6 +690,7 @@
         "rtl-checks",
         "regions",
         "regions-offload",
+        "operators",
         "translation-proof",
         "functional-panel",
         "public-phase"
@@ -685,6 +706,7 @@
         "rtl-checks",
         "regions",
         "regions-offload",
+        "operators",
         "translation-proof",
         "functional-panel",
         "public-phase",
@@ -731,6 +753,7 @@
         "rtl-checks",
         "regions",
         "regions-offload",
+        "operators",
         "translation-proof",
         "functional-panel",
         "public-phase",
