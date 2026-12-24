@@ -84,6 +84,7 @@ CASES = {
                      ["5x4xi8", "1x4xi8"], {"constant": 7, "exit": "raw"}, "weighted"),
     "scaled_window": (*WINDOW, {"exit": "scaled", "scale": 0.0725, "relu": True}, "accumulate"),
     "scale_per_output": (*WINDOW, {"exit": "scaled", "scale": np.linspace(0.01, 0.5, 9)}, "accumulate"),
+    "window_to_i64": (*WINDOW, {"exit": "raw", "widened": True}, "accumulate"),
     "fill": ((2, 3), (), [], [], {"constant": -4}, "transfer"),
 }
 
@@ -249,6 +250,19 @@ def test_an_index_read_from_an_input_is_refused(element):
     assert refusal.value.code == "data_dependent_index" and refusal.value.op.name == "tensor.extract"
 
 
+def test_a_wide_sum_that_may_pass_the_accumulator_is_refused():
+    block, _ = captured(lambda x: x.sum(1), np.zeros((6, 2), np.int32))
+    with pytest.raises(RegionRefused):
+        decode(GEMMINI, block)
+
+
+def test_a_result_without_elements_is_refused():
+    block, _ = captured(lambda x: x.permute(1, 0), np.zeros((0, 4), np.int8))
+    with pytest.raises(RegionRefused) as refusal:
+        decode(GEMMINI, block)
+    assert refusal.value.code == "unsupported_shape"
+
+
 def test_an_oversize_body_is_refused_before_it_is_expanded():
     block = body("""func.func @forward(%x: tensor<65536x65536xi8>) -> tensor<65536x65536xi8> {
       func.return %x : tensor<65536x65536xi8>
@@ -315,6 +329,10 @@ def narrowed(x):
 CAPTURES = {
     "sum": (lambda x: x.sum(1, dtype=x.int().dtype), ["6x8xi8"], ("accumulate", "raw")),
     "prefix_sum": (lambda x: x.cumsum(0, dtype=x.int().dtype), ["6x8xi8"], ("accumulate", "raw")),
+    "sum_to_i64": (lambda x: x.sum(1), ["6x8xi8"], ("accumulate", "raw")),
+    "prefix_sum_to_i64": (lambda x: x.cumsum(0), ["6x8xi8"], ("accumulate", "raw")),
+    "sum_of_no_values": (lambda x: x[:, :0].sum(1), ["6x8xi8"], ("transfer", "copy")),
+    "concat_with_an_empty_part": (lambda x: __import__("torch").cat((x[:0], x)), ["6x8xi8"], ("transfer", "copy")),
     "permute": (lambda x: x.permute(1, 0), ["6x8xf32"], ("transfer", "copy")),
     "repeat": (lambda x: x.repeat(2, 3), ["6x8xi8"], ("transfer", "copy")),
     "saturating_add": (lambda x, y: narrowed(x.int() + y.int()), ["6x8xi8"] * 2, ("accumulate", "scaled")),

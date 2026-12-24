@@ -10,7 +10,8 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 REPORT = json.loads((ROOT / "support.json").read_text())
-CASES = [row for row in REPORT["cases"] if "directory" in row and row["source"] != "emitted"]
+CASES = [row for row in REPORT["cases"]  # PyTorch cannot run a case whose reference is in binary64.
+         if "directory" in row and row["source"] != "emitted" and row["golden_source"] != "pytorch_eager_binary64"]
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["overload"] + "-" + c["form"])

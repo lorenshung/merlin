@@ -21,6 +21,7 @@ from merlin.compiler.frontend import ir
 from merlin.compiler.interface.regions import RegionRefused, decode, matches
 from merlin.verification import reference
 from merlin.verification.design_reference import region as region_reference
+from merlin.verification.tile import exact_words
 
 REFUSED_IMPORTS = 4
 WITNESSES = 2
@@ -49,9 +50,15 @@ def inputs(call, bits):
     return [rng.integers(-limit, limit, size=s.shape, dtype=f"int{bits}") for s in call.slots() if s.role == "data"]
 
 
+def float_inputs(call, step):
+    """Multiples of a quarter of ``step``, from beyond one end of the range [-1, 1) to beyond the other."""
+    rng, limit = np.random.default_rng(42), round(5 / step)
+    return [np.asarray(rng.integers(-limit, limit, size=s.shape) / 4 * step, np.float32)
+            for s in call.slots() if s.role == "data"]
+
+
 def exact(actual, expected):
-    return len(actual) == len(expected) and all(
-        a.dtype == b.dtype and np.array_equal(a, b) for a, b in zip(actual, expected, strict=True))
+    return len(actual) == len(expected) and all(map(exact_words, actual, expected))
 
 
 def classify_region(design, module):
@@ -138,44 +145,113 @@ def _classify(design, module, sites, overload):
     return None, "region_refused:" + record.get("refusal", "no_row_admits")
 
 
-def attempt(design, call, narrow, compute, held):
-    """Import one call and classify it. Returns a record, or the reason for the first stage that refused it."""
+def program(call, narrow, compute, form="raw"):
+    """The program that makes this call in one of three forms, and its inputs.
+
+    ``raw`` reads narrow integers and returns integers, ``returned`` reads ``compute`` integers and returns what
+    PyTorch does, and ``boundary`` reads and returns floats that stand for narrow integers.
+    """
+    import torch
+
+    from merlin.testgen.support.registry import FloatBoundary, Program, Returned
+
+    if form == "boundary":
+        model = FloatBoundary(call, narrow)
+        return model, float_inputs(call, model.step)
+    if form == "returned":
+        return Returned(call, narrow, compute), inputs(call, torch.iinfo(compute).bits)
+    return Program(call, narrow, compute), inputs(call, torch.iinfo(narrow).bits)
+
+
+def eager(model, args):
+    """What PyTorch returns, and how it was computed.
+
+    A call without an integer kernel runs in binary64, which adds and multiplies integers below 2**53 exactly.
+    """
+    import torch
+
+    from merlin.testgen.support.registry import Program, accept
+
+    with torch.no_grad():
+        try:
+            result = model(*args)
+            return [v.numpy() for v in (result if isinstance(result, tuple) else (result,))], "pytorch_eager"
+        except RuntimeError:
+            if not isinstance(model, Program) or model.compute.is_floating_point:
+                raise
+            wide = [v.numpy() for v in Program(model.call, model.narrow, torch.float64).results(*args)]
+            types = [str(dtype).removeprefix("torch.") for _, dtype in
+                     accept(model.call, (model.compute,), Counter())[model.compute]]
+            results = [v.astype(dtype) for v, dtype in zip(wide, types, strict=True)]
+            if not all(np.abs(v).max(initial=0) < 2.0**53 and np.array_equal(v, r) for v, r in zip(wide, results, strict=True)):
+                raise
+            return results, "pytorch_eager_binary64"
+
+
+def attempt(design, call, narrow, compute, held, *, form="raw", record=None):
+    """Import one call and classify it. Returns a record, or the reason for the first stage that refused it.
+
+    With a ``record`` of the same computation, only the values are checked.
+    """
     import torch
     from m2m.api import convert
 
-    from merlin.testgen.support.registry import Program
-
-    arrays = inputs(call, torch.iinfo(narrow).bits)
-    args = tuple(torch.from_numpy(a.copy()) for a in arrays)
     stage = "eager"
     try:
-        with torch.no_grad():
-            model = Program(call, narrow, compute)
-            if not all(torch.isfinite(v).all() for v in model.results(*args)):
-                return "nonfinite_result"
-            result = model(*args)
-        results = result if isinstance(result, tuple) else (result,)
-        if foreign := {str(v.dtype) for v in results} - {str(t) for t in held}:
+        model, arrays = program(call, narrow, compute, form)
+        args = tuple(torch.from_numpy(a.copy()) for a in arrays)
+        results, _ = eager(model, args)
+        if form == "raw" and compute.is_floating_point and not all(torch.isfinite(v).all() for v in model.results(*args)):
+            return "nonfinite_result"
+        if form == "raw" and (foreign := {str(v.dtype) for v in results} - _result_types(held)):
             return "result_type:" + "+".join(sorted(foreign))
-        eager = [v.numpy() for v in results]
         stage = "export"
         converted = convert(torch.export.export(model, args), args)
         if converted.opaque_calls:
             return "frontend_opaque:" + "+".join(sorted(converted.opaque_calls))
         converted.module.verify()
-        stage = "discovery"
-        regions, record = _classify(design, converted.module, converted.original_aten_sites, call.overload)
-        if isinstance(record, str):
-            return record
+        regions = None
+        if record is None:
+            stage = "discovery"
+            regions, record = _classify(design, converted.module, converted.original_aten_sites, call.overload)
+            if isinstance(record, str):
+                return record
         stage = "mlir_execution"
-        if not exact(reference.evaluate(converted.module, arrays), eager):
+        if not exact(reference.evaluate(converted.module, arrays), results):
             return "mlir_numerical_mismatch"
-        if regions is not None and not exact(region_reference(design, regions, arrays), eager):
+        if regions is not None and not exact(region_reference(design, regions, arrays), results):
             return "reference_numerical_mismatch"
-        return record | {"past": _past(design, arrays, eager),
-                         "written_as": " ".join(sorted({op.name for op in converted.module.walk()}))}
+        written = [*sorted({op.name for op in converted.module.walk()}), *(str(a.dtype) for a in arrays), "->",
+                   *(str(r.dtype) for r in results)]
+        return record | {"form": form, "past": _past(design, arrays, results), "written_as": " ".join(written),
+                         "small": min((max(a.shape) for a in (*arrays, *results) if a.ndim), default=1) <= tile_edge(design)}
     except Exception as error:
         return f"{stage}_refused:{type(error).__name__}"
+
+
+def _result_types(held):
+    """The types a program may return. PyTorch adds narrow integers in int64 unless the call names a type."""
+    return {str(t).removeprefix("torch.") for t in held} | {"int64"}
+
+
+def _float_forms(design, narrow, wide, found):
+    """The float forms of the calls that compute one float from one input element.
+
+    The rounded form shows which mapping scales the element. PyTorch itself returns the unrounded float.
+    """
+    import torch
+
+    from merlin.testgen.support.registry import accept
+
+    for call, compute, record in found:
+        if compute != torch.float32 or max(record.get("terms", (2,))) != 1:
+            continue
+        typed = [t for t, signature in accept(call, (narrow, wide), Counter()).items()
+                 if [dtype for _, dtype in signature] == [torch.float32]]
+        for form, dtype in [("returned", t) for t in typed] + [("boundary", compute)] * bool(typed):
+            result = attempt(design, call, narrow, dtype, (narrow, wide), form=form, record=record)
+            if not isinstance(result, str):
+                yield call, dtype, result
 
 
 def _screen(config, overload):
@@ -196,7 +272,7 @@ def _probe(design, types, item):
     _, calls = item
     narrow, wide, _ = types
     found, reasons, refused, tried = [], Counter(), Counter(), 0
-    for call in calls:
+    for call in sorted(calls, key=lambda call: any(slot.role != "data" for slot in call.slots())):
         told = [(c, _kind(record)) for c, _, record in found if not record.get("plain")]
         if tried == PROBED or told and all(len(set(column)) >= WITNESSES for column in zip(*told, strict=True)):
             break
@@ -211,7 +287,7 @@ def _probe(design, types, item):
                 refused[compute, roles] += not result.startswith(("eager", "nonfinite", "result_type"))
             else:
                 found.append((call, compute, result))
-    found.sort(key=lambda witness: (witness[2].get("plain", False), -_kind(witness[2])[-1]))
+    found.sort(key=lambda witness: (witness[2].get("plain", False), witness[2]["small"], -_kind(witness[2])[-1]))
     for call in rescaled(found[0][0]) if found else ():
         for compute in accept(call, types, Counter()):
             result = attempt(design, call, narrow, compute, (narrow, wide))
@@ -219,7 +295,22 @@ def _probe(design, types, item):
                 reasons[result] += 1
             else:
                 found.append((call, compute, result))
-    return found, reasons
+    return [*found, *_float_forms(design, narrow, wide, found)], reasons
+
+
+def _probe_empty(design, types, call):
+    """The witnesses of this call with an empty input. PyTorch crashes on some, so they run apart from other calls."""
+    from merlin.testgen.support.registry import accept, emptied
+
+    narrow, wide, _ = types
+    found = []
+    for empty in emptied(call):
+        for compute in accept(empty, types, Counter()):
+            result = attempt(design, empty, narrow, compute, (narrow, wide))
+            if not isinstance(result, str):
+                found.append((empty, compute, result | {"empty": True}))
+                break
+    return found
 
 
 def _kind(record):
@@ -327,6 +418,10 @@ def search(design, overloads=None, *, jobs=None, sites=()):
             _merge(outcomes[overload], result)
     for (overload, _), result in zip(retry, isolated(probe, retry, jobs), strict=True):
         _merge(outcomes[overload], ([], Counter({result: 1})) if isinstance(result, str) else result)
+    matched = [(o, found["witnesses"][0][0]) for o, found in outcomes.items() if found["witnesses"]]
+    emptied = isolated(partial(_probe_empty, design, types), [call for _, call in matched], jobs)
+    for (overload, _), result in zip(matched, emptied, strict=True):
+        outcomes[overload]["witnesses"] += [] if isinstance(result, str) else result
     return outcomes
 
 

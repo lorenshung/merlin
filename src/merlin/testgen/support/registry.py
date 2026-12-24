@@ -257,6 +257,24 @@ def resized(call, sizes):
     return replace(call, args=change(call.args), kwargs=change(call.kwargs), source="limit")
 
 
+def emptied(call):
+    """The call with one length zero in every input, or with one input that has no rows.
+
+    The inputs of a call traced from a gradient depend on each other, so none of them is emptied alone.
+    """
+    slots = call.slots()
+    yield from (resized(call, {size: 0}) for size in sorted({size for slot in slots for size in slot.shape}))
+    for emptied_slot in range(len(slots) if not call.source.startswith("aten.") else 0):
+        shapes = iter([(0, *s.shape[1:]) if i == emptied_slot and s.shape else s.shape for i, s in enumerate(slots)])
+
+        def change(value):
+            if isinstance(value, Slot):
+                return replace(value, shape=next(shapes))
+            return tuple(map(change, value)) if isinstance(value, tuple) else value
+
+        yield replace(call, args=change(call.args), kwargs=change(call.kwargs), source="limit")
+
+
 def workload_calls(sites):
     """The distinct calls that captured workloads make, from their recorded signatures, smallest first."""
     calls = {}
@@ -452,6 +470,27 @@ def _constant(slot, bound):
     count = math.prod(slot.shape)
     values = torch.arange(count).reshape(slot.shape)
     return values < (count + 1) // 2 if slot.role == "mask" else values.clamp(max=bound - 1)
+
+
+class Returned(Program):
+    """One call on ``compute`` inputs, with the results that PyTorch returns."""
+
+    def forward(self, *inputs):
+        results = self.results(*inputs)
+        return results[0] if len(results) == 1 else tuple(results)
+
+
+class FloatBoundary(torch.nn.Module):
+    """One call between two float tensors that both hold multiples of ``step`` in the ``narrow`` range."""
+
+    def __init__(self, call, narrow):
+        super().__init__()
+        self.program = Program(call, narrow, torch.float32)
+        self.limits, self.step = torch.iinfo(narrow), 1 / -torch.iinfo(narrow).min
+
+    def forward(self, *inputs):
+        codes = [(x / self.step).round().clamp(self.limits.min, self.limits.max).to(self.program.narrow) for x in inputs]
+        return self.program(*codes).float() * self.step
 
 
 class WidenedCall(torch.nn.Module):
