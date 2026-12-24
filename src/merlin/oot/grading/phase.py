@@ -201,7 +201,7 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
                   jobs: int | None = None, priority: int | None = None, baseline=None,
                   compile_only: bool = False, placement_evidence: bool = False, paired: bool = False,
                   baseline_receipt=None, qualify_baseline=False, runtime_evidence=False,
-                  limit_host_work=False) -> dict:  # fmt: skip
+                  limit_host_work=False, exact_float=False) -> dict:  # fmt: skip
     """Compile every prepared phase of ``bundle`` whole, run it on its stored inputs and compare each result.
 
     Phases are worked on at once (:func:`grade`): up to ``jobs``, else up to the engine's
@@ -234,7 +234,7 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
                     timeout_s=timeout_s, isa=isa, tools=tools, unpinned=unpinned, sims=sims, design=design, keep=keep,
                     jobs=jobs, priority=priority, places=places, compile_only=compile_only,
                     placement_evidence=placement_evidence, runtime_evidence=runtime_evidence, paired=paired, warm=fixed,
-                    limit_host_work=limit_host_work,
+                    limit_host_work=limit_host_work, exact_float=exact_float,
                     private_inputs=(Path(baseline_receipt).resolve(),) if baseline_receipt else ())  # fmt: skip
     if fixed:
         from merlin.oot.grading import panel
@@ -279,7 +279,7 @@ def grade(specs: list[str], bundle: Path, *, program=None, engine=None, fidelity
           jobs: int | None = None, priority: int | None = None, baseline: int = 0,
           places: list[Path] | None = None, compile_only: bool = False,
           placement_evidence: bool = False, paired: bool = False, warm=False,
-          runtime_evidence: bool = False, limit_host_work: bool = False,
+          runtime_evidence: bool = False, limit_host_work: bool = False, exact_float: bool = False,
           private_inputs=()) -> versions.Grading:  # fmt: skip
     """Grade every version ``specs`` names (``[LABEL=]PATH[@REV]``) on the whole phases of ``bundle``, in one pool.
 
@@ -300,7 +300,7 @@ def grade(specs: list[str], bundle: Path, *, program=None, engine=None, fidelity
                    tools=tools, unpinned=unpinned, sims=sims, design=design, keep=keep, jobs=jobs, priority=priority,
                    places=places, compile_only=compile_only, placement_evidence=placement_evidence,
                    runtime_evidence=runtime_evidence, limit_host_work=limit_host_work,
-                   paired=paired, warm=warm, private_inputs=private_inputs)  # fmt: skip
+                   exact_float=exact_float, paired=paired, warm=warm, private_inputs=private_inputs)  # fmt: skip
 
     def run_grading():
         return versions.together(specs, out, lambda found, out: _grade(found, Path(bundle), out, **options),
@@ -356,8 +356,8 @@ class CompileOnly:
 
 def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fidelity, sandbox, timeout_s, isa, tools,
            unpinned, sims, design, keep, jobs, priority, places, compile_only=False,
-           placement_evidence=False, runtime_evidence=False, limit_host_work=False, paired=False, warm=False,
-           private_inputs=()) -> versions.Grading:  # fmt: skip
+           placement_evidence=False, runtime_evidence=False, limit_host_work=False, exact_float=False,
+           paired=False, warm=False, private_inputs=()) -> versions.Grading:  # fmt: skip
     manifests, choice = versions.engine_for(found_versions, fidelity=fidelity, engine=engine, tools=tools,
                                             unpinned=unpinned, sims=sims, design=design)  # fmt: skip
     runner = CompileOnly(choice.engine) if compile_only else choice.engine
@@ -383,7 +383,7 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
         raise ValueError(f"no captured phase matching {program!r}")
     digest = hashlib.sha256((admitted.path / "bundle.json").read_bytes()).hexdigest()
     cases = [Program("forward", _forward(phase), {}, "whole_phase", design=design, bundle=admitted, captured=phase,
-                     warmup=paired or warm)
+                     warmup=paired or warm, exact_float=exact_float)
              for phase in phases]
     costs = [_cost(phase) for phase in phases]
     described = []

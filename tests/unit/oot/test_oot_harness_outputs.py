@@ -6,6 +6,7 @@ The harness is compiled for the host here, with its two RISC-V instructions remo
 import json
 import shutil
 import subprocess
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -72,6 +73,16 @@ def test_a_result_narrower_than_the_program_returns_fails(harness, values, writt
     forward = f"""void forward(const int64_t *x, void *out) {{
       for (int i = 0; i < {x.size}; i++) (({written} *)out)[i] = ({written})x[i];
     }}"""
+    assert _grade(harness, tmp_path, params, [x], [x], forward)[0] is passes
+
+
+@needs_cc
+@pytest.mark.parametrize("exact,passes", [(False, True), (True, False)])
+def test_exact_floats_fail_one_wrong_element_that_the_float_policy_accepts(exact, passes, tmp_path):
+    x = np.full(4096, 100, np.float32)
+    params = [Param("x", "f32", x.shape), Param("out", "f32", x.shape, output=True)]
+    forward = f"void forward(const float *x, float *out) {{ for (int i = 0; i < {x.size}; i++) out[i] = x[i] + (i == 7); }}"
+    harness = partial(phase.harness, exact_float=exact)
     assert _grade(harness, tmp_path, params, [x], [x], forward)[0] is passes
 
 
