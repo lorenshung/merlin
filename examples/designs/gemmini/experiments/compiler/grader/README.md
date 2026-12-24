@@ -16,6 +16,10 @@ The grader reads `MERLIN_BUNDLE_RESNET50` for the development capture, `MERLIN_Q
 
 Set `MERLIN_OPERATOR_PROGRAMS` to the `programs` directory written by `merlin design support SPEC --out DIR`. It holds the PyTorch calls the search matched, imported as a user's program is, and the programs emitted from each region row. The `operators` tier compiles and runs all of them.
 
+[run-functional.json](../run-functional.json) checks correctness and Gemmini placement only. It needs `MERLIN_OPERATOR_PROGRAMS`, Spike and Verilator, and no model capture or timing panel. It also puts the derived programs in the author's starting repository, so the `operators` tier is feedback and not held-out evidence. `MERLIN_GEMMINI_FACTS` must be set because its path is hidden from the author. It may be an empty directory.
+
+The simulator pins in `sims/` name one build of each binary. On a host with its own build, run `merlin oot sims --repin NAME` after you review that build, and keep the result out of shared commits.
+
 Set `MERLIN_FUNCTIONAL_PANEL` to the passing `functional-gate` JSON, `MERLIN_PERFORMANCE_PANEL` to the measured `performance-gate` JSON and `MERLIN_DENSE_PANEL_BUNDLE` to its dense capture directory. Set `MERLIN_PAPER_FIXTURES` to the original catalog and fixture directory and `MERLIN_PAPER_CAPTURES` to the checked PyTorch replays. The preflight pins these inputs. The author and its compiler subprocess cannot read the grader's case files or goldens. To review a single case, use `merlin oot grade-panel COMPILER --kind paper --main-only --case C02`. This is an exact numerical replay on Spike. For paper cycle comparisons use the original FireSim image and counter scope with the original warm-call protocol.
 
 The [exploration study](../study-exploration.json) runs all three stages for each of four levels, with three repeats at GPT-6.1 Sol and high reasoning. `merlin agent study STUDY --prepared-inputs RECEIPT --plan` reports the arm directories and verifies the prepared inputs. Each completed run records its selected commits and final verdict in `stages.json`.

@@ -12,6 +12,8 @@ For regions, the following must hold:
 - Every result element equals the reference exactly, floating elements included. Integer inputs cover the full range of their type.
 - Gemmini computes the result. The grader reruns each program with the accelerator commands skipped, and the outputs must then be wrong.
 
+If `tests/capsules/operators` exists, it holds PyTorch calls derived from the design, imported the way a user's program is, with their inputs and expected outputs. Its `README.md` lists them. Run them early and all of them before you finish. The `operators` check compiles and runs the same programs.
+
 - `gemmini_tile`: the computation tiled to Gemmini's array and memories (load tiles into the scratchpad, compute into the accumulator, store results), with sizes taken from the design.
 - `gemmini_isa`: one op per Gemmini instruction, with its encoding fields. Use counted loops around repeated commands so large tensor extents do not expand into one IR operation per issued command.
 - `llvm`: the instruction stream as LLVM dialect, ready for code generation.

@@ -234,6 +234,8 @@ def tool_input_problems(config: RunConfig, grant: Grant) -> list[str]:
             validate(config.public_tests)
         except (OSError, ValueError) as exc:
             problems.append(f"public study tests: {exc}")
+    if config.operator_programs is not None and not (config.operator_programs.parent / "support.json").is_file():
+        problems.append(f"{config.operator_programs}: not the programs directory of `merlin design support`")
     granted = set(grant.names)
     for bound in config.tool_inputs:
         problem = unbindable(bound.tool, bound.param) or bound.problem
@@ -447,6 +449,9 @@ class Architect:
             from merlin.testgen.workload.public_tests import install
 
             install(cfg.public_tests, cfg.workspace / "public-tests")
+        if cfg.operator_programs is not None:
+            cache.copy_tree(cfg.operator_programs.parent, cfg.workspace / "tests/capsules/operators",
+                            ignore=shutil.ignore_patterns(cfg.operator_programs.name))
         if self.versioned and cfg.workspace.is_dir():
             versions.init(self.history)
             versions.commit(self.history, cfg.workspace, f"start: {origin}")
