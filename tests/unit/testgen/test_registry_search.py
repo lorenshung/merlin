@@ -1,13 +1,18 @@
+from dataclasses import replace
+
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
 
 from merlin.testgen.support.registry import (  # noqa: E402
-    Call, Program, Slot, candidate_calls, join_traced, matrix_calls, probe_shapes, rescaled, resized, screen,
-    workload_calls,
+    Call, FloatBoundary, Program, Returned, Slot, candidate_calls, emptied, join_traced, matrix_calls, probe_shapes, rescaled,
+    resized, screen, workload_calls,
 )
 from merlin.contracts import load_design  # noqa: E402
-from merlin.testgen.support.search import _limit_calls, _past, inputs, limit_witnesses, search, tile_edge  # noqa: E402
+from merlin.testgen.support.search import (  # noqa: E402
+    _limit_calls, _past, attempt, eager, exact, float_inputs, inputs, limit_witnesses, search, tile_edge,
+)
 
 TYPES = (torch.int8, torch.int32, torch.float32)
 SHAPES = probe_shapes(16)
@@ -130,3 +135,63 @@ def test_limit_calls_cross_each_store_and_running_sum_of_the_design(scale):
     assert crossed == {*design.software["memories"], "partial_sum"}
     memory = design.software["memories"]["scratchpad"]
     assert largest == memory["bytes"] // memory["row_elements"] + 1
+
+
+def test_every_input_is_emptied_together_and_alone():
+    call = Call("aten.cat.default", ((Slot((17, 18)), Slot((17, 18))), 0))
+    shapes = [tuple(slot.shape for slot in empty.slots()) for empty in emptied(call)]
+    assert shapes == [((0, 18), (0, 18)), ((17, 0), (17, 0)), ((0, 18), (17, 18)), ((17, 18), (0, 18))]
+    assert len(list(emptied(replace(call, source="aten.stack.default")))) == 2
+
+
+def test_a_returned_program_keeps_the_type_that_pytorch_chooses():
+    total = Returned(Call("aten.sum.default", (Slot((3,)),), (("dtype", None),)), torch.int8, torch.int8)
+    result = total(torch.tensor([127, 127, 127], dtype=torch.int8))
+    assert result.dtype == torch.int64 and result.item() == 381
+    ratio = Returned(Call("aten.div.Scalar", (Slot((2,)), 2)), torch.int8, torch.int32)
+    result = ratio(torch.tensor([3, 1 << 30], dtype=torch.int32))
+    assert result.dtype == torch.float32 and result.tolist() == [1.5, 2.0**29]
+
+
+def test_a_float_boundary_rounds_to_steps_and_saturates():
+    call = Call("aten.div.Scalar", (Slot((5,)), 2))
+    result = FloatBoundary(call, torch.int8)(torch.tensor([2, 6, 3, 1000, -1000]) / 128)
+    assert (result * 128).tolist() == [1, 3, 2, 64, -64]
+    (values,) = float_inputs(call, 1 / 128)
+    assert values.dtype == np.float32 and values.shape == (5,)
+
+
+def test_a_product_without_an_integer_kernel_is_computed_exactly_in_binary64():
+    call = Call("aten.convolution_backward.default", (
+        Slot((2, 18, 5, 5)), Slot((2, 17, 7, 7)), Slot((18, 17, 3, 3)), (0,), (1, 1), (0, 0), (1, 1), False, (0, 0), 1,
+        (True, True, False)))
+    args = tuple(torch.from_numpy(a) for a in inputs(call, 8))
+    (source, weight), made = eager(Program(call, torch.int8, torch.int32), args)
+    grad, data, kernel = (a.to(torch.int32) for a in args)
+    assert made == "pytorch_eager_binary64" and source.dtype == weight.dtype == np.int32
+    assert np.array_equal(source, torch.nn.grad.conv2d_input(data.shape, kernel.double(), grad.double()).numpy())
+    assert np.array_equal(weight, torch.nn.grad.conv2d_weight(data.double(), kernel.shape, grad.double()).numpy())
+
+
+def test_a_call_that_scales_one_element_is_also_kept_in_float():
+    outcome = search(load_design("examples/designs/gemmini/spec"), ["aten.div.Scalar"], jobs=1)["aten.div.Scalar"]
+    forms = {(record["form"], str(compute)) for _, compute, record in outcome["witnesses"]}
+    assert forms == {("raw", "torch.float32"), ("returned", "torch.int8"), ("returned", "torch.int32"),
+                     ("boundary", "torch.float32")}
+
+
+def test_a_float_program_with_wrong_values_is_refused(monkeypatch):
+    from merlin.testgen.support import search as module
+
+    call = Call("aten.div.Scalar", (Slot((17, 18)), 3))
+    design, held = load_design("examples/designs/gemmini/spec"), (torch.int8, torch.int32)
+    record = attempt(design, call, torch.int8, torch.float32, held)
+    assert attempt(design, call, torch.int8, torch.int8, held, form="returned", record=record)["form"] == "returned"
+    evaluate = module.reference.evaluate
+    monkeypatch.setattr(module.reference, "evaluate", lambda *args: [np.nextafter(v, 9) for v in evaluate(*args)])
+    assert attempt(design, call, torch.int8, torch.int8, held, form="returned", record=record) == "mlir_numerical_mismatch"
+
+
+def test_two_zeros_of_different_sign_are_not_exact():
+    zero = np.zeros(1, np.float32)
+    assert exact([zero], [zero]) and not exact([zero], [-zero])

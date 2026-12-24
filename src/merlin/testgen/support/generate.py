@@ -24,7 +24,7 @@ from merlin.verification.design_reference import matmul
 from merlin.verification.design_reference import region as region_reference
 from merlin.testgen.support.programs import write_programs
 from merlin.testgen.support.search import (
-    classify_region, exact as _exact, inputs as _probe_inputs, isolated, limit_witnesses, probe_types, search,
+    classify_region, eager, exact as _exact, isolated, limit_witnesses, probe_types, program, search,
 )
 
 STAGES = [
@@ -130,19 +130,16 @@ def capture_operator(root, design, row, model, args, arrays, index, *, expected=
     mapping = row["mapping"]
     stage = "eager"
     try:
-        with torch.no_grad():
-            result = model(*args)
-        outputs = result if isinstance(result, tuple) else (result,)
-        eager = [v.detach().numpy() for v in outputs]
-        wanted = expected() if expected is not None else eager
+        outputs, golden_source = eager(model, args)
+        wanted = expected() if expected is not None else outputs
         if expected is not None:
-            if not agrees(eager, wanted):
+            if not agrees(outputs, wanted):
                 return dict(row, status="different_numerics")
-            row["eager_exact"] = _exact(eager, wanted)
-        row["golden_source"] = "design_reference" if expected is not None else "pytorch_eager"
+            row["eager_exact"] = _exact(outputs, wanted)
+        row["golden_source"] = "design_reference" if expected is not None else golden_source
         stage = "export"
         exported = torch.export.export(model, args)
-        if expected is None:
+        if row["golden_source"] == "pytorch_eager":
             with torch.no_grad():
                 replayed = exported.module()(*args)
             replayed = replayed if isinstance(replayed, tuple) else (replayed,)
@@ -265,10 +262,11 @@ def _witness(root, design, item, rounding=None):
 
     index, call, compute, record = item
     narrow, wide = probe_types(design)
-    model = Program(call, getattr(torch, f"int{narrow}"), compute, *([rounding] if rounding else []))
-    arrays = _probe_inputs(call, narrow)
+    model, arrays = program(call, getattr(torch, f"int{narrow}"), compute, record["form"])
+    if rounding:
+        model = Program(call, model.narrow, compute, rounding)
     row = {
-        "overload": call.overload, "call": str(call), "form": rounding.__name__ if rounding else "raw",
+        "overload": call.overload, "call": str(call), "form": rounding.__name__ if rounding else record["form"],
         "mapping": record["mapping"], "exit": record["exit"],
         "source": "region" if "terms" in record else "operator_family", "widened": compute == getattr(torch, f"int{wide}"),
         "quantized": compute.is_floating_point, "batched": any(a.ndim > 2 for a in arrays),
@@ -311,7 +309,7 @@ def _proves(overload, record):
              tuple(max(-2, min(w, 2)) for w in record.get("weights", ())),
              tuple((scale < 0, abs(scale) > 1) for scale in scales), record.get("relu", False)),
             ("written", *mapped, record["written_as"], rounds), ("overload", overload),
-            *(("past", *mapped, limit) for limit in record["past"])}
+            *(("past", *mapped, limit) for limit in record["past"]), *([("empty", overload)] if "empty" in record else ())}
 
 
 def _obligations(design, mapping, raw, bindings):
@@ -684,7 +682,8 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None):
             "functional_schemas": functional,
             "matched_overloads": sorted(o for o, row in found.items() if row["status"] == "matched"),
             "domain": "Inputs use the narrowest signed integer that a local memory holds. Each call runs on them "
-            "directly, widened to the accumulator format, and in binary32 with a rounded and saturated result",
+            "directly, widened to the accumulator format, and in binary32 with a rounded and saturated result. "
+            "A call that returns one float for each integer also runs unrounded, and between two float tensors",
             "overloads": dict(sorted(found.items())),
             "mappings": mappings,
             "cases": rows,

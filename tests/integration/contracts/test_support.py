@@ -97,6 +97,20 @@ def test_the_kept_calls_round_and_overfill_each_store_and_running_sum(design, se
     assert any(np.abs(value.astype(np.int64)).max() >= limit for value in sums)
 
 
+def test_the_kept_calls_include_int64_float_and_empty_values(searched):
+    out, report = searched
+    seen = set()
+    for row in report["cases"]:
+        if row["source"] not in ("region", "operator_family"):
+            continue
+        with np.load(out / row["directory"] / "tensors.npz") as tensors:
+            arrays = [tensors[f"arg{i}"] for i in range(row["arguments"])]
+            seen |= {(row["overload"], row["form"], str(tensors[f"out{i}"].dtype)) for i in range(row["outputs"])}
+            seen |= {(row["overload"], "empty") for a in arrays if not a.size}
+    assert ("aten.sum.default", "raw", "int64") in seen and ("aten.sum.default", "empty") in seen
+    assert {("aten.div.Scalar", form, "float32") for form in ("returned", "boundary")} <= seen
+
+
 def test_every_derived_obligation_is_satisfied(design, searched):
     out, report = searched
     assert [m["mapping"] for m in report["mappings"]] == ["matmul", "transfer", "accumulate", "weighted"]
