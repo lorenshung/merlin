@@ -7,7 +7,7 @@
 | Compiler structure | Check the manifest, generated dialects and target passes. Probe unseen products and connected programs through the declared chain. |
 | Numerical correctness | Execute sampled programs, the fixed PyTorch panel and the public int8 phase against independent expected outputs on Spike. |
 | Device execution | Skip accelerator commands on Spike and check whether results still agree. Check command traces for the final fence and output coverage. |
-| Host work | Replay each derived operator program on Spike and count host arithmetic and data traffic on program data. Fail a program above the limits in [host_work.py](../../../../../../src/merlin/oot/grading/host_work.py). |
+| Host work | Replay each derived operator program on Spike and count host arithmetic and data traffic on program data. Allow the conversions between float inputs or outputs and integer tensors. Fail a program above the limits in [host_work.py](../../../../../../src/merlin/oot/grading/host_work.py). |
 | Translation proof | Compile a spec-derived raw DIM16 tile with the candidate. Check its tile, ISA, LLVM and RV64 object, then replay its command schedule in Lean. This check provides advisory feedback. |
 | Performance | Compare the fixed dense panel on Annotated Spike. Report untimed cases and require coverage of the cases the baseline timed for a speedup score. |
 | Model execution | Compile, link and execute complete development phases. Measure captured contraction sites, independent sections and stitched sections. |
