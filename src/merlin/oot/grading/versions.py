@@ -241,10 +241,13 @@ class Grading:
             speed = comparison["speedup"].get(label)
             if label != base and speed:
                 detail += f"; {speed}x the speed of {base}"
-            checks.append({"name": label, "passed": one["passed"], "detail": detail})
+            states = [c["passed"] for c in one["checks"]]
+            undecided = None in states and False not in states
+            checks.append({"name": label, "passed": None if undecided else one["passed"], "detail": detail})
         report = self.reports[self.baseline]
-        parts = [f"{c['name']} {sum(x['passed'] for x in verdicts[c['name']]['checks'])}/"
-                 f"{len(verdicts[c['name']]['checks'])}" for c in checks]  # fmt: skip
+        parts = [f"{c['name']} {sum(bool(x['passed']) for x in verdicts[c['name']]['checks'])}/"
+                 f"{len(verdicts[c['name']]['checks'])}{execution.unmeasured(verdicts[c['name']]['checks'])}"
+                 for c in checks]  # fmt: skip
         summary = f"{len(checks)} versions on {report.engine} (seed {report.seed}), programs correct: {', '.join(parts)}"
         metrics = {**comparison, "simulations": self.simulations, "shared": self.shared, "same_elf": self.same_elf,
                    "seconds": self.seconds}  # fmt: skip
@@ -263,6 +266,7 @@ def compare(labels: list[str], reports: list[RunReport], baseline: int = 0) -> d
     """Cycles per program side by side, pass or fail differences, and each version's speed against ``baseline``.
 
     ``cycles[program][label]`` is None where the version failed that program (or did not draw it).
+    ``differences[program][label]`` is None where the program was not measured.
     ``speedup[label]`` is the geometric mean over programs both pass of the baseline's cycles over the
     version's (above 1: faster than the baseline).
     """
@@ -273,7 +277,7 @@ def compare(labels: list[str], reports: list[RunReport], baseline: int = 0) -> d
         programs += [p["name"] for p in report.programs if p["name"] not in programs]
     cycles = {p: {label: (o[p].cycles if p in o and o[p].passed else None) for label, o in zip(labels, outcomes)}
               for p in programs}  # fmt: skip
-    passed = {p: {label: bool(p in o and o[p].passed) for label, o in zip(labels, outcomes)} for p in programs}
+    passed = {p: {label: p in o and o[p].passed for label, o in zip(labels, outcomes)} for p in programs}
     differences = {p: row for p, row in passed.items() if len(set(row.values())) > 1}
     base = labels[baseline]
     speedup, by_program = {}, {}

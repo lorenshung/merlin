@@ -222,7 +222,7 @@ class AnnotatedSpike(Engine):
             unbound = str(exc)
         super().run_one(tools, job, timeout_s)
         outcome = job.outcome
-        if "timeout_s" in outcome.profile:
+        if outcome.passed is None:
             self._record_timeout(job)
             return
         estimate = outcome.profile.get("estimated_cycles")
