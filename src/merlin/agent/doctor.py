@@ -70,6 +70,8 @@ def _cli_version(settings: CodexSettings) -> Check:
 def _helpers(settings: CodexSettings) -> Check:
     """Render the model's prompt with the helper setting: ``spawn_agent`` must be offered only when allowed."""
     name = f"codex.helpers={settings.helpers}"
+    if settings.runner == "claude":
+        return Check(name, "info", "the claude runner offers its Agent tool when helpers is above 0; the count is not enforced")
     command = version.binary(settings)
     if shutil.which(command[0]) is None:
         return Check(name, "skip", f"{command[0]} missing")
