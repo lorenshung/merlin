@@ -103,6 +103,18 @@ def test_grader_crash_is_an_error_not_a_fail(tmp_path):
     assert not v.passed and "oops" in v.error
 
 
+def test_a_pass_from_a_tier_that_then_crashes_is_an_error(tmp_path):
+    never = _tier(tmp_path, "never", "raise SystemExit('should not run')")
+    crashed = _tier(tmp_path, "crashed", PASS + "; raise SystemExit(3)")
+    v = Ladder([crashed, never]).grade(tmp_path, 0, tmp_path)
+    assert not v.passed and v.tier is None and "exit 3" in v.error
+
+
+def test_a_failing_verdict_with_a_nonzero_exit_is_a_grade(tmp_path):
+    v = Ladder([_tier(tmp_path, "public", HALF + "; raise SystemExit(1)")]).grade(tmp_path, 0, tmp_path)
+    assert not v.passed and v.error is None and [c.name for c in v.failing()] == ["public/b"]
+
+
 def test_grader_sees_workspace_env(tmp_path):
     body = (
         "import json, os\n"

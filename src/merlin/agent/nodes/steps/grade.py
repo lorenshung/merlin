@@ -7,9 +7,9 @@ Each tier is a command that prints one JSON verdict::
 
 Tiers run in order, cheapest first. The ladder stops at the first failed gate
 or at the end of its named group. Peer gates in a group produce independent
-diagnostics. A tier that crashes, times out or prints no verdict is a *grader
-error*, which is reported separately from a failing grade: it says nothing about
-the agent's work.
+diagnostics. A tier that times out, prints no verdict, or prints a pass and then
+exits nonzero is a *grader error*, which is reported separately from a failing
+grade: it says nothing about the agent's work.
 
 The command sees these environment variables:
 
@@ -263,6 +263,8 @@ class CommandGrader:
             launch.finished(proc.pid)
         try:
             verdict = parse_verdict(stdout)
+            if verdict.passed and proc.returncode:
+                raise ValueError("the tier printed a pass and then failed")
         except ValueError as exc:
             detail = clip(stderr.strip() or stdout.strip(), 2000)
             return Verdict(
