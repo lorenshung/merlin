@@ -16,7 +16,7 @@ from tests.assertions import raises
 from merlin.common.digest import sha256_file
 from merlin.oot import engines
 from merlin.oot.engines import base
-from merlin.oot.grading import dispatch_trace, offload, phase, rtlchecks, versions
+from merlin.oot.grading import dispatch_trace, host_work, offload, phase, rtlchecks, versions
 from merlin.oot.grading import run as execution
 from merlin.oot.repository import scaffold
 
@@ -186,7 +186,7 @@ def test_the_host_work_limit_tells_a_stopped_count_from_a_program_that_ended(tmp
     elf.write_bytes(b"linked")
     outcome = execution.Outcome("p", "whole_phase", {}, True, elf=str(elf))
     (captured,) = phase.prepare(phase.load_bundle(BUNDLE))
-    phase._limit_host_work(outcome, captured, _engine(toolchain.script("spike", body)), toolchain, 0.5, None)
+    phase._limit_host_work(outcome, captured, host_work.Limits(), _engine(toolchain.script("spike", body)), toolchain, 0.5, None)
     assert outcome.passed is passed and detail in outcome.detail
 
 
