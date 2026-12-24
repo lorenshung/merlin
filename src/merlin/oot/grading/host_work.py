@@ -6,14 +6,24 @@ an input, an output or writable memory, or is computed from such a value. Host i
 data, and host accesses that move it, are counted against the elements the program returns. Addresses, loop counters
 and command operands are not program data, so issuing commands is free.
 
-The limits are those of the mlsys27 host-compute audit, which counted the emitted LLVM instead.
+A program with float inputs or outputs around integer tensors makes the host convert them. :func:`conversions` reads
+that work from the source program, and it does not count against the limits.
+
+The limits are those of the mlsys27 host-compute audit, which counted the emitted LLVM instead and has no such
+allowance.
 """
 
+import math
 import re
 import subprocess
 from pathlib import Path
 from threading import Timer
 from typing import NamedTuple
+
+from xdsl.dialects import arith, tensor
+from xdsl.dialects.builtin import AnyFloat, IntegerType
+from xdsl.dialects.linalg.ops import GenericOp, YieldOp
+from xdsl.ir import Block
 
 from merlin.infra.spike_log import commit_body, record_body, register_writes
 from merlin.oot.grading.rtlchecks import NM
@@ -30,6 +40,13 @@ REGISTER = re.compile(r"\b(?:zero|ra|sp|gp|tp|f?[ast]\d+)\b")
 # Moves, comparisons and control flow carry data without computing a new value.
 UNCOUNTED = re.compile(r"(?:c\.)?(?:mv|sext\.w|slt.*|s(?:eqz|nez|ltz|gtz)|b.*|j.*|ret|f(?:mv|abs|sgnj|eq|lt|le)\..*)")
 FRESH = {"c.mv", "c.li", "c.lui", "c.addi4spn"}
+
+# Host instructions for each step of a conversion. RISC-V rounds to an integral float with two conversions.
+SCALE_STEPS = {"arith.mulf", "arith.divf", "arith.addf", "arith.subf"}
+CONVERSION_STEPS = {
+    **dict.fromkeys(SCALE_STEPS, 1), "arith.sitofp": 1, "arith.fptosi": 1, "math.roundeven": 2,
+    "arith.select": 1, "arith.maximumf": 1, "arith.minimumf": 1, "arith.cmpf": 0,
+}
 
 
 class HostWork(NamedTuple):
@@ -91,8 +108,65 @@ def count(lines, entry, constants, data) -> HostWork:
     raise ValueError("the program did not return")
 
 
-def problem(work: HostWork, elements: int, element_bytes: int) -> str | None:
-    """Say which limits ``work`` exceeds for a program that returns ``elements``."""
+def _step(op, source) -> int | None:
+    """Count the instructions per element when ``op`` only scales, rounds, clamps or casts ``source``."""
+    block = op.body.block
+    moving = {arg for arg, value in zip(block.args, op.inputs) if value is source}
+    instructions = 0
+    for inner in block.ops:
+        reads = sum(operand in moving for operand in inner.operands)
+        if not reads or isinstance(inner, YieldOp):
+            continue
+        if inner.name not in CONVERSION_STEPS or (inner.name in SCALE_STEPS and reads != 1):
+            return None
+        instructions += CONVERSION_STEPS[inner.name]
+        moving.update(inner.results)
+    return instructions
+
+
+def _conversion(value):
+    """Walk back from ``value`` to the integer tensor or argument it converts. Returns that and its instructions."""
+    instructions = 0
+    while True:
+        op = value.owner
+        if not isinstance(op, GenericOp):
+            return None
+        sources = [i for i in op.inputs if not isinstance(i.owner, (arith.ConstantOp, tensor.SplatOp))]
+        if len(sources) != 1 or sources[0].type.get_shape() != value.type.get_shape():
+            return None
+        step = _step(op, sources[0])
+        if step is None:
+            return None
+        value, instructions = sources[0], instructions + step
+        if isinstance(value.owner, Block) or isinstance(value.type.element_type, IntegerType):
+            return value, instructions
+
+
+def conversions(function) -> HostWork:
+    """Count the host work that converts float inputs to integer tensors and integer tensors to float outputs."""
+
+    def element(value):
+        return value.type.element_type
+
+    block = function.body.block
+    integers = [op.results[0] for op in block.ops
+                if isinstance(op, GenericOp) and isinstance(element(op.results[0]), IntegerType)]
+    floats = [value for value in dict.fromkeys(block.last_op.operands) if isinstance(element(value), AnyFloat)]
+    instructions = data_bytes = 0
+    for value in integers + floats:
+        found = _conversion(value)
+        if found is None or isinstance(element(found[0]), IntegerType) == isinstance(element(value), IntegerType):
+            continue
+        source, steps = found
+        elements = math.prod(value.type.get_shape())
+        instructions += elements * steps
+        data_bytes += elements * (element(source).bitwidth + element(value).bitwidth) // 8
+    return HostWork(instructions, instructions, data_bytes)
+
+
+def problem(work: HostWork, elements: int, element_bytes: int, converting: HostWork = HostWork()) -> str | None:
+    """Say which limits ``work`` exceeds, less ``converting``, for a program that returns ``elements``."""
+    work = HostWork(*(max(0, done - allowed) for done, allowed in zip(work, converting)))
     rows = [
         (work.arithmetic / elements, ARITHMETIC_PER_ELEMENT, "host arithmetic operations on data per output element"),
         (work.floating / elements, FLOAT_PER_ELEMENT, "host floating-point operations per output element"),
