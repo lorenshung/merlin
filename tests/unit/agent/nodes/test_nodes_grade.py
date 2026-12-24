@@ -1,3 +1,4 @@
+import json
 import sys
 from dataclasses import replace
 
@@ -101,6 +102,14 @@ def test_a_complete_ladder_runs_every_tier_and_keeps_metrics_and_artifacts(tmp_p
 def test_grader_crash_is_an_error_not_a_fail(tmp_path):
     v = Ladder([_tier(tmp_path, "broken", "raise RuntimeError('oops')")]).grade(tmp_path, 0, tmp_path)
     assert not v.passed and "oops" in v.error
+
+
+def test_a_pass_with_a_failed_check_is_an_error_unless_that_check_gates_nothing(tmp_path):
+    claim = {"passed": True, "checks": [{"name": "a", "passed": True}, {"name": "b", "passed": False}]}
+    v = Ladder([_tier(tmp_path, "claims", _prints(claim))]).grade(tmp_path, 0, tmp_path)
+    assert not v.passed and "failed checks: b" in v.error
+    for allowed in ({"advisory": True}, {"advisory": False, "gate": ["a"]}):
+        assert parse_verdict(json.dumps(claim | allowed)).passed
 
 
 def test_a_pass_from_a_tier_that_then_crashes_is_an_error(tmp_path):
