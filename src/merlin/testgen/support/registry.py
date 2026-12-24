@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import itertools
 import math
 import warnings
@@ -18,6 +19,8 @@ ACCEPTED = 24
 TRACED = 6
 LAYOUTS = 64
 VARIED = 12
+WORKLOAD_ELEMENTS = 1 << 16  # A larger recorded call shows nothing that a smaller one or a hardware limit does not.
+ROUNDING = (3, 0.1)  # Neither is a power of two, so a product with one or a quotient by it has to round.
 
 
 @dataclass(frozen=True)
@@ -34,6 +37,7 @@ class Call:
     args: tuple
     kwargs: tuple = ()
     source: str = "schema"
+    lowest: bool = False  # Every input holds the smallest value of its type.
 
     def __str__(self):
         def show(value):
@@ -108,10 +112,15 @@ def functional_schemas():
     return inventory, [key for key in inventory if key not in excluded], excluded
 
 
+def tile_axes(tile):
+    """Three extents that cross the tile edge and differ from each other."""
+    return tile + 1, tile + 2, tile + 3
+
+
 def probe_shapes(tile):
-    """Shapes by rank, most telling rank first. Matrix axes cross the tile edge and differ from each other."""
-    m, k, n = tile + 1, tile + 2, tile + 3
-    batch, channels, filters, window, extent = 2, 3, 4, 3, 7
+    """Shapes by rank, most telling rank first. Matrix axes and channels cross the tile edge."""
+    channels, filters, _ = m, k, n = tile_axes(tile)
+    batch, window, extent = 2, 3, 7
     return [
         [(m, k), (k, n), (m, n), (n, k)],
         [(batch, channels, extent, extent), (filters, channels, window, window), (channels, filters, window, window)],
@@ -223,6 +232,61 @@ def variants(call, result_dtypes):
                 yield _call(call.overload, arguments, [*values[:i], replace(values[i], role=role), *values[i+1:]])
 
 
+def rescaled(call, scalars=ROUNDING):
+    """The same call with one number argument replaced by each scalar."""
+    arguments = resolve(call.overload)._schema.arguments
+    numbers = [str(a.real_type) in ("number", "Optional[number]") for a in arguments]
+    given = dict(zip((a.name for a in arguments), call.args, strict=False)) | dict(call.kwargs)
+    for argument, number in zip(arguments, numbers, strict=True):
+        if number and given.get(argument.name) is not None:
+            for scalar in scalars:
+                values = given | {argument.name: scalar}
+                yield Call(call.overload, tuple(values[a.name] for a in arguments[:len(call.args)]),
+                           tuple((name, values[name]) for name, _ in call.kwargs), "scalar")
+
+
+def resized(call, sizes):
+    """The same call with each extent in ``sizes`` replaced everywhere, so that equal axes stay equal."""
+    def change(value):
+        if isinstance(value, Slot):
+            return replace(value, shape=change(value.shape))
+        if isinstance(value, tuple):
+            return tuple(map(change, value))
+        return sizes.get(value, value) if type(value) is int else value
+
+    return replace(call, args=change(call.args), kwargs=change(call.kwargs), source="limit")
+
+
+def workload_calls(sites):
+    """The distinct calls that captured workloads make, from their recorded signatures, smallest first."""
+    calls = {}
+    for site in sites:
+        try:
+            arguments = resolve(site["overload"])._schema.arguments
+            given = dict(zip([a.name for a in arguments], site["args"], strict=False)) | site["kwargs"]
+            values = [_recorded(given[a.name], str(a.real_type)) if a.name in given else a.default_value
+                      for a in arguments]
+        except (AttributeError, ValueError, SyntaxError):
+            continue
+        call = replace(_call(site["overload"], arguments, values), source="workload")
+        calls[call] = sum(math.prod(slot.shape) for slot in call.slots())
+    return sorted((call for call, size in calls.items() if size <= WORKLOAD_ELEMENTS), key=calls.get)
+
+
+def _recorded(value, kind):
+    """Read back one argument of type ``kind`` from ``m2m.coverage.signature``."""
+    if isinstance(value, dict):
+        role = next((name for name, dtype in CONSTANTS.items() if str(dtype) == value["dtype"]), "data")
+        return Slot(tuple(map(int, value["shape"])), role)
+    if isinstance(value, list):
+        return tuple(_recorded(item, kind) for item in value)
+    if value != "None" and kind in ("str", "Optional[str]"):
+        return value
+    if value.startswith("torch."):
+        return getattr(torch, value.removeprefix("torch."))
+    return ast.literal_eval(value)
+
+
 def tensors_of(result):
     """The tensors a call returned. A gradient that was not requested is None."""
     return [v for v in _leaves(result) if v is not None]
@@ -288,9 +352,10 @@ def _slots(value):
 
 
 def _trace(call):
-    """The ATen calls that this call and its gradient make, up to the first one without an abstract kernel."""
+    """The ATen calls that this call and its gradient make. An abstract kernel accepts arguments that a real one refuses."""
     recorder = _Recorder(call.overload)
-    tensors = [t.requires_grad_() if t.dtype.is_floating_point else t for t in _meta(call, torch.float32)]
+    tensors = [torch.zeros_like(t, device="cpu", requires_grad=t.dtype.is_floating_point)
+               for t in _meta(call, torch.float32)]
     try:
         with recorder:
             outputs = [v for v in tensors_of(call(*tensors)) if v.requires_grad]
