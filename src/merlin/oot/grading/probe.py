@@ -58,6 +58,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from merlin.common.digest import sha256_file
 from merlin.oot.grading import families
 from merlin.oot.grading.input import compile_case, design_path
@@ -184,6 +186,32 @@ PROGRAMS = {"matmul": matmul_program, "matmul_bias": matmul_bias_program, "matmu
             **{name: family.program for name, family in families.FAMILIES.items()}}  # fmt: skip
 
 
+UNWRITTEN = 0x5A5A5A5A
+
+
+def _region(design, name: str, exit: str, rng: random.Random, max_dim: int, step: int) -> tuple[str, dict]:
+    from merlin.compiler.interface import regions
+
+    tile = max(extent for row in design.software["mappings"].values() for extent in row["tile"])
+    extent = min((tile, tile - 1, 2 * tile + 1)[step % 3], max_dim)
+    for _ in range(100):
+        body, shape = regions.draw(design, name, exit, rng, extent)
+        text = forms.region_program(design, name, body)
+        if not _matches_unwritten(text):
+            return text, shape
+    raise ValueError(f"every {name} region drawn with a {exit} exit matches unwritten memory")
+
+
+def _matches_unwritten(text: str) -> bool:
+    from merlin.runtime.abi import signature
+    from merlin.verification import reference
+
+    zeros = [np.zeros(p.shape, reference.storage_dtype(p.element)) for p in signature(text) if not p.output]
+    outputs = (value.view(f"<u{value.itemsize}") if value.dtype.kind == "V" else value
+               for value in reference.evaluate(reference.parse(text), zeros))
+    return any((value == np.array(UNWRITTEN).astype(value.dtype)).any() for value in outputs)
+
+
 def draw(count: int, seed: int, *, kinds: tuple[str, ...] = ("matmul",), max_dim: int = 96,
          unit: str = "unit", manifest=None, design=None, profile=None) -> list[Program]:
     """``count`` programs, cycling through ``kinds``: prepared program classes (:data:`PROGRAMS`) or
@@ -221,6 +249,14 @@ def draw(count: int, seed: int, *, kinds: tuple[str, ...] = ("matmul",), max_dim
             elementwise.extend((name, row, operation) for operation in semantics["operations"])
         if not elementwise:
             raise ValueError("elementwise probes require a declared target mapping")
+    regions = []
+    if "dispatch_region" in kinds:
+        if selected is None:
+            raise ValueError("region probes require an outlined target design")
+        readouts = selected.software.get("readout_bindings", {})
+        regions = [(name, exit) for name in forms.legal_regions(selected) for exit in readouts.get(name, ("copy",))]
+        if not regions:
+            raise ValueError("region probes require a declared region mapping")
     if set(kinds) & families.FAMILIES.keys():
         from merlin.common.digest import canonical_sha256
         from merlin.testgen.workload.families import grading_profile
@@ -251,6 +287,13 @@ def draw(count: int, seed: int, *, kinds: tuple[str, ...] = ("matmul",), max_dim
             programs.append(Program(f"{kind}_{mapping}_{i}",
                                     tile_program(selected, mapping, seeded=seeded, outlined=outlined),
                                     shape, kind, design=design, interface=outlined, mapping=mapping))
+            continue
+        if kind == "dispatch_region":
+            cycle, case = divmod(i // len(kinds), len(regions))
+            name, exit = regions[case]
+            text, shape = _region(selected, name, exit, rng, max_dim, cycle + case)
+            programs.append(Program(f"{kind}_{name}_{exit}_{i}", text, shape, kind, design=design, interface=True,
+                                    exact_float=True))
             continue
         if kind in families.FAMILIES:
             variants = profile["patterns"][kind] if profile else ()

@@ -620,8 +620,9 @@ def refused_forms(manifest: Manifest, rows) -> list[dict[str, Any]]:
 
 def _accepts_dispatch(manifest: Manifest, row: dict) -> bool:
     body = row.get("body")
+    listed = {"dispatch_tile": manifest.tile_mappings, "dispatch_region": manifest.region_mappings}.get(row["form"])
     return row["form"] in manifest.accepts and (
-        row["form"] != "dispatch_tile" or row["mapping"] in manifest.tile_mappings
+        listed is None or row["mapping"] in listed
     ) and ("schedule" not in row or row["schedule"] in manifest.dispatch_schedules) and (
         body == "outlined" if manifest.outlined_dispatches else
         body is None or (body == "structured" and manifest.structured_dispatches)

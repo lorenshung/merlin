@@ -431,12 +431,12 @@ assert len(list(GemminiIsa.operations)) == 30
     subprocess.run([sys.executable, "-c", code], cwd=repo / "tools", check=True)
     phase_tiers = [t for t in config.tiers if "--whole-phase" in t.argv]
     assert {t.final for t in phase_tiers} == {True, False}
-    public = next(t for t in phase_tiers if not t.final)
+    public = next(t for t in phase_tiers if t.name == "public-phase")
     assert (public.cwd / public.argv[public.argv.index("--bundle") + 1] / "bundle.json").is_file()
     for tier in config.tiers:
         if "run" in tier.argv or "probe" in tier.argv:
             families = tier.argv[tier.argv.index("--families") + 1].split(",")
-            assert set(families) <= set(probe.PROGRAMS)
+            assert set(families) <= {*probe.PROGRAMS, *oot.accepts, "dispatch_region"}
             # A tier of product programs grades the connected case; the model's families are their own tiers.
             assert "matmul_chain" in families or not any(f.startswith("matmul") for f in families)
 

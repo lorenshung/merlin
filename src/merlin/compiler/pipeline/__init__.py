@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from xdsl.dialects.builtin import ArrayAttr, DictionaryAttr
 
 from merlin.compiler.frontend import ir
 from merlin.compiler.normalize.fusion import live_contractions
@@ -380,8 +381,10 @@ def lower(bundle: Any, designs: list[Any], plan: dict[str, Any] | str | Path | N
         admit_region = supports_region
 
         def supports_region(region):
-            return (region.get("kind") != "bound_tile" or region["mapping"] in tile_mappings) and (
-                admit_region is None or admit_region(region))
+            kind = region.get("kind")
+            if kind == "bound_tile" and region["mapping"] not in tile_mappings:
+                return False
+            return kind != "region" if admit_region is None else admit_region(region)
 
     return _lower_programs(programs, bundle, designs, plan, intake_s=intake_s,
                            check_level=check_level, keep_stages=keep_stages, dispatch_runner=dispatch_runner,
@@ -397,6 +400,16 @@ def lower_prepared(prepared, designs, plan=None, *, bundle=None, tile_recipe=Non
                            check_level="none", keep_stages=False, dispatch_runner=None, tile_recipe=tile_recipe,
                            dialects=prepared.dialects, supports_region=supports_region, structured=structured,
                            outlined=not structured if outlined is None else outlined)[0]
+
+
+def _drop_argument_identities(function):
+    """Remove the captured argument names. Intake checks them, and a compiler that adds an argument would have to
+    extend the list."""
+    if function.arg_attrs is None:
+        return
+    kept = [{key: value for key, value in entry.data.items() if not key.startswith("prov.arg_")}
+            for entry in function.arg_attrs]
+    function.arg_attrs = ArrayAttr([DictionaryAttr(entry) for entry in kept]) if any(kept) else None
 
 
 def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, keep_stages,
@@ -428,8 +441,8 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
         lap, timing = clock.lap, clock.timing
         stages: dict[str, str] = {}
         units = plan["placement"].get("units", [design.name for design in designs])
-        elementwise_designs = [design for design in designs if outlined and design.name in units]
-        normalized = normalize(prepared, elementwise_designs=elementwise_designs,
+        outlined_designs = [design for design in designs if outlined and design.name in units]
+        normalized = normalize(prepared, outlined_designs=outlined_designs,
                                supports_region=supports_region)
         lap("normalize")
         if keep_stages:
@@ -500,7 +513,7 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
             identity = [source_sha, prepared.name, normalized.record()["weight_layouts"]]
         placement = place(text, designs, plan["placement"], benchmark=benchmark, identity=identity,
                           dialects=dialects, tile_recipe=tile_recipe, supports_region=supports_region,
-                          elementwise=outlined)
+                          outlined=outlined)
         _refuse_forbidden(placement, designs)
         lap("place")
         outline(function, placement.regions, kinds, structured=structured, module=module if outlined else None)
@@ -562,6 +575,7 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
                 placement.search["tile_reuse_candidates"] = options
                 placement.search["selected_tile_reuse"] = selected_reuse
                 placement.search["tile_reuse_search"] = study
+        _drop_argument_identities(ir.entry_function(module))
         module.verify()
         lap("materialize")
         schedule = None

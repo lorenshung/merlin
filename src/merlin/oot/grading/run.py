@@ -93,6 +93,7 @@ from merlin.oot.engines import (
 from merlin.oot.grading.input import compile_case
 from merlin.oot.grading.probe import (
     ABIS,
+    UNWRITTEN,
     Program,
     _jail,
     _run,
@@ -143,8 +144,8 @@ def run_interfaces(repo, bundle, program, variants, out, *, engine, sims=None, e
 # ---- the ABI and the harness ------------------------------------------------------------------
 
 
-def inputs_for(params: list[Param], seed: int, index: int) -> list[np.ndarray]:
-    """Seeded inputs: full-range int8, wider integers within +-2^20 (a bias stays a bias), floats standard normal."""
+def inputs_for(params: list[Param], seed: int, index: int, *, bound: int = 2**20) -> list[np.ndarray]:
+    """Seeded inputs: full-range int8, wider integers within ``bound`` (a bias stays a bias), floats standard normal."""
     rng = np.random.default_rng([seed, index])
     arrays = []
     for p in params:
@@ -154,7 +155,7 @@ def inputs_for(params: list[Param], seed: int, index: int) -> list[np.ndarray]:
             arrays.append(rng.standard_normal(size=p.shape).astype(reference.storage_dtype(p.element)))
             continue
         info = np.iinfo(reference.storage_dtype(p.element))
-        low, high = max(info.min, -(2**20)), min(info.max, 2**20)
+        low, high = max(info.min, -bound), min(info.max, bound)
         arrays.append(rng.integers(low, high, size=p.shape, endpoint=True, dtype=info.dtype))
     return arrays
 
@@ -165,9 +166,12 @@ def program_inputs(program: Program, params: list[Param], target: str, env, seed
 
     A ``dispatch_tile`` program whose design tile has a bounded reference domain (a block-scaled floating tile:
     finite codes, scale codes in range, partial sums that fit their lanes) gets operands inside that domain,
-    because outside it the reference is undefined and the device need not agree with anything. Every other
+    because outside it the reference is undefined and the device need not agree with anything. A
+    ``dispatch_region`` program is legal for every input value, so its integers are full range. Every other
     program gets :func:`inputs_for`.
     """
+    if program.family == "dispatch_region":
+        return inputs_for(params, seed, index, bound=2**64)
     if program.mapping is not None:
         from merlin.contracts import load_design
         from merlin.contracts.dialects.virtual import sample_virtual_tile
@@ -243,12 +247,14 @@ def _array(ctype: str, name: str, values: np.ndarray, *, const: bool = True) -> 
     return f"{qualifier}{ctype} {name}[{len(numbers)}] __attribute__((aligned(64))) = {{\n  {rows}\n}};\n"
 
 
-def harness(name: str, params: list[Param], inputs: list[np.ndarray], expected: list[np.ndarray]) -> str:
+def harness(name: str, params: list[Param], inputs: list[np.ndarray], expected: list[np.ndarray], *,
+            exact_float: bool = False) -> str:
     """The C source that calls ``forward`` on ``inputs`` and compares its outputs with ``expected``.
 
     Integer outputs must match element for element; floating outputs as whole-phase grading compares
     them (:func:`merlin.oot.grading.phase.float_check`: exact, or within ``merlin.verification``'s float
-    policy), since a compiler that follows the IR may still sum or fuse in another order.
+    policy), since a compiler that follows the IR may still sum or fuse in another order. ``exact_float``
+    drops that allowance.
     """
     from merlin.oot.grading.phase import float_check
     from merlin.verification.numerical import FloatPolicy
@@ -258,9 +264,9 @@ def harness(name: str, params: list[Param], inputs: list[np.ndarray], expected: 
     for p, want in zip([p for p in params if p.output], expected, strict=True):
         arrays.append(_array(p.ctype, f"{p.name}_expected", want))
         # A sentinel, not zeros, so a forward() that writes nothing cannot pass on an all-zero result.
-        fill = f"{{[0 ... {p.size - 1}] = ({p.ctype})0x5a5a5a5a}}"
+        fill = f"{{[0 ... {p.size - 1}] = ({p.ctype}){UNWRITTEN:#x}}}"
         arrays.append(f"{p.ctype} {p.name}[{p.size}] __attribute__((aligned(64))) = {fill};\n")
-        if p.element in FLOATS:
+        if p.element in FLOATS and not exact_float:
             check = float_check(p.name, np.asarray(want, reference.storage_dtype(p.element)), FloatPolicy())
             checks.append(FLOAT_CHECK.format(check=check, name=p.name, marker=MARKER))
         else:
@@ -740,7 +746,8 @@ def _compile_and_link(repo, command, plan, program: Program, index: int, seed: i
                    for row in lowering["normalized"]["weight_layouts"]]
         inputs = bind_layouts(layouts, inputs)
     if goldens is None:
-        (dest / "harness.c").write_text(harness(program.name, params, inputs, expected))
+        (dest / "harness.c").write_text(harness(program.name, params, inputs, expected,
+                                               exact_float=program.exact_float))
         sources = [dest / "harness.c"]
     else:
         from merlin.oot.grading.phase import harness as phase_harness

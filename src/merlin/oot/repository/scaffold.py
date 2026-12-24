@@ -16,6 +16,7 @@ from pathlib import Path
 from merlin.oot.repository.manifest import (
     DEVICE_IMAGE,
     FLAVORS,
+    PLACED,
     PLACED_INPUTS,
     INPUT,
     INPUTS,
@@ -203,6 +204,12 @@ def create(
                 generated.update(_tile_import(spec, mappings))
     elif tile_mappings is not None:
         raise ValueError("tile_mappings requires a generated tile dialect and placed compiler input")
+    if design is not None and author_lowering and raw.get("outlined_dispatches", input == PLACED):
+        from .forms import legal_regions
+
+        if rows := legal_regions(spec):
+            raw["accepts"].append("dispatch_region")
+            raw["region_mappings"] = rows
     for dialect in raw["dialects"]:
         if dialect["level"] == "isa" and "dialect/isa/machine.py" in generated:
             dialect["summary"] = "Instruction encodings, operand constraints and verifier rules derived from isa.py."

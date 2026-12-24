@@ -247,19 +247,31 @@ def _argument_index(value: Any) -> int | None:
     return value.index if isinstance(value, BlockArgument) else None
 
 
-def _elementwise_dispatch(module, unit, region, sites, members, positions):
-    from merlin.compiler.discovery.elementwise import computation
+def _kind(region):
+    return "elementwise" if "elementwise" in region["parameters"] else region.get("kind")
+
+
+def _outlined_dispatch(module, unit, region, sites, members, positions):
     from merlin.compiler.placement.outlined import insert
 
-    source, recovered, body = computation(members[-1], positions)
-    if recovered != tuple(members):
-        raise OutlineError(f"{sites}: the selected elementwise region changed before outlining")
+    if _kind(region) == "region":
+        from merlin.compiler.discovery.regions import computation
+
+        operands, block, _ = computation(members)
+        body = Region(block)
+    else:
+        from merlin.compiler.discovery.elementwise import computation
+
+        source, recovered, body = computation(members[-1], positions)
+        if recovered != tuple(members):
+            raise OutlineError(f"{sites}: the selected elementwise region changed before outlining")
+        operands = [source]
     attrs = {
-        "unit": StringAttr(unit), "mapping": StringAttr(region["mapping"]), "kind": StringAttr("elementwise"),
+        "unit": StringAttr(unit), "mapping": StringAttr(region["mapping"]), "kind": StringAttr(_kind(region)),
         "sites": _strings(sites), "resident": DenseArrayBase.from_list(i64, []),
         "resident_results": DenseArrayBase.from_list(i64, []),
     }
-    return insert(module, [source], [members[-1].results[0].type], body, attrs)
+    return insert(module, operands, [members[-1].results[0].type], body, attrs)
 
 
 def outline(function: Any, placed: list[tuple[str, dict[str, Any], list[str]]], kinds: dict[int, str],
@@ -275,10 +287,10 @@ def outline(function: Any, placed: list[tuple[str, dict[str, Any], list[str]]], 
     position = {op: i for i, op in enumerate(ops)}
 
     def computation(region):
-        if "elementwise" not in region["parameters"]:
+        if _kind(region) is None:
             return _computation(ops, region)
         if module is None:
-            raise OutlineError("elementwise dispatch requires the placed-function representation")
+            raise OutlineError(f"{_kind(region)} dispatch requires the placed-function representation")
         members = [ops[index] for index in region["ops"]]
         return (), list(members[-1].results), members
 
@@ -301,8 +313,8 @@ def outline(function: Any, placed: list[tuple[str, dict[str, Any], list[str]]], 
         # Earlier dispatches may have replaced inputs of this region.
         products, outputs, members = computation(region)
         point = InsertPoint.before(max(members, key=position.__getitem__))
-        if "elementwise" in region["parameters"]:
-            dispatch = _elementwise_dispatch(module, unit, region, sites, members, position)
+        if _kind(region) is not None:
+            dispatch = _outlined_dispatch(module, unit, region, sites, members, position)
             Rewriter.insert_op(dispatch, point)
             results = dispatch.results
         elif region["parameters"].keys() & PACKING:
@@ -353,13 +365,14 @@ def outline(function: Any, placed: list[tuple[str, dict[str, Any], list[str]]], 
 
         definitions = {row.call: row.function for row in outlined_dispatches(module)}
         attrs = {call: dict(definition.attributes[PLACEMENT].data) for call, definition in definitions.items()}
+    materialized = (StringAttr("elementwise"), StringAttr("region"))
     for dispatch, attributes in attrs.items():
-        if attributes.get("kind") == StringAttr("elementwise"):
+        if attributes.get("kind") in materialized:
             continue
         unit = attributes["unit"].data
         kept = [i for i, result in enumerate(dispatch.results)
                 if result.uses and all(use.operation in attrs and attrs[use.operation]["unit"].data == unit
-                                       and attrs[use.operation].get("kind") != StringAttr("elementwise")
+                                       and attrs[use.operation].get("kind") not in materialized
                                        for use in result.uses)]
         attributes["resident_results"] = DenseArrayBase.from_list(i64, kept)
         if module is not None:

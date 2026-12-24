@@ -22,6 +22,10 @@ alternatives from the repository's plan (``global-opt/plan.json``). The semantic
 
 ``dispatch_elementwise`` identifies a strict BF16 elementwise body on the outlined
 boundary. Its shape and arithmetic must match a declared elementwise mapping.
+
+``dispatch_region`` identifies a body whose every output is a weighted sum of inputs plus
+a constant, optionally read out through a declared exit. The body must match a declared
+region mapping the manifest lists.
 """
 
 from __future__ import annotations
@@ -45,6 +49,8 @@ def parse_form(name: str) -> frozenset[str]:
         return frozenset({"tile"})
     if name == "dispatch_elementwise":
         return frozenset({"elementwise"})
+    if name == "dispatch_region":
+        return frozenset({"region"})
     head, *features = name.split("_")
     if head != PREFIX or any(f not in FEATURES for f in features) or len(set(features)) != len(features):
         raise FormError(f"{name!r} is not a dispatch form: dispatch[_feature...] with features from {FEATURES}")
@@ -61,6 +67,8 @@ def form_name(features: set[str] | frozenset[str]) -> str:
 
 def region_form(region: dict[str, Any]) -> str:
     """The form that materializing a discovered region will produce."""
+    if region.get("kind") == "region":
+        return "dispatch_region"
     params = region["parameters"]
     if "elementwise" in params:
         return "dispatch_elementwise"
@@ -74,9 +82,20 @@ def region_form(region: dict[str, Any]) -> str:
     return form_name(features)
 
 
+def legal_regions(design) -> list[str]:
+    """Declared region mappings whose instructions a compiler may use."""
+    from merlin.contracts.isa.policy import forbidden, instruction_uses
+
+    prohibited = forbidden(design)
+    return [name for name in design.software.get("region_mappings", {})
+            if not prohibited.keys() & instruction_uses(design, name).keys()]
+
+
 def supports_region(manifest, region):
     if region.get("kind") == "bound_tile":
         return "dispatch_tile" in manifest.accepts and region["mapping"] in manifest.tile_mappings
+    if region.get("kind") == "region":
+        return region["mapping"] in manifest.region_mappings
     params = region["parameters"]
     return region_form(region) in manifest.accepts and (
         DIRECT_CONVOLUTION not in params or DIRECT_CONVOLUTION in manifest.dispatch_schedules
@@ -137,9 +156,9 @@ def forms_of(text: str, *, dialects=()) -> list[dict[str, Any]]:
                 rows.append({"form": "dispatch_tile", "unit": attrs["unit"].data, "sites": [],
                              "mapping": attrs["mapping"].data, "body": "outlined"})
                 continue
-            if dispatch.is_elementwise:
-                rows.append({"form": "dispatch_elementwise", "unit": dispatch.unit, "sites": list(dispatch.sites),
-                             "mapping": dispatch.mapping, "body": "outlined"})
+            if dispatch.is_elementwise or dispatch.is_region:
+                rows.append({"form": f"dispatch_{attrs['kind'].data}", "unit": dispatch.unit,
+                             "sites": list(dispatch.sites), "mapping": dispatch.mapping, "body": "outlined"})
                 continue
             schedule = attrs.get("schedule")
             features = set()
@@ -184,7 +203,7 @@ def program(form: str, m: int, k: int, n: int, *, unit: str, batch: int = 1, sca
     Arguments are the left operand(s), the right operand and the bias, in that order;
     the results are the committed values. ``unit`` names the dispatch's unit.
     """
-    if form in {"dispatch_tile", "dispatch_elementwise"}:
+    if form in {"dispatch_tile", "dispatch_elementwise", "dispatch_region"}:
         raise FormError("this dispatch form requires an outlined program and an explicit design mapping")
     features = parse_form(form)
     lead = (batch,) if "batched" in features else ()
@@ -236,13 +255,11 @@ def program(form: str, m: int, k: int, n: int, *, unit: str, batch: int = 1, sca
 def placed_program(form, m, k, n, *, design, batch=1, scale=1.0):
     """Draw a standard MLIR witness for an accepted signed INT8 form."""
     from xdsl.dialects import builtin, func
-    from xdsl.ir import Block, Region
+    from xdsl.ir import Block
 
-    from merlin.compiler.frontend import ir
     from merlin.compiler.interface import structured
-    from merlin.compiler.placement import outlined
 
-    if form in {"dispatch_elementwise", "dispatch_tile"}:
+    if form in {"dispatch_elementwise", "dispatch_tile", "dispatch_region"}:
         raise FormError("generate this dispatch from its design mapping, not signed contraction geometry")
     features = parse_form(form)
     lead = (batch,) if "batched" in features else ()
@@ -267,18 +284,34 @@ def placed_program(form, m, k, n, *, design, batch=1, scale=1.0):
             result = structured.scaled_readout(inner, result, scale)
         outputs.append(result)
     inner.add_op(func.ReturnOp(*outputs))
-    result_types = [value.type for value in outputs]
-    host = func.FuncOp("forward", (inputs, result_types))
+    retain = {"retain": builtin.StringAttr("rhs")} if "shared" in features else {}
+    return _placed(design, "matmul", form, inner, resident, **retain)
+
+
+def region_program(design, mapping: str, body) -> str:
+    """The program whose only work is one ``dispatch_region`` holding ``body``."""
+    from xdsl.dialects import builtin
+
+    return _placed(design, mapping, "dispatch_region", body, [], kind=builtin.StringAttr("region"))
+
+
+def _placed(design, mapping, form, body, resident, **extra):
+    from xdsl.dialects import builtin, func
+    from xdsl.ir import Region
+
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.placement import outlined
+
+    result_types = body.last_op.operand_types
+    host = func.FuncOp("forward", (body.arg_types, result_types))
     module = builtin.ModuleOp([host], {outlined.UNITS: builtin.DictionaryAttr({
         design.name: builtin.StringAttr(design.sha256),
     })})
-    attrs = {"unit": builtin.StringAttr(design.name), "mapping": builtin.StringAttr("matmul"),
+    attrs = {"unit": builtin.StringAttr(design.name), "mapping": builtin.StringAttr(mapping),
              "sites": builtin.ArrayAttr([builtin.StringAttr(form)]),
              "resident": builtin.DenseArrayBase.from_list(builtin.i64, resident),
-             "resident_results": builtin.DenseArrayBase.from_list(builtin.i64, [])}
-    if "shared" in features:
-        attrs["retain"] = builtin.StringAttr("rhs")
-    call = outlined.insert(module, host.args, result_types, Region(inner), attrs)
+             "resident_results": builtin.DenseArrayBase.from_list(builtin.i64, []), **extra}
+    call = outlined.insert(module, host.args, result_types, Region(body), attrs)
     host.body.block.add_ops([call, func.ReturnOp(*call.results)])
     module.verify()
     outlined.verify(module, [design])
@@ -308,4 +341,4 @@ def evaluate(text: str, arguments: list[Any]) -> list[Any]:
 
 
 __all__ = ["FEATURES", "FormError", "draw_shape", "evaluate", "form_name", "form_of", "forms_of", "is_form",
-           "parse_form", "program"]
+           "legal_regions", "parse_form", "program", "region_program"]
