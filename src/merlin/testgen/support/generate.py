@@ -24,7 +24,7 @@ from merlin.verification.design_reference import matmul
 from merlin.verification.design_reference import region as region_reference
 from merlin.testgen.support.programs import write_programs
 from merlin.testgen.support.search import (
-    classify_region, eager, exact as _exact, isolated, limit_witnesses, probe_types, program, search,
+    classify_region, eager, exact as _exact, fresh_draws, isolated, limit_witnesses, probe_types, program, search,
 )
 
 STAGES = [
@@ -275,8 +275,8 @@ def _witness(root, design, item, rounding=None):
     return capture_operator(root, design, row, model, tuple(torch.from_numpy(a.copy()) for a in arrays), arrays, index)
 
 
-def _witnesses(root, design, outcomes, jobs):
-    """Capture one call for each thing that a call proves. Calls that prove two new things go first."""
+def _telling(design, outcomes):
+    """One witness for each thing that a call proves. Calls that prove two new things go first."""
     found = [witness for outcome in outcomes.values() for witness in outcome["witnesses"]]
     shown, kept = set(), []
 
@@ -292,6 +292,10 @@ def _witnesses(root, design, outcomes, jobs):
             keep(witness, new)
     for witness in limit_witnesses(design, found):
         keep(witness)
+    return kept
+
+
+def _capture(root, design, kept, jobs):
     items = [(index, *witness) for index, witness in enumerate(kept)]
     rows = isolated(partial(_witness, root, design), items, jobs or cpu_pool.capacity(), timeout=300)
     if lost := [str(call) for (_, call, *_), row in zip(items, rows, strict=True) if row == "worker_lost"]:
@@ -642,10 +646,11 @@ def _outcome(outcome):
     return {"status": "unmatched" if tried else "untried", "reason": furthest, "reasons": reasons}
 
 
-def generate_support(design, out, bundles=(), *, overloads=None, jobs=None):
+def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed=None):
     """Search the installed registry, or only ``overloads``, and derive every mapping's obligations.
 
-    The calls that the workloads in ``bundles`` make are probed too.
+    The calls that the workloads in ``bundles`` make are probed too. With a ``seed``, the cases are random calls of the
+    overloads that match, and no obligation is derived. A grader can then use calls that no compiler author has seen.
     """
     import torch
     from m2m import coverage as m2m_coverage
@@ -667,15 +672,18 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None):
             _write(root / "workload-inventory.json", workloads)
             sites = workloads["sites"]
         outcomes = search(design, functional if overloads is None else overloads, jobs=jobs, sites=sites)
-        rows = _witnesses(root, design, outcomes, jobs)
-        mappings = [_mapping(root, design, name, outcomes, rows) for name in design.software["mappings"]]
-        mappings += [_region(root, design, name, outcomes, rows)
-                     for name in design.software.get("region_mappings", ())]
+        kept = _telling(design, outcomes) if seed is None else fresh_draws(design, outcomes, seed, jobs)
+        rows, mappings = _capture(root, design, kept, jobs), []
+        if seed is None:
+            mappings += [_mapping(root, design, name, outcomes, rows) for name in design.software["mappings"]]
+            mappings += [_region(root, design, name, outcomes, rows)
+                         for name in design.software.get("region_mappings", ())]
         found = {overload: _outcome(outcome) for overload, outcome in outcomes.items()}
         if overloads is None:
             found |= {overload: {"status": "untried", "reason": reason} for overload, reason in excluded.items()}
         report = {
             "schema": "merlin.design_support",
+            "seed": seed,
             "design_sha256": design.sha256,
             "torch": str(torch.__version__),
             "registry_overloads": len(inventory),

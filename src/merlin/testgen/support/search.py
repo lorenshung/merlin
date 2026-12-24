@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import multiprocessing
 import os
+import random
 import time
 import traceback
 import warnings
@@ -26,6 +27,8 @@ from merlin.verification.tile import exact_words
 REFUSED_IMPORTS = 4
 WITNESSES = 2
 PROBED = 8
+DRAWN = 3
+DRAWN_TRIES = 24
 TIMEOUT_S = 60
 
 
@@ -43,7 +46,7 @@ def tile_edge(design):
 
 def inputs(call, bits):
     """Full-range values that differ between slots, or the smallest value everywhere."""
-    rng = np.random.default_rng(42)
+    rng = np.random.default_rng(call.seed)
     limit = 1 << (bits - 1)
     if call.lowest:
         return [np.full(s.shape, -limit, f"int{bits}") for s in call.slots() if s.role == "data"]
@@ -52,7 +55,7 @@ def inputs(call, bits):
 
 def float_inputs(call, step):
     """Multiples of a quarter of ``step``, from beyond one end of the range [-1, 1) to beyond the other."""
-    rng, limit = np.random.default_rng(42), round(5 / step)
+    rng, limit = np.random.default_rng(call.seed), round(5 / step)
     return [np.asarray(rng.integers(-limit, limit, size=s.shape) / 4 * step, np.float32)
             for s in call.slots() if s.role == "data"]
 
@@ -442,6 +445,40 @@ def limit_witnesses(design, found):
             if not isinstance(result, str) and result["past"] and (result["mapping"], result["exit"]) == mapped:
                 crossed.add(mapped)
                 yield limited, compute, result
+
+
+def fresh_draws(design, outcomes, seed, jobs):
+    """Random calls of every matched overload. The same seed gives the same calls."""
+    items = [(overload, outcome["witnesses"]) for overload, outcome in outcomes.items() if outcome["witnesses"]]
+    results = isolated(partial(_draw, design, seed), items, jobs or cpu_pool.capacity(), timeout=300)
+    if lost := [overload for (overload, _), result in zip(items, results, strict=True) if isinstance(result, str)]:
+        raise RuntimeError("the draw lost its worker on " + ", ".join(lost))
+    return [witness for result in results for witness in result]
+
+
+def _draw(design, seed, item):
+    import torch
+
+    from merlin.testgen.support.registry import drawn
+
+    overload, witnesses = item
+    empty = [witness for witness in witnesses if "empty" in witness[2]]
+    full = [witness for witness in witnesses if witness[2]["form"] == "raw" and "empty" not in witness[2]]
+    full = [witness for witness in full if not witness[2]["small"]] or full
+    rng, found = random.Random(f"{seed}/{overload}"), []
+    narrow, wide = (getattr(torch, f"int{b}") for b in probe_types(design))
+    for pool, wanted in ((full, DRAWN), (empty, 1)):
+        made = []
+        for _ in range(DRAWN_TRIES if pool else 0):
+            call, compute, _ = rng.choice(pool)
+            call = drawn(call, rng, tile_edge(design))
+            result = attempt(design, call, narrow, compute, (narrow, wide))
+            if not isinstance(result, str):
+                made.append((call, compute, result))
+            if len(made) == wanted:
+                break
+        found += made
+    return [*found, *_float_forms(design, narrow, wide, found)]
 
 
 def _merge(outcome, result):

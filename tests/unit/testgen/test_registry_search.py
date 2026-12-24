@@ -1,3 +1,4 @@
+import random
 from dataclasses import replace
 
 import numpy as np
@@ -6,12 +7,12 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from merlin.testgen.support.registry import (  # noqa: E402
-    Call, FloatBoundary, Program, Returned, Slot, candidate_calls, emptied, join_traced, matrix_calls, probe_shapes, rescaled,
-    resized, screen, workload_calls,
+    Call, FloatBoundary, Program, Returned, Slot, candidate_calls, drawn, emptied, join_traced, matrix_calls, probe_shapes,
+    rescaled, resized, screen, workload_calls,
 )
 from merlin.contracts import load_design  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
-    _limit_calls, _past, attempt, eager, exact, float_inputs, inputs, limit_witnesses, search, tile_edge,
+    _limit_calls, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, limit_witnesses, search, tile_edge,
 )
 
 TYPES = (torch.int8, torch.int32, torch.float32)
@@ -195,3 +196,33 @@ def test_a_float_program_with_wrong_values_is_refused(monkeypatch):
 def test_two_zeros_of_different_sign_are_not_exact():
     zero = np.zeros(1, np.float32)
     assert exact([zero], [zero]) and not exact([zero], [-zero])
+
+
+def test_a_seed_decides_every_part_of_a_drawn_call():
+    call = Call("aten.add.Scalar", (Slot((17, 18)), 2, 1))
+
+    def draw(seed):
+        rng = random.Random(seed)
+        return [drawn(call, rng, 16) for _ in range(20)]
+
+    first, other = draw(1), draw(2)
+    assert first == draw(1) and first != other
+    assert len({c.slots()[0].shape for c in first}) > 10 and len({c.seed for c in first}) == 20
+    assert not np.array_equal(inputs(replace(call, seed=1), 8)[0], inputs(replace(call, seed=2), 8)[0])
+    changed = [c.args[1:] for c in first]
+    assert all((other, alpha) != (2, 1) for other, alpha in changed) and any(value < 0 for pair in changed for value in pair)
+
+
+def test_a_draw_makes_new_calls_of_the_matched_overloads():
+    design = load_design("examples/designs/gemmini/spec")
+    outcomes = search(design, ["aten.div.Scalar", "aten.sum.dim_IntList"], jobs=2)
+
+    def draw(seed):
+        return [(call, compute, record["form"]) for call, compute, record in fresh_draws(design, outcomes, seed, 2)]
+
+    first = draw(1)
+    assert first == draw(1) and not {call for call, *_ in first} & {call for call, *_ in draw(2)}
+    assert {call.overload for call, *_ in first} == {*outcomes}
+    assert {form for call, _, form in first if call.overload == "aten.div.Scalar"} == {"raw", "returned", "boundary"}
+    sizes = [min(call.slots()[0].shape) for call, *_ in first if call.overload == "aten.sum.dim_IntList"]
+    assert min(sizes) == 0 and sum(size > 0 for size in sizes) == 3
