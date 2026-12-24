@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from xdsl.dialects.builtin import ArrayAttr, DictionaryAttr
 
 from merlin.compiler.frontend import ir
 from merlin.compiler.normalize.fusion import live_contractions
@@ -401,6 +402,16 @@ def lower_prepared(prepared, designs, plan=None, *, bundle=None, tile_recipe=Non
                            outlined=not structured if outlined is None else outlined)[0]
 
 
+def _drop_argument_identities(function):
+    """Remove the captured argument names. Intake checks them, and a compiler that adds an argument would have to
+    extend the list."""
+    if function.arg_attrs is None:
+        return
+    kept = [{key: value for key, value in entry.data.items() if not key.startswith("prov.arg_")}
+            for entry in function.arg_attrs]
+    function.arg_attrs = ArrayAttr([DictionaryAttr(entry) for entry in kept]) if any(kept) else None
+
+
 def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, keep_stages,
                     dispatch_runner, tile_recipe, dialects, outlined, supports_region=None,
                     structured=False) -> list[Lowered]:
@@ -564,6 +575,7 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
                 placement.search["tile_reuse_candidates"] = options
                 placement.search["selected_tile_reuse"] = selected_reuse
                 placement.search["tile_reuse_search"] = study
+        _drop_argument_identities(ir.entry_function(module))
         module.verify()
         lap("materialize")
         schedule = None

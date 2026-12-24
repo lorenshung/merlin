@@ -93,6 +93,17 @@ def test_products_with_constant_matrices_may_form_a_region():
     assert_same_values(result, source, random_inputs(source))
 
 
+def test_the_compiler_receives_no_captured_argument_names():
+    source = """func.func @forward(%x: tensor<2x3xi8> {prov.arg_name = "x", prov.arg_kind = "input"},
+      %y: tensor<2x3xi8> {prov.arg_name = "y", bufferization.writable = false}) -> tensor<2x3xi8> {
+      return %x : tensor<2x3xi8>
+    }"""
+    placed = ir.entry_function(ir.parse(place(source).text))
+    assert [list(entry.data) for entry in placed.arg_attrs] == [[], ["bufferization.writable"]]
+    placed = ir.entry_function(ir.parse(place(source.replace(", bufferization.writable = false", "")).text))
+    assert placed.arg_attrs is None
+
+
 CHAIN = """func.func @forward(%x: tensor<4x6xi8>, %y: tensor<4x6xi8>) -> (tensor<6x4xf32>, tensor<4x6xi32>) {
   %e = tensor.empty() : tensor<4x6xi32>
   %sum = linalg.generic {indexing_maps = [affine_map<(a,b) -> (a,b)>, affine_map<(a,b) -> (a,b)>,
