@@ -395,6 +395,8 @@ class RunConfig:
                     for form in self.oot.accepts:
                         if form == "dispatch_tile":
                             raise ValueError("dispatch_tile is derived from the design's typed tile mappings")
+                        if form == "dispatch_region":
+                            raise ValueError("dispatch_region is derived from the design's region mappings")
                         parse_form(form)
                 except ValueError as exc:
                     raise ConfigError(f"oot.accepts: {exc}") from exc
