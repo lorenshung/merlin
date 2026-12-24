@@ -128,7 +128,7 @@ class CodexExecRunner:
                 proc.wait(timeout=request.timeout_s)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                _terminate(proc)
+                terminate(proc)
             reader.join(timeout=KILL_GRACE_S)
 
         for e in events:
@@ -171,7 +171,7 @@ class CodexExecRunner:
         pass
 
 
-def _terminate(proc: subprocess.Popen) -> None:
+def terminate(proc: subprocess.Popen) -> None:
     """Stop codex and every command it spawned (they share its process group)."""
     for sig, wait in ((signal.SIGTERM, KILL_GRACE_S), (signal.SIGKILL, None)):
         try:
