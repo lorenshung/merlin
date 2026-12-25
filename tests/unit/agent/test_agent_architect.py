@@ -279,6 +279,24 @@ def test_task_paths_fill_the_task_text(tmp_path, monkeypatch):
         load_config(tmp_path / "run.json")
 
 
+def test_an_allow_list_hides_everything_else_on_the_machine(tmp_path, monkeypatch):
+    from merlin.agent.architect import hidden_paths, unlisted
+
+    for name in ("usr/lib", "data/me/tools/llvm", "data/me/answers", "data/you", "scratch"):
+        (tmp_path / name).mkdir(parents=True)
+    (tmp_path / "data/me/notes.txt").touch()
+    (tmp_path / "data/link").symlink_to(tmp_path / "data/me")
+    hidden = {str(p.relative_to(tmp_path)) for p in unlisted([tmp_path / "data/me/tools"], tmp_path)}
+    assert hidden == {"data/me/answers", "data/me/notes.txt", "data/you", "scratch"}
+
+    config = load_config(EXAMPLE, run_dir=tmp_path / "scratch/run")
+    monkeypatch.setenv("MERLIN_AGENT_ALLOW", str(tmp_path / "data/me/tools"))
+    paths = hidden_paths(config)
+    assert {tmp_path / "data/me/answers", tmp_path / "scratch/run/rounds"} <= set(paths)
+    readable = (tmp_path / "data/me/tools/llvm", config.workspace, Path(sys.prefix), Path("/usr"))
+    assert not any(p == q or p in q.parents for p in paths for q in readable)
+
+
 def test_hidden_paths_cover_records_other_runs_and_the_machine_list(tmp_path, monkeypatch):
     from merlin.agent.architect import hidden_paths
 
