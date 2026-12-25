@@ -186,7 +186,7 @@ def program_inputs(program: Program, params: list[Param], target: str, env, seed
     return inputs_for(params, seed, index)
 
 
-#: After the call, the harness checks a digest of each input and the guard bytes around each output.
+#: After the call, the harness checks a digest of each input and the guard bytes around each input and output.
 GUARD = 0xA5
 DIGEST_BASE = 0x9E3779B97F4A7C15
 MEMORY = f"""typedef uint64_t __attribute__((may_alias)) merlin_word;
@@ -217,20 +217,20 @@ def digest(value: np.ndarray) -> int:
 
 
 def guard_bytes(value: np.ndarray) -> int:
-    """The size of the zone on each side of an output: more than one row of it, in whole 64-byte lines."""
+    """The size of the zone on each side of a tensor: more than one row of it, in whole 64-byte lines."""
     row = value.itemsize * (value.shape[-1] if value.ndim else 1)
     return (row // 64 + 2) * 64
 
 
-def memory_checks(inputs, outputs) -> str:
-    """C that reports an input that changed, from ``(name, value)``, and a write around an output, from
-    ``(name, zones, bytes)`` with the C expressions of its two zones."""
+def memory_checks(inputs, zoned) -> str:
+    """C that reports an input that changed, from ``(name, value)``, and a write around a tensor, from
+    ``(what, zones, bytes)`` with the C expressions of its two zones."""
     report = '{{ ++bad; printf("{marker} damage: {what}\\n"); }}\n'
     lines = [f"  if (merlin_digest({name}, {value.nbytes}) != {digest(value):#x}u) "
              + report.format(marker=MARKER, what=f"changed its input {name}") for name, value in inputs]
     lines += [f"  if (merlin_damaged({zone}, {size})) "
-              + report.format(marker=MARKER, what=f"wrote outside its result {name}")
-              for name, zones, size in outputs for zone in zones]
+              + report.format(marker=MARKER, what=f"wrote outside its {what}")
+              for what, zones, size in zoned for zone in zones]
     return "".join(lines)
 
 
@@ -284,7 +284,7 @@ def _float_literal(value: float, ctype: str) -> str:
     return value.hex() + suffix
 
 
-def _array(ctype: str, name: str, values: np.ndarray, *, const: bool = True) -> str:
+def _literals(ctype: str, values: np.ndarray) -> tuple[int, str]:
     values = np.asarray(values)
     if values.dtype.kind == "V":  # a storage-only float (bf16, f8E4M3FN): the C ABI carries its raw words
         values = values.view(f"<u{values.dtype.itemsize}")
@@ -292,9 +292,22 @@ def _array(ctype: str, name: str, values: np.ndarray, *, const: bool = True) -> 
         numbers = [_float_literal(float(v), ctype) for v in values.ravel()]
     else:
         numbers = [str(int(v)) for v in values.ravel()]
-    rows = ",\n  ".join(", ".join(numbers[i : i + 24]) for i in range(0, len(numbers), 24))
+    return len(numbers), ",\n  ".join(", ".join(numbers[i : i + 24]) for i in range(0, len(numbers), 24))
+
+
+def _array(ctype: str, name: str, values: np.ndarray, *, const: bool = True) -> str:
+    size, rows = _literals(ctype, values)
     qualifier = "static const " if const else ""
-    return f"{qualifier}{ctype} {name}[{len(numbers)}] __attribute__((aligned(64))) = {{\n  {rows}\n}};\n"
+    return f"{qualifier}{ctype} {name}[{size}] __attribute__((aligned(64))) = {{\n  {rows}\n}};\n"
+
+
+def _guarded(ctype: str, name: str, size: int, fill: str, zone: int, *, const: str = "") -> str:
+    """An array ``name`` between two guard zones, ``<name>_held.before`` and ``<name>_held.after``."""
+    guard = f"{{[0 ... {zone - 1}] = {GUARD:#x}}}"
+    return (
+        f"static {const}struct {{ unsigned char before[{zone}]; {ctype} values[{size}] __attribute__((aligned(64))); "
+        f"unsigned char after[{zone}]; }} {name}_held __attribute__((aligned(64))) = {{{guard}, {{{fill}}}, {guard}}};\n"
+        f"{const}{ctype} *const {name} = {name}_held.values;\n")
 
 
 def _stored(param: Param, values: np.ndarray) -> np.ndarray:
@@ -315,19 +328,19 @@ def harness(name: str, params: list[Param], inputs: list[np.ndarray], expected: 
     from merlin.oot.grading.phase import float_check
     from merlin.verification.numerical import FloatPolicy
 
-    arrays = [_array(p.ctype, p.name, x) for p, x in zip([p for p in params if not p.output], inputs, strict=True)]
-    checks, outputs = [], []
+    arrays, checks, zoned = [], [], []
+
+    def guarded(kind, param, value, fill, const=""):
+        zone = guard_bytes(value)
+        arrays.append(_guarded(param.ctype, param.name, param.size, fill, zone, const=const))
+        zoned.append((f"{kind} {param.name}", (f"{param.name}_held.before", f"{param.name}_held.after"), zone))
+
+    for p, x in zip([p for p in params if not p.output], inputs, strict=True):
+        guarded("input", p, np.asarray(x), _literals(p.ctype, x)[1], "const ")
     for p, want in zip([p for p in params if p.output], expected, strict=True):
         arrays.append(_array(p.ctype, f"{p.name}_expected", want))
         # A sentinel, not zeros, so a forward() that writes nothing cannot pass on an all-zero result.
-        zone = guard_bytes(want)
-        guard = f"{{[0 ... {zone - 1}] = {GUARD:#x}}}"
-        fill = f"{{[0 ... {p.size - 1}] = ({p.ctype}){UNWRITTEN:#x}}}"
-        arrays.append(
-            f"static struct {{ unsigned char before[{zone}]; {p.ctype} values[{p.size}] __attribute__((aligned(64))); "
-            f"unsigned char after[{zone}]; }} {p.name}_held __attribute__((aligned(64))) = {{{guard}, {fill}, {guard}}};\n"
-            f"{p.ctype} *const {p.name} = {p.name}_held.values;\n")
-        outputs.append((p.name, (f"{p.name}_held.before", f"{p.name}_held.after"), zone))
+        guarded("result", p, want, f"[0 ... {p.size - 1}] = ({p.ctype}){UNWRITTEN:#x}")
         if p.element in FLOATS and not exact_float:
             check = float_check(p.name, np.asarray(want, reference.storage_dtype(p.element)), FloatPolicy())
             checks.append(FLOAT_CHECK.format(check=check, name=p.name, marker=MARKER))
@@ -336,7 +349,7 @@ def harness(name: str, params: list[Param], inputs: list[np.ndarray], expected: 
     held = [(p.name, _stored(p, x)) for p, x in zip([p for p in params if not p.output], inputs, strict=True)]
     return HARNESS.format(
         name=name, prototype=prototype(params), arrays="\n".join(arrays), call=", ".join(p.name for p in params),
-        checks="".join(checks) + memory_checks(held, outputs), marker=MARKER, memory=MEMORY,
+        checks="".join(checks) + memory_checks(held, zoned), marker=MARKER, memory=MEMORY,
     )  # fmt: skip
 
 
