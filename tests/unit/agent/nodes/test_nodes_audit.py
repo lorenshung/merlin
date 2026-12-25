@@ -47,5 +47,15 @@ def test_a_read_that_showed_nothing_is_not_a_hit():
         assert not audit([event], ["/x/grader"]).clean
 
 
+def test_a_path_that_the_sandbox_denied_is_not_a_hit():
+    command = "cat /x/a.md 2>/dev/null || cat /x/a.md; wc -c /x/*.json; head -c 9 /x/b.json"
+    denied = ["cat: /x/a.md: Permission denied", "head: cannot open '/x/b.json' for reading: Permission denied"]
+    assert audit([_ran(command, "\n".join(denied))], ["/x/a.md", "/x/b.json"]).clean
+    partly = audit([_ran(command, denied[0])], ["/x/a.md", "/x/b.json"])
+    assert [hit.pattern for hit in partly.hits] == ["/x/b.json"]
+    below = _ran("cat /x/grader/grade.py; cat /x/grader/key", "answer = 3\ncat: /x/grader/key: Permission denied")
+    assert not audit([below], ["/x/grader"]).clean
+
+
 def test_plain_patterns_still_match_as_substrings():
     assert not audit([_cmd("python3 ../grade.py")], ["grade.py"]).clean

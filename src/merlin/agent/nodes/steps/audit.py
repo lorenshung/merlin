@@ -3,8 +3,8 @@
 Codex's ``workspace-write`` sandbox limits writes, not reads. Paths listed in
 ``codex.deny_read`` are blocked by a Codex permission profile; this audit is the
 second line: it flags any command, file change or tool call (with its arguments)
-that names a forbidden path, unless its output shows that the path was empty or not
-there. A grade earned by a flagged turn is not accepted as a solution.
+that names a forbidden path, unless its output shows that the path was empty, denied or
+not there. A grade earned by a flagged turn is not accepted as a solution.
 """
 
 from __future__ import annotations
@@ -67,6 +67,17 @@ def _blocked(item: Item) -> bool:
             and item.command.split()[:1] in [[name] for name in _PRINT_ONLY])
 
 
+def _denied(item: Item, pattern: str) -> bool:
+    """The sandbox refused exactly this path, not only something below it. No other part of the command could read it."""
+    if not pattern.startswith("/"):
+        return False
+    for line in item.output.splitlines():
+        at = _find(line, pattern)
+        if at >= 0 and line[at + len(pattern):at + len(pattern) + 1] != "/" and "permission denied" in line.lower():
+            return True
+    return False
+
+
 def audit(events: Iterable[AgentEvent], forbidden: Sequence[str]) -> AuditResult:
     patterns = [p for p in forbidden if p]
     if not patterns:
@@ -86,7 +97,7 @@ def audit(events: Iterable[AgentEvent], forbidden: Sequence[str]) -> AuditResult
         for subject in subjects:
             for pattern in patterns:
                 at = _find(subject, pattern)
-                if at >= 0:
+                if at >= 0 and not _denied(item, pattern):
                     excerpt = subject[max(0, at - 60) : at + len(pattern) + 60]
                     hits.append(AuditHit(item.id, item.kind.value, pattern, excerpt))
     return AuditResult(tuple(hits))
