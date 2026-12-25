@@ -54,12 +54,22 @@ def longest_transfer(design):
 
 
 def inputs(call, bits, wide=None):
-    """Full-range values that differ between slots, or the smallest value everywhere. A wide slot has ``wide`` bits."""
+    """Full-range values that differ between slots, or the smallest value everywhere. A wide slot has ``wide`` bits.
+
+    An input with room for every value of its type holds each one.
+    """
     rng = np.random.default_rng(call.seed)
     slots = [(s.shape, wide if s.wide else bits) for s in call.slots() if s.role == "data"]
     if call.lowest:
         return [np.full(shape, -1 << (width - 1), f"int{width}") for shape, width in slots]
-    return [rng.integers(-1 << (width - 1), 1 << (width - 1), size=shape, dtype=f"int{width}") for shape, width in slots]
+
+    def drawn(shape, width):
+        low, high, size = -1 << (width - 1), 1 << (width - 1), math.prod(shape)
+        if size < high - low:
+            return rng.integers(low, high, size=shape, dtype=f"int{width}")
+        return rng.permutation(np.resize(np.arange(low, high, dtype=f"int{width}"), size)).reshape(shape)
+
+    return [drawn(*slot) for slot in slots]
 
 
 def float_inputs(call, step):
