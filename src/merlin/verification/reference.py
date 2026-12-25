@@ -1108,6 +1108,11 @@ def quantize_per_tensor(op, env) -> np.ndarray:
 # ------------------------------------------------------------------------------------ programs
 
 
+def _signless(value, typ):
+    """uint8 data as the ``i8`` words that hold it."""
+    return value.view(np.int8) if getattr(value, "dtype", None) == np.uint8 and _elem(typ) == "i8" else value
+
+
 def last_uses(block) -> dict[int, int]:
     """``{id(value): index of the last top-level op that reads it}``."""
     last: dict[int, int] = {}
@@ -1147,7 +1152,7 @@ def evaluate(module, arguments: Sequence[np.ndarray], *,
 def _evaluate_block(block, arguments, observe, substitute, evaluate_bound, placed, observe_placed=None):
     if len(arguments) != len(block.args):
         raise ReferenceError(f"the function takes {len(block.args)} arguments, {len(arguments)} were given")
-    env: dict[int, Any] = {id(arg): value for arg, value in zip(block.args, arguments, strict=True)}
+    env: dict[int, Any] = {id(arg): _signless(value, arg.type) for arg, value in zip(block.args, arguments, strict=True)}
     released: dict[int, list[int]] = {}
     for key, index in last_uses(block).items():
         released.setdefault(index, []).append(key)
