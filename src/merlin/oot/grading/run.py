@@ -186,10 +186,60 @@ def program_inputs(program: Program, params: list[Param], target: str, env, seed
     return inputs_for(params, seed, index)
 
 
+#: After the call, the harness checks a digest of each input and the guard bytes around each output.
+GUARD = 0xA5
+DIGEST_BASE = 0x9E3779B97F4A7C15
+MEMORY = f"""typedef uint64_t __attribute__((may_alias)) merlin_word;
+static inline uint64_t merlin_mix(uint64_t digest, uint64_t word) {{
+  return digest * {DIGEST_BASE:#x}u + (word ^ word >> 29);
+}}
+static uint64_t merlin_digest(const void *data, size_t size) {{
+  const merlin_word *words = data;
+  uint64_t digest = 0, rest = 0;
+  for (size_t i = 0; i < size / 8; ++i) digest = merlin_mix(digest, words[i]);
+  for (size_t i = size / 8 * 8; i < size; ++i) rest |= (uint64_t)((const unsigned char *)data)[i] << i % 8 * 8;
+  return size % 8 ? merlin_mix(digest, rest) : digest;
+}}
+static int merlin_damaged(const unsigned char *guard, size_t size) {{
+  for (size_t i = 0; i < size; ++i) if (guard[i] != {GUARD:#x}) return 1;
+  return 0;
+}}
+"""
+
+
+def digest(value: np.ndarray) -> int:
+    """What ``merlin_digest`` returns for the bytes of ``value``: a polynomial in its mixed 64-bit words."""
+    data = value.tobytes()
+    words = np.frombuffer(data + bytes(-len(data) % 8), "<u8")
+    powers = np.full(words.size, DIGEST_BASE, np.uint64)
+    powers[:1] = 1
+    return int(((words ^ words >> np.uint64(29)) * np.multiply.accumulate(powers)[::-1]).sum(dtype=np.uint64))
+
+
+def guard_bytes(value: np.ndarray) -> int:
+    """The size of the zone on each side of an output: more than one row of it, in whole 64-byte lines."""
+    row = value.itemsize * (value.shape[-1] if value.ndim else 1)
+    return (row // 64 + 2) * 64
+
+
+def memory_checks(inputs, outputs) -> str:
+    """C that reports an input that changed, from ``(name, value)``, and a write around an output, from
+    ``(name, zones, bytes)`` with the C expressions of its two zones."""
+    report = '{{ ++bad; printf("{marker} damage: {what}\\n"); }}\n'
+    lines = [f"  if (merlin_digest({name}, {value.nbytes}) != {digest(value):#x}u) "
+             + report.format(marker=MARKER, what=f"changed its input {name}") for name, value in inputs]
+    lines += [f"  if (merlin_damaged({zone}, {size})) "
+              + report.format(marker=MARKER, what=f"wrote outside its result {name}")
+              for name, zones, size in outputs for zone in zones]
+    return "".join(lines)
+
+
 HARNESS = """/* merlin oot run: {name}. Calls forward() once, timed with rdcycle, and checks every output element. */
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
+{memory}
 {prototype};
 
 {arrays}
@@ -247,6 +297,12 @@ def _array(ctype: str, name: str, values: np.ndarray, *, const: bool = True) -> 
     return f"{qualifier}{ctype} {name}[{len(numbers)}] __attribute__((aligned(64))) = {{\n  {rows}\n}};\n"
 
 
+def _stored(param: Param, values: np.ndarray) -> np.ndarray:
+    """The bytes that :func:`_array`'s literals give an input. Every NaN is written as the same one."""
+    values = np.asarray(values, reference.storage_dtype(param.element))
+    return np.where(np.isnan(values), values.dtype.type(np.nan), values) if values.dtype.kind == "f" else values
+
+
 def harness(name: str, params: list[Param], inputs: list[np.ndarray], expected: list[np.ndarray], *,
             exact_float: bool = False) -> str:
     """The C source that calls ``forward`` on ``inputs`` and compares its outputs with ``expected``.
@@ -260,20 +316,27 @@ def harness(name: str, params: list[Param], inputs: list[np.ndarray], expected: 
     from merlin.verification.numerical import FloatPolicy
 
     arrays = [_array(p.ctype, p.name, x) for p, x in zip([p for p in params if not p.output], inputs, strict=True)]
-    checks = []
+    checks, outputs = [], []
     for p, want in zip([p for p in params if p.output], expected, strict=True):
         arrays.append(_array(p.ctype, f"{p.name}_expected", want))
         # A sentinel, not zeros, so a forward() that writes nothing cannot pass on an all-zero result.
+        zone = guard_bytes(want)
+        guard = f"{{[0 ... {zone - 1}] = {GUARD:#x}}}"
         fill = f"{{[0 ... {p.size - 1}] = ({p.ctype}){UNWRITTEN:#x}}}"
-        arrays.append(f"{p.ctype} {p.name}[{p.size}] __attribute__((aligned(64))) = {fill};\n")
+        arrays.append(
+            f"static struct {{ unsigned char before[{zone}]; {p.ctype} values[{p.size}] __attribute__((aligned(64))); "
+            f"unsigned char after[{zone}]; }} {p.name}_held __attribute__((aligned(64))) = {{{guard}, {fill}, {guard}}};\n"
+            f"{p.ctype} *const {p.name} = {p.name}_held.values;\n")
+        outputs.append((p.name, (f"{p.name}_held.before", f"{p.name}_held.after"), zone))
         if p.element in FLOATS and not exact_float:
             check = float_check(p.name, np.asarray(want, reference.storage_dtype(p.element)), FloatPolicy())
             checks.append(FLOAT_CHECK.format(check=check, name=p.name, marker=MARKER))
         else:
             checks.append(CHECK.format(size=p.size, name=p.name, marker=MARKER))
+    held = [(p.name, _stored(p, x)) for p, x in zip([p for p in params if not p.output], inputs, strict=True)]
     return HARNESS.format(
         name=name, prototype=prototype(params), arrays="\n".join(arrays), call=", ".join(p.name for p in params),
-        checks="".join(checks), marker=MARKER,
+        checks="".join(checks) + memory_checks(held, outputs), marker=MARKER, memory=MEMORY,
     )  # fmt: skip
 
 
