@@ -43,7 +43,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -123,6 +123,29 @@ def grader_inputs(config: RunConfig) -> tuple[Path, ...]:
     return tuple(Path(path).resolve() for path in protected)
 
 
+_SYSTEM = ("bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "libx32", "nix", "opt", "proc", "run", "sbin", "snap", "sys",
+           "usr", "var")
+
+
+def unlisted(allowed: Sequence[Path], root: Path = Path("/")) -> Iterator[Path]:
+    """Every path outside the system directories that is neither allowed nor on the way to an allowed path.
+
+    A link is left out, because its target is hidden or allowed where it is.
+    """
+    allowed = [q for p in allowed for q in (p, p.resolve())]
+
+    def walk(directory):
+        for child in sorted(directory.iterdir()):
+            if child.is_symlink() or child in allowed or directory == root and (child.name in _SYSTEM or child.is_file()):
+                continue
+            if any(child in a.parents for a in allowed):
+                yield from walk(child)
+            else:
+                yield child
+
+    return walk(root)
+
+
 def hidden_paths(config: RunConfig, extra: Sequence[Path] = ()) -> tuple[Path, ...]:
     """Everything the agent may not read, beyond what Codex hides itself.
 
@@ -133,6 +156,8 @@ def hidden_paths(config: RunConfig, extra: Sequence[Path] = ()) -> tuple[Path, .
     - other runs: sibling run directories, and ``extra`` (a study passes every other arm's run
       directory, which may not exist yet; the sandbox masks it all the same);
     - ``$MERLIN_AGENT_DENY``: a machine-wide list, e.g. reference compilers that would answer the task;
+    - with ``$MERLIN_AGENT_ALLOW``, everything on this machine outside the system directories, the run and the listed
+      paths, so that nobody has to list what to hide;
     - the inputs the run supplies to tools (``task.tool_inputs``), in every arm: an arm without the tool
       must not read what the tool would have been given.
     """
@@ -144,6 +169,8 @@ def hidden_paths(config: RunConfig, extra: Sequence[Path] = ()) -> tuple[Path, .
     if run.parent.is_dir():
         siblings = [p for p in run.parent.iterdir() if p.is_dir() and p != run and (p / "state.json").exists()]
     machine = [Path(p) for p in os.environ.get("MERLIN_AGENT_DENY", "").split(os.pathsep) if p]
+    if listed := [Path(p) for p in os.environ.get("MERLIN_AGENT_ALLOW", "").split(os.pathsep) if p]:
+        machine += unlisted([*listed, run, config.workspace, Path(sys.prefix), Path(sys.base_prefix)])
     bound = [b.path for b in config.tool_inputs if b.path is not None]
     references = list(grader_inputs(config))
     source = merlin_source()
