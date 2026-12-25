@@ -894,7 +894,7 @@ def _register_rtl_checks(commands) -> None:
     rc.add_argument("--gate", metavar="RULE,...", help="rules whose findings fail the tier (e.g. "
                     "fence_before_return,output_store_coverage); the others stay advisory")  # fmt: skip
     rc.add_argument("--verdict", action="store_true", help="print an advisory grading verdict (JSON)")
-    rc.add_argument("--sandbox", action="store_true", help="compile under codex sandbox ($MERLIN_LOOP_DENY hidden)")
+    rc.add_argument("--sandbox", action="store_true", help="compile under bubblewrap ($MERLIN_LOOP_DENY hidden)")
     rc.set_defaults(func=_rtl_checks)
 
 
@@ -946,7 +946,7 @@ def _register_offload(commands) -> None:
     of.add_argument("--out", type=Path, help="where programs go (default: $MERLIN_LOOP_RUN_DIR/oot-run/..., "
                     "else a temp dir)")  # fmt: skip
     of.add_argument("--verdict", action="store_true", help="print a grading verdict (JSON)")
-    of.add_argument("--sandbox", action="store_true", help="compile under codex sandbox ($MERLIN_LOOP_DENY hidden)")
+    of.add_argument("--sandbox", action="store_true", help="compile under bubblewrap ($MERLIN_LOOP_DENY hidden)")
     of.set_defaults(func=_offload)
 
 
@@ -1103,7 +1103,7 @@ def register(commands) -> None:
     pr.add_argument(
         "--sandbox",
         action="store_true",
-        help="run the repository's code under codex sandbox ($MERLIN_LOOP_DENY hidden)",
+        help="run the repository's code under bubblewrap ($MERLIN_LOOP_DENY hidden)",
     )
     pr.set_defaults(func=_probe)
     ex = commands.add_parser("run", help="compile unseen programs, run them on a simulator and check every output")
@@ -1137,7 +1137,7 @@ def register(commands) -> None:
     timing.add_argument("--require-candidate-timing", action="store_true",
                         help="require candidate cycles for every case and compare speed on the timed baseline cases")
     ex.add_argument("--verdict", action="store_true", help="print a grading verdict (JSON)")
-    ex.add_argument("--sandbox", action="store_true", help="compile under codex sandbox ($MERLIN_LOOP_DENY hidden)")
+    ex.add_argument("--sandbox", action="store_true", help="compile under bubblewrap ($MERLIN_LOOP_DENY hidden)")
     ex.add_argument("--keep", action="store_true",
                     help="keep every program's ELF, objects and harness (default: passing programs keep only records)")
     ex.set_defaults(func=_run)
@@ -1295,7 +1295,7 @@ def register(commands) -> None:
     qu.add_argument("--baseline-from-env", action="store_true",
                     help="without --baseline, compare with $MERLIN_BASELINE (a seeded run's seed version), when set")
     qu.add_argument("--verdict", action="store_true", help="print a grading verdict (JSON)")
-    qu.add_argument("--sandbox", action="store_true", help="compile under codex sandbox ($MERLIN_LOOP_DENY hidden)")
+    qu.add_argument("--sandbox", action="store_true", help="compile under bubblewrap ($MERLIN_LOOP_DENY hidden)")
     qu.add_argument("--keep", action="store_true",
                     help="keep every site's (or phase's) ELF, objects and harness (default: a passing one keeps its "
                     "records only, and no phase keeps capture.bin once its ELF holds the bytes)")  # fmt: skip
@@ -1324,7 +1324,7 @@ def register(commands) -> None:
     comp.add_argument("input", type=Path, help="a program in the repository's input format")
     comp.add_argument("--out", type=Path, required=True)
     comp.add_argument("--timeout", type=float, default=600.0)
-    comp.add_argument("--sandbox", action="store_true", help="run the repository's code under codex sandbox")
+    comp.add_argument("--sandbox", action="store_true", help="run the repository's code under bubblewrap")
     comp.add_argument("--context", type=Path, help="context.json emitted for this program by oot lower")
     comp.add_argument("--bundle", type=Path, help="the bundle the program came from (its recipe goes into {context})")
     comp.add_argument("--through", choices=("tile",), help="stop at the verified virtual tile stage")

@@ -604,7 +604,7 @@ def register(commands) -> None:
     se.add_argument("--jobs", type=int, help=cli.JOBS_HELP)
     se.add_argument("--timeout", type=float, default=1800.0, help="grade: seconds per compile and per engine run")
     se.add_argument("--isa", help="spike --isa (e.g. rv64gcv for vector code)")
-    se.add_argument("--sandbox", action="store_true", help="compile under codex sandbox ($MERLIN_LOOP_DENY hidden)")
+    se.add_argument("--sandbox", action="store_true", help="compile under bubblewrap ($MERLIN_LOOP_DENY hidden)")
     se.add_argument("--keep", action="store_true", help="grade: keep every section's ELF and captured bytes")
     se.add_argument("--verdict", action="store_true", help="grade: print a grading verdict (JSON)")
     se.set_defaults(func=_sections)

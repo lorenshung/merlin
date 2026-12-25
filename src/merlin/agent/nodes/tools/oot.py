@@ -2,7 +2,7 @@
 
 The broker serves these actions through :func:`register`: ``check`` is ``merlin oot``'s
 own subcommand; ``probe``, ``offload`` and ``run`` are bounded for the agent. All compile under
-``codex sandbox`` (hiding the broker's ``--deny`` paths) and draw programs from the
+bubblewrap (hiding the broker's ``--deny`` paths) and draw programs from the
 agent's own seed space, so no call reproduces a grader's held-out programs; ``run``
 executes at most :data:`MAX_COUNT` small programs, at any fidelity level the design declares below
 ``fpga-sim`` (``cycle-approx`` gives estimated cycles mid-turn; graded cycles come from

@@ -34,13 +34,25 @@ class CompileSandbox:
         """Expose only this case's generated source and outputs inside a masked temp root."""
         return replace(self, writable=(*self.writable, scratch.resolve()))
 
-    def argv(self) -> list[str]:
-        access = {p.resolve(): "write" for p in self.writable}
-        access.update((path, "deny") for path in self.denied)
-        entries = ", ".join(f'{json.dumps(str(path))}="{mode}"' for path, mode in access.items())
-        profile = f'{{extends=":workspace", filesystem={{{entries}}}, network={{enabled=false}}}}'
-        return ["codex", "sandbox", "-c", f"permissions.merlin-grade={profile}", "-c",
-                'default_permissions="merlin-grade"', "--"]
+    def argv(self, cwd: Path) -> list[str]:
+        """A bubblewrap prefix: no network, and no write outside ``cwd``, the temp directories and ``writable``.
+
+        A denied directory looks empty and a denied file has no content. Of two nested paths the inner one decides.
+        """
+        writable = {Path(p).resolve() for p in (cwd, "/tmp", tempfile.gettempdir(), *self.writable)}
+        denied = {path.resolve() for path in self.denied}
+        mounts = []
+        for path in sorted(writable | denied, key=lambda p: len(p.parts)):
+            if not path.exists():
+                continue
+            if path not in denied:
+                mounts += ["--bind", str(path), str(path)]
+            elif path.is_dir():
+                mounts += ["--tmpfs", str(path)]
+            else:
+                mounts += ["--ro-bind", "/dev/null", str(path)]
+        return ["bwrap", "--die-with-parent", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--ro-bind", "/", "/",
+                "--dev", "/dev", "--proc", "/proc", *mounts, "--"]
 
 
 @contextlib.contextmanager
@@ -128,7 +140,7 @@ def run_command(
     try:
         with (_compile_env(repo, values, env, temporary_parent=temporary_parent) as environment,
               _context(argv, repo, values, environment, temporary_parent=temporary_parent) as invocation):
-            command = [*(jail.argv() if jail is not None else []),
+            command = [*(jail.argv(repo) if jail is not None else []),
                        *(a.format(**invocation) if "{" in a else a for a in argv)]
             with subprocess.Popen(command, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   text=True, env=environment, start_new_session=True) as proc:
