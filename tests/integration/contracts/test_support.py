@@ -111,6 +111,17 @@ def test_the_kept_calls_include_int64_float_and_empty_values(searched):
     assert {("aten.div.Scalar", form, "float32") for form in ("returned", "boundary")} <= seen
 
 
+def test_each_kind_of_sum_reads_the_saturated_result_of_each_mapping_that_rescales(searched):
+    out, report = searched
+    chains = [row for row in report["cases"] if row["source"] == "chain"]
+    kinds = {(row["mapping"], row["exit"]) for row in chains}
+    assert {("matmul", "raw"), ("accumulate", "raw"), ("accumulate", "scaled")} <= kinds and not report["refused_chains"]
+    products = {(row["mapping"], row["exit"]) for row in chains if row["call"].startswith("aten._int_mm.default")}
+    assert products == kinds and len({row["call"].partition(" -> ")[0].partition("(")[0] for row in chains}) > 1
+    packed = {program["name"] for program in json.loads((out / "programs/bundle.json").read_text())["programs"]}
+    assert {row["directory"].rpartition("/")[2].replace("-", "_") for row in chains} <= packed
+
+
 def test_every_derived_obligation_is_satisfied(design, searched):
     out, report = searched
     assert [m["mapping"] for m in report["mappings"]] == ["matmul", "transfer", "accumulate", "weighted", "weighted_wide"]

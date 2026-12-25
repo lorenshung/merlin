@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import shutil
 import tempfile
 from collections import Counter
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
@@ -33,6 +35,7 @@ STAGES = [
     "nonfinite_result", "result_type", "export_refused", "frontend_opaque", "discovery_refused", "region_refused",
     "mlir_execution_refused", "mlir_numerical_mismatch", "reference_numerical_mismatch",
 ]
+CHAIN_TRIES = 8
 
 
 def _write(path, obj):
@@ -297,12 +300,61 @@ def _telling(design, outcomes):
     return kept
 
 
-def _capture(root, design, kept, jobs):
-    items = [(index, *witness) for index, witness in enumerate(kept)]
-    rows = isolated(partial(_witness, root, design), items, jobs or cpu_pool.capacity(), timeout=300)
+def _capture(root, design, kept, jobs, *, capture=_witness, start=0):
+    items = [(index, *witness) for index, witness in enumerate(kept, start)]
+    rows = isolated(partial(capture, root, design), items, jobs or cpu_pool.capacity(), timeout=300)
     if lost := [str(call) for (_, call, *_), row in zip(items, rows, strict=True) if row == "worker_lost"]:
         raise RuntimeError("no worker finished capturing " + ", ".join(lost))
     return rows
+
+
+def _chains(design, outcomes):
+    """For each mapping that rescales a sum and each kind of sum that can read the result, the calls that show them.
+
+    A kind is a mapping, its exit, and whether some results add more elements than others, as overlapping windows do.
+    """
+    steps = {exit: path["steps"] for exit, path in design.numerics.get("readouts", {}).items()}
+    rescaling = {name for name, exits in design.software.get("readout_bindings", {}).items()
+                 if any(steps[exit] == SCALED for exit in exits)}
+    firsts, seconds = {}, {}
+    for outcome in outcomes.values():
+        for witness in outcome["witnesses"]:
+            call, compute, record = witness
+            terms = record.get("terms", (2, 2))
+            if record["form"] != "raw" or max(terms) < 2 or record.keys() & {"empty", "extreme"}:
+                continue
+            if record["mapping"] in rescaling and steps.get(record["exit"]) == []:
+                firsts.setdefault(record["mapping"], []).append(witness)
+            if 0 not in record.get("hidden", ()):
+                seconds.setdefault((record["mapping"], record["exit"], terms[0] < terms[1]), []).append(witness)
+    return [(first, second) for first in firsts.values() for second in seconds.values()]
+
+
+def _chain(root, design, item):
+    """Capture case ``index`` from the first two of these calls that fit together, or say why the last try failed."""
+    import torch
+
+    from merlin.testgen.support.registry import Chained, fitted
+
+    index, firsts, seconds = item
+    narrow = getattr(torch, f"int{probe_types(design)[0]}")
+    row = {"status": "no_fitting_call"}
+    fits = ((call, compute, shape, second) for second in sorted(seconds, key=lambda witness: witness[2]["small"])
+            for shape in [next(slot.shape for slot in second[0].slots() if slot.role == "data")]
+            for first, compute, _ in firsts if (call := fitted(first, compute, shape)))
+    for first, compute, shape, (second, reads, record) in itertools.islice(fits, CHAIN_TRIES):
+        head, given = program(first, narrow, compute)
+        tail, (_, *rest) = program(replace(second, seed=first.seed + 1), narrow, reads)
+        peak = int(head(*map(torch.from_numpy, given)).abs().max())
+        model = Chained(head, tail, shape, 2 * torch.iinfo(narrow).max / max(peak, 1))  # The largest sums saturate.
+        arrays = [*given, *rest]
+        row = capture_operator(root, design, {
+            "overload": second.overload, "call": f"{first} -> {second}", "form": "chain", "source": "chain",
+            "mapping": record["mapping"], "exit": record["exit"], "device_execution": "unverified",
+        }, model, tuple(torch.from_numpy(a.copy()) for a in arrays), arrays, index)
+        if "directory" in row:
+            break
+    return row
 
 
 def _proves(overload, record):
@@ -601,6 +653,7 @@ def _index(report):
             "A match means that the imported call decodes to a declared region or matrix mapping. "
             "PyTorch on the CPU, the interpreted MLIR and the design reference return equal results for it. "
             "The cases below keep a few overloads for each way of reaching a mapping. "
+            "In `A -> B`, B reads the result of A, rescaled and saturated to narrow integers. "
             "Device execution is unverified."
         ),
         "",
@@ -608,7 +661,7 @@ def _index(report):
         "| --- | --- | --- | --- |",
     ]
     for row in report["cases"]:
-        if row["source"] not in {"registry", "operator_family", "region"}:
+        if row["source"] not in {"registry", "operator_family", "region", "chain"}:
             continue
         evidence = f"[{row['status']}]({row['directory']}/)" if "directory" in row else row["status"]
         lines.append(f"| {row['mapping']} | {row['exit']} | `{row.get('call', row['overload'])}` | {evidence} |")
@@ -683,11 +736,13 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
             sites = workloads["sites"]
         outcomes = search(design, functional if overloads is None else overloads, jobs=jobs, sites=sites)
         kept, refused = (_telling(design, outcomes), {}) if seed is None else fresh_draws(design, outcomes, seed, jobs)
-        rows, mappings = _capture(root, design, kept, jobs), []
+        rows, mappings, chains = _capture(root, design, kept, jobs), [], []
         if seed is None:
             mappings += [_mapping(root, design, name, outcomes, rows) for name in design.software["mappings"]]
             mappings += [_region(root, design, name, outcomes, rows)
                          for name in design.software.get("region_mappings", ())]
+            chains = _capture(root, design, _chains(design, outcomes), jobs, capture=_chain, start=len(rows))
+            rows += [row for row in chains if "directory" in row]
         found = {overload: _outcome(outcome) for overload, outcome in outcomes.items()}
         if overloads is None:
             found |= {overload: {"status": "untried", "reason": reason} for overload, reason in excluded.items()}
@@ -702,10 +757,12 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
             "domain": "Inputs use the narrowest signed integer that a local memory holds. Each call runs on them "
             "directly, widened to the accumulator format, and in binary32 with a rounded and saturated result. "
             "It also runs with all inputs in the accumulator format, and a call with two inputs with only one of them. "
-            "A call that returns one float for each integer also runs unrounded, and between two float tensors",
+            "A call that returns one float for each integer also runs unrounded, and between two float tensors. "
+            "A sum also reads the rescaled and saturated result of another one",
             "overloads": dict(sorted(found.items())),
             "mappings": mappings,
             "refused_draws": refused,
+            "refused_chains": [row for row in chains if "directory" not in row],
             "untried_workload_calls": workload_calls(sites)[1],
             "cases": rows,
         }

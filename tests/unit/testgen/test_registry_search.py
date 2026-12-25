@@ -7,7 +7,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from merlin.testgen.support.registry import (  # noqa: E402
-    Call, FloatBoundary, Program, Returned, Slot, candidate_calls, drawn, elements, emptied, join_traced, matrix_calls,
+    Call, Chained, FloatBoundary, Program, Returned, Slot, candidate_calls, drawn, elements, emptied, fitted, join_traced, matrix_calls,
     probe_shapes, rescaled, resized, runs, screen, told_apart, widened, workload_calls,
 )
 from merlin.contracts import load_design  # noqa: E402
@@ -60,6 +60,21 @@ def test_a_quantized_program_rounds_and_saturates():
     program = Program(Call("aten.mul.Scalar", (Slot((4,)), 1.5)), torch.int8, torch.float32)
     result = program(torch.tensor([1, 3, 100, -100], dtype=torch.int8))
     assert result.dtype == torch.int8 and result.tolist() == [2, 4, 127, -128]
+
+
+def test_a_chain_feeds_the_rescaled_and_saturated_sums_to_the_second_call():
+    add = Program(Call("aten.add.Tensor", (Slot((2, 2)), Slot((2, 2)))), torch.int8, torch.int32)
+    total = Program(Call("aten.sum.dim_IntList", (Slot((4,)), (0,))), torch.int8, torch.int32)
+    ones, last = torch.ones(2, 2, dtype=torch.int8), torch.tensor([[2, 0], [120, -128]], dtype=torch.int8)
+    result = Chained(add, total, (4,), 1.5)(ones, last)  # 4.5, 1.5, 181.5 and -190.5, rounded half to even.
+    assert result.tolist() == 4 + 2 + 127 - 128
+
+
+def test_a_call_is_fitted_to_the_rows_of_another_tensor():
+    product = Call("aten.mm.default", (Slot((17, 18)), Slot((18, 19))))
+    assert [s.shape for s in fitted(product, torch.int32, (2, 5, 7)).slots()] == [(10, 18), (18, 7)]
+    assert fitted(product, torch.int32, ()) is None
+    assert fitted(Call("aten.sum.default", (Slot((17, 18)),)), torch.int32, (5, 7)) is None
 
 
 def test_index_maps_are_computed_in_bounds_inside_the_program():

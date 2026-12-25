@@ -345,6 +345,18 @@ def resized(call, sizes):
     return replace(call, args=change(call.args), kwargs=change(call.kwargs), source="limit")
 
 
+def fitted(call, dtype, shape):
+    """The same call resized so that its one matrix result holds a tensor of ``shape`` row by row, or None."""
+    def results(call):
+        return [result for result, _ in accept(call, (dtype,), Counter()).get(dtype, ())]
+
+    found, wanted = results(call), (math.prod(shape[:-1]), *shape[-1:])
+    if len(found) != 1 or not len(found[0]) == len(wanted) == 2:
+        return None
+    sized = resized(call, dict(zip(found[0], wanted, strict=True)))
+    return sized if results(sized) == [wanted] and runs(sized, (dtype,)) else None
+
+
 def lengthened(call, length):
     """The same call with another length for the first axis of its first input alone."""
     first, *rest = call.slots()
@@ -595,10 +607,27 @@ class Program(torch.nn.Module):
     def forward(self, *inputs):
         results = self.results(*inputs)
         if self.compute.is_floating_point:
-            limits = torch.iinfo(self.narrow)
-            results = [self.rounding(r).clamp(limits.min, limits.max).to(self.narrow)
-                       if r.dtype.is_floating_point else r for r in results]
+            results = [_saturated(r, self.narrow, self.rounding) if r.dtype.is_floating_point else r for r in results]
         return results[0] if len(results) == 1 else tuple(results)
+
+
+def _saturated(value, narrow, rounding=torch.round):
+    limits = torch.iinfo(narrow)
+    return rounding(value).clamp(limits.min, limits.max).to(narrow)
+
+
+class Chained(torch.nn.Module):
+    """Two programs. The second reads the sums of the first as ``shape``, rescaled and saturated to narrow integers."""
+
+    def __init__(self, first, second, shape, scale):
+        super().__init__()
+        self.first, self.second, self.shape, self.scale = first, second, shape, scale
+        self.reads = sum(slot.role == "data" for slot in first.call.slots())
+
+    def forward(self, *inputs):
+        total, = self.first.results(*inputs[:self.reads])
+        narrow = _saturated(total.float() * self.scale, self.first.narrow)
+        return self.second(narrow.reshape(self.shape), *inputs[self.reads:])
 
 
 def _bound(call):
