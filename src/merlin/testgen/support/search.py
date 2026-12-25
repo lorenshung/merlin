@@ -85,6 +85,7 @@ def classify_region(design, module):
         "relu": any(r.relu for r in regions),
         "inputs": len(block.args),
         "plain": not counts.any() or all(map(_identity, regions)),
+        "hidden": sorted(set(range(len(block.args))) - {int(i) for r in regions for i in np.unique(r.linear.operand)}),
     }
 
 
@@ -269,8 +270,9 @@ def _screen(config, overload):
 def _probe(design, types, item):
     """Try the calls of one overload every way until enough have a mapping or their kind keeps being refused.
 
-    A plain call returns its input unchanged or reads none. Enough means two calls that are not plain and that together
-    show two kinds of computation. The most telling call is tried again with each scalar that rounds.
+    A plain call returns its input unchanged or reads none. Enough means two calls that are not plain, that read every
+    input, and that together show two kinds of computation. The most telling call is tried again with integers that a
+    lowering cannot ignore or swap, and with each scalar that rounds.
     """
     from merlin.testgen.support.registry import accept, rescaled
 
@@ -278,7 +280,7 @@ def _probe(design, types, item):
     narrow, wide, _ = types
     found, reasons, refused, tried = [], Counter(), Counter(), 0
     for call in sorted(calls, key=lambda call: any(slot.role != "data" for slot in call.slots())):
-        told = [(c, _kind(record)) for c, _, record in found if not record.get("plain")]
+        told = [(c, _kind(record)) for c, _, record in found if not (record.get("plain") or record.get("hidden"))]
         if tried == PROBED or told and all(len(set(column)) >= WITNESSES for column in zip(*told, strict=True)):
             break
         tried += bool(found)
@@ -292,7 +294,9 @@ def _probe(design, types, item):
                 refused[compute, roles] += not result.startswith(("eager", "nonfinite", "result_type"))
             else:
                 found.append((call, compute, result))
-    found.sort(key=lambda witness: (witness[2].get("plain", False), witness[2]["small"], -_kind(witness[2])[-1]))
+    found.sort(key=lambda witness: (witness[2].get("plain", False), bool(witness[2].get("hidden")), witness[2]["small"],
+                                    -_kind(witness[2])[-1]))
+    told = _tell_apart(design, types, found[0][0], reasons) if found else []
     for call in rescaled(found[0][0]) if found else ():
         for compute in accept(call, types, Counter()):
             result = attempt(design, call, narrow, compute, (narrow, wide))
@@ -300,7 +304,28 @@ def _probe(design, types, item):
                 reasons[result] += 1
             else:
                 found.append((call, compute, result))
+    found = [*told, *found]
     return [*found, *_float_forms(design, narrow, wide, found)], reasons
+
+
+def _tell_apart(design, types, call, reasons):
+    """The first way of running this call with telling integers in every argument, or else in one argument at a time."""
+    from merlin.testgen.support.registry import accept, resolve, runs, told_apart
+
+    narrow, wide, _ = types
+    names = [argument.name for argument in resolve(call.overload)._schema.arguments]
+    found = []
+    for only in (None, *names):
+        if only and found and found[0][2]["told"] == names:
+            break
+        apart = told_apart(call, lambda c: runs(c, types), only=only)
+        for compute in accept(apart, types, Counter()) if apart is not call else ():
+            result = attempt(design, apart, narrow, compute, (narrow, wide))
+            if not isinstance(result, str):
+                found.append((apart, compute, result | {"told": [only] if only else names}))
+                break
+            reasons[result] += 1
+    return found
 
 
 def _probe_empty(design, types, call):
@@ -429,7 +454,8 @@ def search(design, overloads=None, *, jobs=None, sites=()):
             _merge(outcomes[overload], result)
     for (overload, _), result in zip(retry, isolated(probe, retry, jobs), strict=True):
         _merge(outcomes[overload], ([], Counter({result: 1})) if isinstance(result, str) else result)
-    matched = [(o, found["witnesses"][0][0]) for o, found in outcomes.items() if found["witnesses"]]
+    matched = [(o, next(call for call, _, record in found["witnesses"] if "told" not in record))
+               for o, found in outcomes.items() if found["witnesses"]]
     emptied = isolated(partial(_probe_empty, design, types), [call for _, call in matched], jobs)
     for (overload, _), result in zip(matched, emptied, strict=True):
         outcomes[overload]["witnesses"] += [] if isinstance(result, str) else result
@@ -467,7 +493,7 @@ def fresh_draws(design, outcomes, seed, jobs):
 def _draw(design, seed, item):
     import torch
 
-    from merlin.testgen.support.registry import drawn
+    from merlin.testgen.support.registry import drawn, runs, told_apart
 
     overload, witnesses = item
     empty = [witness for witness in witnesses if "empty" in witness[2]]
@@ -480,6 +506,8 @@ def _draw(design, seed, item):
         for _ in range(DRAWN_TRIES if pool else 0):
             call, compute, _ = rng.choice(pool)
             call = drawn(call, rng, tile_edge(design))
+            if rng.random() < 0.5:
+                call = replace(told_apart(call, lambda c: runs(c, (narrow, wide, torch.float32)), rng), source="draw")
             result = attempt(design, call, narrow, compute, (narrow, wide))
             if not isinstance(result, str):
                 made.append((call, compute, result))

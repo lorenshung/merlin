@@ -271,6 +271,7 @@ def _witness(root, design, item, rounding=None):
         "source": "region" if "terms" in record else "operator_family", "widened": compute == getattr(torch, f"int{wide}"),
         "quantized": compute.is_floating_point, "batched": any(a.ndim > 2 for a in arrays),
         "input_shapes": [list(a.shape) for a in arrays], "device_execution": "unverified",
+        "hidden": record.get("hidden", []),
     }
     return capture_operator(root, design, row, model, tuple(torch.from_numpy(a.copy()) for a in arrays), arrays, index)
 
@@ -313,7 +314,8 @@ def _proves(overload, record):
              tuple(max(-2, min(w, 2)) for w in record.get("weights", ())),
              tuple((scale < 0, abs(scale) > 1) for scale in scales), record.get("relu", False)),
             ("written", *mapped, record["written_as"], rounds), ("overload", overload),
-            *(("past", *mapped, limit) for limit in record["past"]), *([("empty", overload)] if "empty" in record else ())}
+            *(("past", *mapped, limit) for limit in record["past"]), *([("empty", overload)] if "empty" in record else ()),
+            *(("told", overload, name) for name in record.get("told", ()))}
 
 
 def _obligations(design, mapping, raw, bindings):

@@ -8,7 +8,7 @@ torch = pytest.importorskip("torch")
 
 from merlin.testgen.support.registry import (  # noqa: E402
     Call, FloatBoundary, Program, Returned, Slot, candidate_calls, drawn, emptied, join_traced, matrix_calls, probe_shapes,
-    rescaled, resized, screen, workload_calls,
+    rescaled, resized, runs, screen, told_apart, workload_calls,
 )
 from merlin.contracts import load_design  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
@@ -235,3 +235,48 @@ def reserved(size):
 
 def test_a_worker_that_needs_too_much_memory_loses_only_its_item():
     assert isolated(reserved, [64 << 30, 4], 1) == ["worker_lost", 4]
+
+
+def accepts(call):
+    return runs(call, TYPES)
+
+
+@pytest.mark.parametrize("call,changed", [
+    (Call("aten.constant_pad_nd.default", (Slot((4, 5)), (1, 1, 1, 1))), (1, 2, 3, 4)),
+    (Call("aten.diagonal.default", (Slot((4, 5)),)), 1),
+    (Call("aten.sum.dim_IntList", (Slot((4, 5)), None)), (1,)),
+    (Call("aten.roll.default", (Slot((4, 5)), (8, 9), (0, 1))), (8, 9)),
+], ids=["equal-entries", "omitted-default", "no-axis", "already-telling"])
+def test_integers_that_a_lowering_could_ignore_are_changed(call, changed):
+    apart = told_apart(call, accepts)
+    assert apart.args[1] == changed and accepts(apart)
+    assert (apart is call) == (call.args[1:] == ((8, 9), (0, 1)))
+
+
+def test_groups_make_the_axis_that_they_divide_longer():
+    call = Call("aten.conv2d.default", (Slot((2, 17, 7, 7)), Slot((18, 17, 3, 3)), None, (1, 1), (0, 0), (1, 1), 1))
+    source, weight, _, stride, padding, dilation, groups = told_apart(call, accepts).args
+    assert groups == 2 and source.shape[1] == 2 * weight.shape[1]
+    assert all(first != second for first, second in (stride, padding, dilation))
+
+
+def test_a_start_moves_a_smaller_tensor_inside_the_larger_one():
+    call = Call("aten.slice_scatter.default", (Slot((17, 18)), Slot((17, 18)), 0, None, None, 1))
+    target, source, dim, start, *_ = told_apart(call, accepts).args
+    assert start and source.shape[dim] < target.shape[dim]
+
+
+def test_random_axis_lists_have_any_length_and_repeat_with_the_seed():
+    call = Call("aten.sum.dim_IntList", (Slot((4, 5, 6)), (0,), False))
+    drawn_axes = {told_apart(call, accepts, random.Random(seed)).args[1] for seed in range(30)}
+    assert {len(axes) for axes in drawn_axes} == {1, 2, 3}
+    assert told_apart(call, accepts, random.Random(3)) == told_apart(call, accepts, random.Random(3))
+
+
+def test_the_search_keeps_a_call_with_telling_integers_and_names_unread_inputs():
+    design = load_design("examples/designs/gemmini/spec")
+    outcomes = search(design, ["aten.diagonal.default", "aten.view_as.default"], jobs=2)
+    told = [call for call, _, record in outcomes["aten.diagonal.default"]["witnesses"] if "told" in record]
+    assert told and told[0].args[1] != 0
+    assert all(record["hidden"] for *_, record in outcomes["aten.view_as.default"]["witnesses"])
+    assert not any(record["hidden"] for *_, record in outcomes["aten.diagonal.default"]["witnesses"])

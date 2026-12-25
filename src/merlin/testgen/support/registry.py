@@ -253,6 +253,73 @@ def rescaled(call, scalars=ROUNDING):
                            tuple((name, values[name]) for name, _ in call.kwargs), "scalar")
 
 
+def told_apart(call, accepts, rng=None, only=None):
+    """The same call with other integers wherever a lowering could ignore or swap them unnoticed.
+
+    An integer at zero or at its default gets another value, and a list with equal entries gets different ones, as far as
+    ``accepts`` allows. An integer that has to divide an axis, like a number of groups, also makes that axis longer. One
+    that moves a smaller tensor inside a larger one, like a start, also makes an axis shorter.
+    With ``rng`` the values are random, and so are lists of any length. ``only`` changes that argument alone.
+    """
+    arguments = resolve(call.overload)._schema.arguments
+    given = dict(zip((a.name for a in arguments), call.args, strict=False)) | dict(call.kwargs)
+    values = [given.get(a.name, a.default_value) for a in arguments]
+    rank = max((len(slot.shape) for slot in call.slots()), default=1)
+    for i, argument in enumerate(arguments):
+        if only in (None, argument.name):
+            for choice in _telling_values(argument, values[i], rank, rng):
+                trial = _call(call.overload, arguments, [*values[:i], choice, *values[i+1:]])
+                trials = [trial, *(_fitted(trial, choice) if type(choice) is int and choice > 0 else ())]
+                if (found := next(filter(accepts, trials), None)) is not None:
+                    call = replace(found, source="told", seed=call.seed)
+                    values = [*call.args, *(v for _, v in call.kwargs)]
+                    break
+    return call
+
+
+def _telling_values(argument, value, rank, rng):
+    kind, default = str(argument.real_type), _freeze(argument.default_value if argument.has_default_value() else None)
+    if kind.startswith("Optional["):
+        kind = kind[len("Optional["):-1]
+    if kind == "int" and value in (0, None, default):
+        choices = [v for v in (1, 2, -1, 3) if v != value]
+        return rng.sample(choices, len(choices)) if rng else choices
+    if kind != "List[int]":
+        return []
+    count, free = len(value or ()) or argument.N or 1, argument.N in (None, 1)
+    if rng:
+        axes = [rng.sample(range(rank), rng.randint(1, rank)) for _ in range(3 * free)]
+        return [tuple(v) for v in (*axes, *(rng.sample(range(count + 1), count) for _ in range(3)))]
+    if count == 1:
+        return [(v,) for v in (2, 1, 3)] if not value or default in (value, value[0]) else []
+    if value and len(set(value)) == count:
+        return []
+    up = tuple(range(count + 1))
+    return [up[1:], up[1:][::-1], up[:-1], up[:-1][::-1]]
+
+
+def _fitted(call, number):
+    """The call with one axis of one tensor ``number`` times as long, or that much shorter."""
+    shapes = [slot.shape for slot in call.slots()]
+    for change in (lambda size: size * number, lambda size: size - number):
+        for i, shape in enumerate(shapes):
+            for axis, size in enumerate(shape):
+                if change(size) > 0:
+                    fitted = (*shape[:axis], change(size), *shape[axis+1:])
+                    yield _reshaped(call, [*shapes[:i], fitted, *shapes[i+1:]])
+
+
+def _reshaped(call, shapes):
+    shapes = iter(shapes)
+
+    def change(value):
+        if isinstance(value, Slot):
+            return replace(value, shape=next(shapes))
+        return tuple(map(change, value)) if isinstance(value, tuple) else value
+
+    return replace(call, args=change(call.args), kwargs=change(call.kwargs))
+
+
 def resized(call, sizes):
     """The same call with each extent in ``sizes`` replaced everywhere, so that equal axes stay equal."""
     def change(value):
@@ -280,14 +347,8 @@ def emptied(call):
     slots = call.slots()
     yield from (resized(call, {size: 0}) for size in sorted({size for slot in slots for size in slot.shape}))
     for emptied_slot in range(len(slots) if not call.source.startswith("aten.") else 0):
-        shapes = iter([(0, *s.shape[1:]) if i == emptied_slot and s.shape else s.shape for i, s in enumerate(slots)])
-
-        def change(value):
-            if isinstance(value, Slot):
-                return replace(value, shape=next(shapes))
-            return tuple(map(change, value)) if isinstance(value, tuple) else value
-
-        yield replace(call, args=change(call.args), kwargs=change(call.kwargs), source="limit")
+        shapes = [(0, *s.shape[1:]) if i == emptied_slot and s.shape else s.shape for i, s in enumerate(slots)]
+        yield replace(_reshaped(call, shapes), source="limit")
 
 
 def workload_calls(sites):
@@ -349,6 +410,19 @@ def accept(call, dtypes, refusals):
         else:
             accepted[dtype] = signature
     return accepted
+
+
+def runs(call, dtypes):
+    """Whether PyTorch executes the call for one of the types. An abstract kernel accepts shapes that a real one refuses."""
+    for dtype in accept(call, dtypes, Counter()):
+        try:
+            with warnings.catch_warnings(), torch.no_grad():
+                warnings.simplefilter("ignore")
+                call(*(torch.zeros_like(t, device="cpu") for t in _meta(call, dtype)))
+            return True
+        except Exception:
+            continue
+    return False
 
 
 def _meta(call, dtype):
