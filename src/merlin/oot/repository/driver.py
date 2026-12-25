@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from merlin.oot.repository.manifest import DEVICE_IMAGE, PLACED_INPUTS, MANIFEST
 from merlin.runtime.artifact import check_artifact
 
 COMPILE_SCHEMA = "merlin.oot.compile"
+SANDBOX_TRIES = 5  # A hidden file of another process can vanish while bubblewrap covers it.
 
 
 @dataclass(frozen=True)
@@ -136,19 +138,23 @@ def run_command(
 ) -> str:
     """Run a manifest command (with ``env`` added to the environment); return "" on success, else why it failed."""
     values = {"python": sys.executable, "repo": str(repo), **values}
+    deadline = time.monotonic() + timeout_s
     temporary_parent = jail.writable[-1] if jail is not None and jail.writable else None
     try:
         with (_compile_env(repo, values, env, temporary_parent=temporary_parent) as environment,
               _context(argv, repo, values, environment, temporary_parent=temporary_parent) as invocation):
-            command = [*(jail.argv(repo) if jail is not None else []),
-                       *(a.format(**invocation) if "{" in a else a for a in argv)]
-            with subprocess.Popen(command, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  text=True, env=environment, start_new_session=True) as proc:
-                try:
-                    stdout, stderr = proc.communicate(timeout=timeout_s)
-                except BaseException:
-                    _stop_compile(proc)
-                    raise
+            command = [a.format(**invocation) if "{" in a else a for a in argv]
+            for _ in range(SANDBOX_TRIES if jail is not None else 1):
+                jailed = [*(jail.argv(repo) if jail is not None else []), *command]
+                with subprocess.Popen(jailed, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True, env=environment, start_new_session=True) as proc:
+                    try:
+                        stdout, stderr = proc.communicate(timeout=max(0, deadline - time.monotonic()))
+                    except BaseException:
+                        _stop_compile(proc)
+                        raise
+                if not (proc.returncode and stderr.startswith("bwrap: ")):
+                    break
     except subprocess.TimeoutExpired:
         return f"timed out after {timeout_s:.0f}s"
     except (OSError, ValueError) as exc:
