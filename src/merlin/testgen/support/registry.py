@@ -36,6 +36,7 @@ class Slot:
 
     shape: tuple[int, ...]
     role: str = "data"
+    wide: bool = False  # In a program with two input types, this input has the wider one.
 
 
 @dataclass(frozen=True)
@@ -50,7 +51,7 @@ class Call:
     def __str__(self):
         def show(value):
             if isinstance(value, Slot):
-                return f"{value.role}{list(value.shape)}"
+                return f"{'wide ' * value.wide}{value.role}{list(value.shape)}"
             return f"[{', '.join(map(show, value))}]" if isinstance(value, tuple) else str(value)
 
         return f"{self.overload}({', '.join([*map(show, self.args), *(f'{k}={show(v)}' for k, v in self.kwargs)])})"
@@ -240,6 +241,13 @@ def variants(call, result_dtypes):
                 yield _call(call.overload, arguments, [*values[:i], replace(values[i], role=role), *values[i+1:]])
 
 
+def paired(call):
+    """The same call with one of its first two inputs in the wider type, when it has two."""
+    data = [i for i, slot in enumerate(call.slots()) if slot.role == "data"]
+    for wide in data[:2] if len(data) > 1 else ():
+        yield replace(_with_slots(call, [replace(s, wide=i == wide) for i, s in enumerate(call.slots())]), source="pair")
+
+
 def rescaled(call, scalars=ROUNDING):
     """The same call with one number argument replaced by each scalar."""
     arguments = resolve(call.overload)._schema.arguments
@@ -310,11 +318,15 @@ def _fitted(call, number):
 
 
 def _reshaped(call, shapes):
-    shapes = iter(shapes)
+    return _with_slots(call, [replace(slot, shape=shape) for slot, shape in zip(call.slots(), shapes, strict=True)])
+
+
+def _with_slots(call, slots):
+    slots = iter(slots)
 
     def change(value):
         if isinstance(value, Slot):
-            return replace(value, shape=next(shapes))
+            return next(slots)
         return tuple(map(change, value)) if isinstance(value, tuple) else value
 
     return replace(call, args=change(call.args), kwargs=change(call.kwargs))
@@ -537,7 +549,7 @@ class Program(torch.nn.Module):
     def __init__(self, call, narrow, compute, rounding=torch.round):
         super().__init__()
         self.call, self.narrow, self.compute, self.rounding = call, narrow, compute, rounding
-        self.bound = min((n for s in call.slots() if s.role == "data" for n in s.shape if n > 1), default=1)
+        self.bound = _bound(call)
 
     def results(self, *inputs):
         """What the call itself returns, before any readout."""
@@ -554,6 +566,11 @@ class Program(torch.nn.Module):
         return results[0] if len(results) == 1 else tuple(results)
 
 
+def _bound(call):
+    """An index below this is legal on every axis longer than one."""
+    return min((n for s in call.slots() if s.role == "data" for n in s.shape if n > 1), default=1)
+
+
 def _constant(slot, bound):
     """Computed in the program, because a stored tensor would import as one more input."""
     count = math.prod(slot.shape)
@@ -566,6 +583,20 @@ class Returned(Program):
 
     def forward(self, *inputs):
         results = self.results(*inputs)
+        return results[0] if len(results) == 1 else tuple(results)
+
+
+class Paired(torch.nn.Module):
+    """One call on inputs of two types, with the results that PyTorch returns."""
+
+    def __init__(self, call):
+        super().__init__()
+        self.call, self.bound = call, _bound(call)
+
+    def forward(self, *inputs):
+        inputs = iter(inputs)
+        results = tensors_of(self.call(*[next(inputs) if s.role == "data" else _constant(s, self.bound)
+                                         for s in self.call.slots()]))
         return results[0] if len(results) == 1 else tuple(results)
 
 

@@ -7,13 +7,13 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from merlin.testgen.support.registry import (  # noqa: E402
-    Call, FloatBoundary, Program, Returned, Slot, candidate_calls, drawn, emptied, join_traced, matrix_calls, probe_shapes,
-    rescaled, resized, runs, screen, told_apart, workload_calls,
+    Call, FloatBoundary, Program, Returned, Slot, candidate_calls, drawn, emptied, join_traced, matrix_calls, paired,
+    probe_shapes, rescaled, resized, runs, screen, told_apart, workload_calls,
 )
 from merlin.contracts import load_design  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
-    _limit_calls, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, search,
-    tile_edge,
+    _limit_calls, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
+    search, tile_edge,
 )
 
 TYPES = (torch.int8, torch.int32, torch.float32)
@@ -280,3 +280,24 @@ def test_the_search_keeps_a_call_with_telling_integers_and_names_unread_inputs()
     assert told and told[0].args[1] != 0
     assert all(record["hidden"] for *_, record in outcomes["aten.view_as.default"]["witnesses"])
     assert not any(record["hidden"] for *_, record in outcomes["aten.diagonal.default"]["witnesses"])
+
+
+def test_a_pair_program_reads_two_types_and_returns_what_pytorch_does():
+    design = load_design("examples/designs/gemmini/spec")
+    call = Call("aten.add.Tensor", (Slot((4, 5)), Slot((4, 5))), (("alpha", 1),))
+    first, second = paired(call)
+    assert [slot.wide for slot in first.slots()] == [True, False] and [slot.wide for slot in second.slots()] == [False, True]
+    model, arrays = program(second, torch.int8, torch.int32, "pair")
+    assert [str(a.dtype) for a in arrays] == ["int8", "int32"]
+    assert exact(eager(model, [torch.from_numpy(a) for a in arrays])[0], [arrays[0].astype(np.int32) + arrays[1]])
+    record = attempt(design, second, torch.int8, torch.int32, (torch.int8, torch.int32), form="pair")
+    assert record["written_as"].endswith("int8 int32 -> int32")
+    assert not list(paired(Call("aten.neg.default", (Slot((4, 5)),))))
+
+
+def test_the_search_and_the_draw_keep_two_type_calls():
+    design = load_design("examples/designs/gemmini/spec")
+    outcomes = search(design, ["aten.cat.default"], jobs=1)
+    assert "pair" in {record["form"] for *_, record in outcomes["aten.cat.default"]["witnesses"]}
+    forms = {record["form"] for seed in range(4) for *_, record in fresh_draws(design, outcomes, seed, 1)}
+    assert forms == {"raw", "pair"}

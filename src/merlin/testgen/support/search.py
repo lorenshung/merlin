@@ -46,13 +46,13 @@ def tile_edge(design):
     return max(m["row_elements"] for m in design.software["memories"].values())
 
 
-def inputs(call, bits):
-    """Full-range values that differ between slots, or the smallest value everywhere."""
+def inputs(call, bits, wide=None):
+    """Full-range values that differ between slots, or the smallest value everywhere. A wide slot has ``wide`` bits."""
     rng = np.random.default_rng(call.seed)
-    limit = 1 << (bits - 1)
+    slots = [(s.shape, wide if s.wide else bits) for s in call.slots() if s.role == "data"]
     if call.lowest:
-        return [np.full(s.shape, -limit, f"int{bits}") for s in call.slots() if s.role == "data"]
-    return [rng.integers(-limit, limit, size=s.shape, dtype=f"int{bits}") for s in call.slots() if s.role == "data"]
+        return [np.full(shape, -1 << (width - 1), f"int{width}") for shape, width in slots]
+    return [rng.integers(-1 << (width - 1), 1 << (width - 1), size=shape, dtype=f"int{width}") for shape, width in slots]
 
 
 def float_inputs(call, step):
@@ -152,15 +152,18 @@ def _classify(design, module, sites, overload):
 
 
 def program(call, narrow, compute, form="raw"):
-    """The program that makes this call in one of three forms, and its inputs.
+    """The program that makes this call in one of four forms, and its inputs.
 
     ``raw`` reads narrow integers and returns integers, ``returned`` reads ``compute`` integers and returns what
-    PyTorch does, and ``boundary`` reads and returns floats that stand for narrow integers.
+    PyTorch does, and ``boundary`` reads and returns floats that stand for narrow integers. ``pair`` reads ``compute``
+    integers in the wide slots and narrow ones in the others, and returns what PyTorch does.
     """
     import torch
 
-    from merlin.testgen.support.registry import FloatBoundary, Program, Returned
+    from merlin.testgen.support.registry import FloatBoundary, Paired, Program, Returned
 
+    if form == "pair":
+        return Paired(call), inputs(call, torch.iinfo(narrow).bits, torch.iinfo(compute).bits)
     if form == "boundary":
         model = FloatBoundary(call, narrow)
         return model, float_inputs(call, model.step)
@@ -272,9 +275,9 @@ def _probe(design, types, item):
 
     A plain call returns its input unchanged or reads none. Enough means two calls that are not plain, that read every
     input, and that together show two kinds of computation. The most telling call is tried again with integers that a
-    lowering cannot ignore or swap, and with each scalar that rounds.
+    lowering cannot ignore or swap, with inputs of two types, and with each scalar that rounds.
     """
-    from merlin.testgen.support.registry import accept, rescaled
+    from merlin.testgen.support.registry import accept, paired, rescaled
 
     _, calls = item
     narrow, wide, _ = types
@@ -304,7 +307,14 @@ def _probe(design, types, item):
                 reasons[result] += 1
             else:
                 found.append((call, compute, result))
-    found = [*told, *found]
+    pairs = []
+    for call in paired(found[0][0]) if found else ():
+        result = attempt(design, call, narrow, wide, (narrow, wide), form="pair")
+        if isinstance(result, str):
+            reasons[result] += 1
+        else:
+            pairs.append((call, wide, result))
+    found = [*told, *found, *pairs]
     return [*found, *_float_forms(design, narrow, wide, found)], reasons
 
 
@@ -497,18 +507,18 @@ def _draw(design, seed, item):
 
     overload, witnesses = item
     empty = [witness for witness in witnesses if "empty" in witness[2]]
-    full = [witness for witness in witnesses if witness[2]["form"] == "raw" and "empty" not in witness[2]]
+    full = [witness for witness in witnesses if witness[2]["form"] in ("raw", "pair") and "empty" not in witness[2]]
     full = [witness for witness in full if not witness[2]["small"]] or full
     rng, found = random.Random(f"{seed}/{overload}"), []
     narrow, wide = (getattr(torch, f"int{b}") for b in probe_types(design))
     for pool, wanted in ((full, DRAWN), (empty, 1)):
         made = []
         for _ in range(DRAWN_TRIES if pool else 0):
-            call, compute, _ = rng.choice(pool)
+            call, compute, record = rng.choice(pool)
             call = drawn(call, rng, tile_edge(design))
             if rng.random() < 0.5:
                 call = replace(told_apart(call, lambda c: runs(c, (narrow, wide, torch.float32)), rng), source="draw")
-            result = attempt(design, call, narrow, compute, (narrow, wide))
+            result = attempt(design, call, narrow, compute, (narrow, wide), form=record["form"])
             if not isinstance(result, str):
                 made.append((call, compute, result))
             if len(made) == wanted:
