@@ -40,7 +40,15 @@ The repository holds no finished Gemmini compiler. An agent writes one from an e
    merlin oot export "$WORK/run" "$WORK/compiler"
    ```
 
-The [grader guide](compiler/grader/README.md) explains each tier.
+5. Check every core ATen operation. The compiler runs its operations on Gemmini, and Merlin compiles the others for the CPU. Add `--device FILE` to choose which operations belong to Gemmini.
+
+   ```sh
+   merlin design core --overload aten._fft_c2r.default --out "$WORK/core"
+   merlin oot check-operators "$WORK/compiler" --design examples/designs/gemmini --derived "$WORK/derived" \
+     --core "$WORK/core" --out "$WORK/check"
+   ```
+
+The [grader guide](compiler/grader/README.md) explains each tier. [Test generation](../../../../src/merlin/testgen/README.md) explains the operator check.
 
 ## Prepare a compiler study
 
