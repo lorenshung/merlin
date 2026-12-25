@@ -542,11 +542,11 @@ def require_device_work(outcome) -> None:
 
 def _limit_host_work(outcome, phase, limits, engine, tools, timeout, isa) -> None:
     results = ir.entry_function(phase.module).function_type.outputs.data
-    elements = sum(math.prod(kind.get_shape()) for kind in results)
-    width = max(np.dtype(reference.storage_dtype(str(kind.element_type))).itemsize for kind in results)
+    sizes = [math.prod(kind.get_shape()) for kind in results]
+    widths = [np.dtype(reference.storage_dtype(str(kind.element_type))).itemsize for kind in results]
     try:
         problem = host_work.problem(host_work.measure(engine, tools, Path(outcome.elf), timeout=timeout, isa=isa),
-                                    limits, elements, width)
+                                    limits, sum(sizes), sum(map(math.prod, zip(sizes, widths, strict=True))))
     except NotMeasured as error:
         outcome.passed, outcome.detail = None, f"correct, but the host work was {error}"
         return

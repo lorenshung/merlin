@@ -52,7 +52,7 @@ def test_floating_point_is_counted_apart():
 def test_addresses_counters_and_command_operands_are_free():
     assert work(
         ("addi    a0, a0, 64", "x10 0x1"), ("c.slli  a0, 3", "x10 0x1"), load("a5", TABLE),
-        ("c.or    a5, a0", "x15 0x1"), ("custom3 a5, a0", ""),
+        ("c.or    a5, a0", "x15 0x1"), ("custom3 a5, a0", ""), ("csrw    mscratch, a5", "c832_mscratch 0x1"),
     ) == HostWork()
 
 
@@ -91,6 +91,10 @@ def test_the_global_pointer_does_not_make_writable_memory_constant():
 def test_an_uncountable_program_is_refused():
     with pytest.raises(ValueError, match="vector instruction vle8.v"):
         work(("vle8.v  v0, (a0)", "x1 0x1"))
+    with pytest.raises(ValueError, match="moved by amoadd.w"):
+        work(("amoadd.w a5, zero, (a0)", f"x15 0x1 mem {INPUT:#018x}"))
+    with pytest.raises(ValueError, match="moved by csrw"):
+        work(load("a5", INPUT), ("csrw    mscratch, a5", "c832_mscratch 0x1"))
     with pytest.raises(ValueError, match="did not return"):
         count(log(load("a5", INPUT))[:-1], ENTRY, [], [])
 
@@ -102,7 +106,7 @@ def test_an_uncountable_program_is_refused():
     (HostWork(0, 0, 33), "0.52 bytes of data"),
 ])
 def test_each_limit_applies_per_output_element(measured, message):
-    found = problem(measured, Limits(), elements=16, element_bytes=4)
+    found = problem(measured, Limits(), elements=16, output_bytes=64)
     assert found is None if message is None else message in found
 
 
@@ -126,6 +130,21 @@ def test_grading_fails_a_correct_program_above_a_limit(measured, passes, monkeyp
     grading._limit_host_work(outcome, SimpleNamespace(module=module), Limits(), None, None, 1, None)
     assert outcome.passed is passes
     assert ("the host does the work" in outcome.detail) is not passes
+
+
+def test_a_small_wide_result_does_not_raise_the_byte_limit(monkeypatch):
+    module = ir.parse("""func.func @forward(%x: tensor<64xi8>, %n: tensor<1xi64>) -> (tensor<64xi8>, tensor<1xi64>) {
+      func.return %x, %n : tensor<64xi8>, tensor<1xi64>
+    }""")
+    outcome = SimpleNamespace(passed=True, detail="exact", elf="forward.elf")
+    monkeypatch.setattr(host_work, "measure", lambda *_, **__: HostWork(0, 0, 37))
+    grading._limit_host_work(outcome, SimpleNamespace(module=module), Limits(), None, None, 1, None)
+    assert "0.51 bytes of data" in outcome.detail
+
+
+def test_a_program_without_output_elements_may_do_no_host_work():
+    assert problem(HostWork(), Limits(), 0, 0) is None
+    assert "host arithmetic" in problem(HostWork(1, 0, 0), Limits(), 0, 0)
 
 
 def test_the_task_states_the_limits_that_the_design_sets():
