@@ -15,7 +15,15 @@ def _names(module, count):
             for i, attrs in enumerate(declared)]
 
 
-def _invalid(tool, path):
+def mlir_verifier():
+    """``mlir-opt``, or None on a host without it."""
+    try:
+        return resolve("mlir-opt")
+    except ToolNotFound:
+        return None
+
+
+def refused_by_mlir(tool, path):
     """What MLIR's verifier refuses in this file, or None. xDSL's verifier accepts more."""
     checked = run([tool.path, "--allow-unregistered-dialect", path, "-o", "/dev/null"], check=False, timeout=60)
     return f"invalid MLIR: {checked.output.strip().splitlines()[0]}" if checked.returncode else None
@@ -52,16 +60,13 @@ def write_programs(root, cases):
             outputs = [tensors[f"out{i}"] for i in range(row["outputs"])]
         entry = write_program(out / name, mlir_text=text, arguments=arguments, outputs=outputs)
         programs[name] = {"name": name, "dir": name, "census": census(module), **entry}
-    try:
-        verifier = resolve("mlir-opt")
-    except ToolNotFound:
-        verifier = None
+    verifier = mlir_verifier()
     if not programs:
         return verifier is not None
     publish()
     bundle = open_bundle(out)
     for program in bundle.programs:
-        refusal = verifier and _invalid(verifier, root / stored[program.name]["directory"] / "program.mlir")
+        refusal = verifier and refused_by_mlir(verifier, root / stored[program.name]["directory"] / "program.mlir")
         try:
             prepare_program(program, bundle.format)
         except FrontendRefusal as error:
