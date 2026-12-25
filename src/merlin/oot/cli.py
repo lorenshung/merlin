@@ -712,9 +712,10 @@ def _qualify(args) -> int:
 def _check_operators(args) -> int:
     from merlin.oot.grading import operators
 
-    result = operators.check_operators(args.repo.resolve(), args.derived, args.core, args.out, design=args.design,
-                                       sims=args.sims, unpinned=args.unpinned, sandbox=args.sandbox, jobs=args.jobs,
-                                       timeout_s=args.timeout)
+    device = args.device and args.device.read_text().split()
+    result = operators.check_operators(args.repo.resolve(), args.derived, args.core, args.out, device=device,
+                                       design=args.design, sims=args.sims, unpinned=args.unpinned, sandbox=args.sandbox,
+                                       jobs=args.jobs, timeout_s=args.timeout)
     print(operators.table(result))
     return 0 if result["passed"] else 1
 
@@ -1322,10 +1323,12 @@ def register(commands) -> None:
                     "records only, and no phase keeps capture.bin once its ELF holds the bytes)")  # fmt: skip
     qu.set_defaults(func=_qualify)
     ops = commands.add_parser("check-operators", help="check every core ATen operation: on the device by a compiler for "
-                              "those that its derived suite covers, else on the CPU by Merlin")  # fmt: skip
+                              "those that belong to it, else on the CPU by Merlin")  # fmt: skip
     ops.add_argument("repo", type=Path, help="the compiler repository")
     ops.add_argument("--derived", type=Path, required=True, help="output of `merlin design support`")
     ops.add_argument("--core", type=Path, required=True, help="output of `merlin design core`")
+    ops.add_argument("--device", type=Path, metavar="FILE", help="the overloads that belong to the device, separated by "
+                     "whitespace (default: those that the derived suite covers)")  # fmt: skip
     ops.add_argument("--out", type=Path, required=True, help="empty directory for the programs and operators.json")
     ops.add_argument("--design", type=Path, required=True, help="the target's design")
     ops.add_argument("--sims", type=Path, help="a sims/ directory to choose from instead of the design's")

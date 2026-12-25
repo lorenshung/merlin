@@ -1,8 +1,8 @@
 """Check every core ATen operation: some on the device by a generated compiler, the others on the CPU by Merlin.
 
-The derived suite of ``merlin design support`` decides which side an operation belongs to. One that the suite covers is
-the device's, and passes when all its derived programs do. Merlin compiles each other one from the core suite of
-``merlin design core``, and the program runs without the accelerator.
+The caller lists the operations that belong to the device. Without a list, they are the ones that the derived suite of
+``merlin design support`` covers. A device operation passes when all its derived programs do. Merlin compiles each other
+one from the core suite of ``merlin design core``, and the program runs without the accelerator.
 """
 
 from __future__ import annotations
@@ -23,16 +23,23 @@ from merlin.verification.numerical import load_program
 ABSOLUTE, RELATIVE = 1e-5, 1e-4  # Of a CPU float. PyTorch and the C library round elementary functions differently.
 
 
-def check_operators(repo, derived, core, out, *, design=None, sims=None, unpinned=False, sandbox=False, jobs=None,
-                    timeout_s=600.0) -> dict:
-    """One row for each operation of the ``core`` suite, and for each side a program whose corrupted reference must fail."""
+def check_operators(repo, derived, core, out, *, device=None, design=None, sims=None, unpinned=False, sandbox=False,
+                    jobs=None, timeout_s=600.0) -> dict:
+    """One row for each operation of the ``core`` suite, and for each side a program whose corrupted reference must fail.
+
+    ``device`` names the operations of the device, by default those that the derived suite covers."""
     derived, core, out = (Path(path).resolve() for path in (derived, core, out))
     if out.exists() and any(out.iterdir()):
         raise FileExistsError(f"the operator check needs an empty output directory: {out}")
     operators = json.loads((core / "core.json").read_text())["operators"]
     if not operators:
         raise ValueError(f"{core}: the core suite names no operation")
-    covered = _derived_programs(derived, {row["overload"] for row in operators})
+    overloads = {row["overload"] for row in operators}
+    if unknown := sorted(set(device or ()) - overloads):
+        raise ValueError("not an operation of the core suite: " + ", ".join(unknown))
+    covered = _derived_programs(derived, overloads)
+    if device is not None:
+        covered = {name: covered.get(name, [(None, "the derived suite does not cover it")]) for name in device}
     options = {"design": design, "sims": sims, "unpinned": unpinned, "timeout_s": timeout_s}
     jobs = jobs or cpu_pool.capacity()
 

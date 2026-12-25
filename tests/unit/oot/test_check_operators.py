@@ -50,7 +50,7 @@ def _suites(root, cases, core):
 @pytest.fixture
 def check(tmp_path, monkeypatch):
     """Run the check with a compiler and a simulator that return ``wrong`` where it names a program."""
-    def run(cases, core, wrong=(), blind=()):
+    def run(cases, core, wrong=(), blind=(), device=None):
         derived, suite = _suites(tmp_path, cases, core)
         kept = {name: value[0] if isinstance(value, tuple) else value for name, value in core.items()}
 
@@ -71,7 +71,7 @@ def check(tmp_path, monkeypatch):
 
         monkeypatch.setattr(operators, "qualify_phase", qualify)
         monkeypatch.setattr(operators, "run_host_session", host)
-        return operators.check_operators(tmp_path / "compiler", derived, suite, tmp_path / "out", jobs=2)
+        return operators.check_operators(tmp_path / "compiler", derived, suite, tmp_path / "out", device=device, jobs=2)
 
     return run
 
@@ -86,6 +86,20 @@ def test_the_derived_suite_decides_the_side_and_every_operation_has_a_row(check,
     assert result["passed"] and all(control["passed"] for control in result["controls"]) and len(result["controls"]) == 2
     assert json.loads((tmp_path / "out/operators.json").read_text()) == result
     assert operators.table(result).endswith("device: 1 of 1\ncpu: 1 of 1\ntotal: 2 of 2 operations pass")
+
+
+def test_a_list_decides_the_side_instead_of_the_derived_suite(check):
+    core = {DEVICE: VALUE, "aten.a_cpu.default": VALUE, "aten.uncovered.default": VALUE}
+    result = check({"case_0": None}, core, wrong={"case_0"}, device=["aten.uncovered.default"])
+    assert [(row["operation"], row["side"], row["failed"]) for row in result["rows"]] == [
+        (DEVICE, "cpu", []), ("aten.a_cpu.default", "cpu", []),
+        ("aten.uncovered.default", "device", ["not in the bundle: the derived suite does not cover it"])]
+    assert (result["passing"], result["passed"]) == (2, False)
+
+
+def test_a_list_with_an_operation_that_is_not_in_the_core_suite_is_refused(check):
+    with raises(ValueError, contains="not an operation of the core suite: aten.typo.default"):
+        check({}, {DEVICE: VALUE}, device=[DEVICE, "aten.typo.default"])
 
 
 def test_one_wrong_or_refused_derived_program_fails_its_operation(check):
@@ -138,10 +152,13 @@ def test_the_output_directory_must_be_empty(tmp_path):
 
 
 @pytest.mark.parametrize("passed", [True, False])
-def test_the_command_exits_with_the_verdict(monkeypatch, capsys, passed):
+def test_the_command_reads_the_device_list_and_exits_with_the_verdict(monkeypatch, capsys, tmp_path, passed):
     row = {"operation": "aten.x.default", "side": "cpu", "programs": 1, "failed": [] if passed else ["why"]}
     result = {"passed": passed, "operations": 1, "passing": int(passed), "rows": [row], "controls": []}
-    monkeypatch.setattr(operators, "check_operators", lambda *paths, **options: result)
+    given = []
+    monkeypatch.setattr(operators, "check_operators", lambda *paths, **options: given.append(options["device"]) or result)
+    (tmp_path / "device").write_text("aten.x.default\naten.y.default\n")
     args = ["check-operators", "repo", "--derived", "d", "--core", "c", "--out", "o", "--design", "g"]
-    assert cli.main(args) == (0 if passed else 1)
+    assert cli.main(args) == cli.main([*args, "--device", str(tmp_path / "device")]) == (0 if passed else 1)
+    assert given == [None, ["aten.x.default", "aten.y.default"]]
     assert f"total: {int(passed)} of 1" in capsys.readouterr().out
