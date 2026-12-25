@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from xdsl.dialects.builtin import TensorType, i8, i32
 
+from merlin.compiler.interface.regions import RegionRefused, decode, matches
 from merlin.contracts import load_design
 from merlin.testgen.support.region_rows import _sum_wraps, region_obligations
 from merlin.testgen.support.search import isolated, search
@@ -46,11 +47,26 @@ def test_every_declared_bound_has_a_legal_and_an_illegal_program():
     weighted = forms(GEMMINI, "weighted")
     assert {exit for _, exit, _ in weighted} == {"raw", "scaled"}
     assert {"tile", "tail"} <= {geometry for *_, geometry in weighted}
-    assert weighted["weight.least", "raw", "tail"] and not weighted["weight.below", "raw", "tail"]
-    assert weighted["weight.greatest", "raw", "tail"] and not weighted["weight.above", "raw", "tail"]
+    assert weighted["weight.least.i8", "raw", "tail"] and not weighted["weight.below.i8", "raw", "tail"]
+    assert weighted["weight.greatest.i8", "raw", "tail"] and not weighted["weight.above.i8", "raw", "tail"]
     assert not weighted["input.i16", "raw", "tail"]
+    wide = forms(GEMMINI, "weighted_wide")
+    assert {exit for _, exit, _ in wide} == {"raw", "rectified"}
+    assert wide["weight.least.i32", "raw", "tail"] and not wide["weight.below.i32", "raw", "tail"]
     transfer = forms(GEMMINI, "transfer")
     assert transfer["constant", "copy", "tile"] and not transfer["terms.above", "copy", "tail"]
+
+
+@pytest.mark.parametrize("name", GEMMINI.software["region_mappings"])
+def test_the_decoder_agrees_with_every_program_of_a_row(name):
+    for item in region_obligations(GEMMINI, name):
+        types = list(item.block.arg_types)
+        try:
+            decoded = decode(GEMMINI, item.block)
+        except RegionRefused:
+            assert not item.expect_match, item
+            continue
+        assert (decoded[0].exit == item.exit and name in matches(GEMMINI, decoded, types)) == item.expect_match, item
 
 
 def test_a_tighter_row_moves_its_own_illegal_programs():

@@ -29,7 +29,7 @@ from merlin.compiler.interface import InterfaceError
 from merlin.compiler.interface.structured import _tensor_map
 from merlin.compiler.lower.quant.anchored import Scalar
 from merlin.contracts.numerics.arithmetic import evaluate_scalar, signed_bounds
-from merlin.contracts.numerics.readout import SCALED
+from merlin.contracts.numerics.readout import RECTIFIED, SCALED, UNSCALED
 from merlin.contracts.numerics.regions import OPAQUE
 from merlin.verification import reference
 
@@ -321,6 +321,13 @@ def _is_clamp(step):
         return False
     return (condition.op.predicate.value.data in _ORDERED.get(condition.op.name, ())
             and {id(arg) for arg in condition.args} == {id(arg) for arg in chosen})
+
+
+def _breaks_at_zero(step):
+    """Whether a step is the larger or the smaller of the sum itself and zero."""
+    sides = step.args[-2:]
+    clamp = step.op.name in ("arith.maxsi", "arith.minsi") or step.op.name == "arith.select" and _is_clamp(step)
+    return clamp and all(side is None or isinstance(side, np.ndarray) and not side.any() for side in sides)
 
 
 def _is_monotone(value, ends):
@@ -668,6 +675,8 @@ class _Decoder:
             sums = np.arange(low, high + 1)
         elif value.tail is None:
             sums = np.array([low, high])
+        elif _breaks_at_zero(shared.tail):
+            sums = np.unique(np.clip([low, -1, 0, 1, high], low, high))
         elif _is_monotone(shared, unit * np.array([low, high])):
             sums = _run_ends(result, low, high)
         else:
@@ -694,12 +703,12 @@ class _Decoder:
             bits = _bits(self.design, readout["output"])
             widened = (not readout["steps"] and isinstance(element, IntegerType) and element.width.data > bits
                        and not value.wraps and self.fits(value, IntegerType(bits)))
-            if not (element == IntegerType(bits) or widened) or readout["steps"] not in ([], SCALED):
+            if not (element == IntegerType(bits) or widened) or readout["steps"] not in (*UNSCALED, SCALED):
                 continue
             row, operand, column, weight = value.terms
             constant = _integers(value.constant)
-            if not readout["steps"]:
-                if value.tail is None:
+            if readout["steps"] in UNSCALED:
+                if self.reads(value, cases, readout["steps"]):
                     linear = Linear(constant.size, row, operand, column, weight, constant)
                     return Region(linear, result, name, None, False)
             else:
@@ -715,6 +724,13 @@ class _Decoder:
                     return Region(linear, result, name, scale, relu)
             code = "tail_mismatch"
         raise RegionRefused(code, getattr(value.tail, "op", None), element)
+
+    def reads(self, value, cases, steps):
+        """Whether an exit without a scale returns this value."""
+        if steps == RECTIFIED:
+            return cases is not None and not value.shift and all(
+                np.array_equal(np.maximum(case.unit * case.sums, 0), case.values) for case in cases)
+        return value.tail is None
 
     def copies(self, value, element):
         """Whether every row is one unchanged input element, or a constant of the result's own type."""
@@ -783,7 +799,7 @@ def emit(design, result_shape, taps, accesses, input_types, *, constant=0, exit=
     """Build a body from affine accesses.
 
     A copy overlays its accesses in order on ``constant``. Any other exit adds them to ``constant`` over every tap and
-    applies the declared readout. A copy without inputs is a byte tensor. ``widened`` returns the sums as i64.
+    applies the declared readout. A copy without inputs is a byte tensor. ``widened`` returns raw sums as i64.
     """
     copied = exit == COPY
     if copied:
@@ -823,10 +839,12 @@ def emit(design, result_shape, taps, accesses, input_types, *, constant=0, exit=
     result = outer.emit(
         GenericOp, window, [result], Body(body), [AffineMapAttr(AffineMap(len(dims), 0, tuple(m))) for m in maps],
         [IteratorTypeAttr.parallel()] * len(result_shape) + [IteratorTypeAttr.reduction()] * len(taps), [result.type])
+    identity = AffineMap.identity(len(result_shape))
     if scale is not None:
         result = _scaled(block, result, scale, _bits(design, readout["output"]), relu)
+    elif not copied and readout["steps"] == RECTIFIED:
+        result = _tensor_map(block, [result], element, _rectified, input_maps=[identity])
     if widened:
-        identity = AffineMap.identity(len(result_shape))
         result = _tensor_map(block, [result], i64, _extend, input_maps=[identity])
     block.add_op(func.ReturnOp(result))
     return block
@@ -834,6 +852,11 @@ def emit(design, result_shape, taps, accesses, input_types, *, constant=0, exit=
 
 def _extend(body):
     body.add_op(YieldOp(Scalar(body).emit(arith.ExtSIOp, body.args[0], i64)))
+
+
+def _rectified(body):
+    b, value = Scalar(body), body.args[0]
+    body.add_op(YieldOp(b.emit(arith.MaxSIOp, value, b.constant(0, value.type))))
 
 
 def _read(b, source, access, dims, index):
@@ -897,9 +920,10 @@ def draw(design, name, exit, rng, max_dim):
             element = shared if copied else IntegerType(_bits(design, rng.choice(row["inputs"])))
             types.append(TensorType(element, extents))
         options = {"constant": rng.choice((0, rng.randint(-128, 127))), "exit": exit}
-        if not copied and design.numerics["readouts"][exit]["steps"]:
+        steps = None if copied else design.numerics["readouts"][exit]["steps"]
+        if steps == SCALED:
             options |= _drawn_readout(design, name, exit, rng, shape, taps, accesses, types)
-        elif not copied:
+        elif steps == []:
             options["widened"] = rng.random() < 1 / 4
         block = _drawn_fill(rng, shape, shared) if filled else emit(design, shape, taps, accesses, types, **options)
         try:

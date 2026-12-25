@@ -17,7 +17,7 @@
       {"name": "regions", "gate_group": "coverage", "cwd": "grader", "timeout_s": 1800,
        "argv": ["{python}", "-m", "merlin.oot", "run", "--verdict", "--fidelity", "functional", "--count", "30", "--families", "dispatch_region", "--max-dim", "40", "--timeout", "240", "--sandbox"]},
       {"name": "regions-offload", "gate_group": "coverage", "cwd": "grader", "timeout_s": 1800,
-       "argv": ["{python}", "-m", "merlin.oot", "offload", "--verdict", "--count", "15", "--families", "dispatch_region", "--max-dim", "40", "--timeout", "240", "--sandbox"]},
+       "argv": ["{python}", "-m", "merlin.oot", "offload", "--verdict", "--count", "21", "--families", "dispatch_region", "--max-dim", "40", "--timeout", "240", "--sandbox"]},
       {"name": "operators", "cwd": "grader", "timeout_s": 1800, "gate_group": "coverage",
        "argv": ["{python}", "-m", "merlin.oot", "qualify", "--verdict", "--whole-phase", "--fidelity", "functional", "--bundle-env", "MERLIN_OPERATOR_PROGRAMS", "--limit-host-work", "--exact-float", "--timeout", "240", "--sandbox"]},
       {"name": "families", "gate_group": "coverage", "cwd": "grader", "timeout_s": 1800,
