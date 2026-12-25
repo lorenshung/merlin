@@ -123,7 +123,7 @@ def test_every_derived_obligation_is_satisfied(design, searched):
     assert tails["m_tail"] == (17, 16, 16)
     assert tails["k_tail"] == (16, 18, 16)
     assert tails["n_tail"] == (16, 16, 19)
-    assert set(matmul["unbound_readouts"]) == {"rectified", "requant_half_up", "shift_rne"}
+    assert set(matmul["unbound_readouts"]) == {"rectified", "requant_half_up", "shift_rne", "wrapped"}
     (floor,) = [o for o in matmul["obligations"] if o["form"] == "floor"]
     case = report["cases"][floor["case"]]
     space = json.loads((out / case["directory"] / "placement.json").read_text())

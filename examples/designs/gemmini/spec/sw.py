@@ -82,8 +82,8 @@ class GemminiTarget:
 
     def wide_readouts(self):
         """The exits of sums that may read accumulator values."""
-        return {"raw": self.readouts()["raw"],
-                "rectified": {"control": ["MVOUT", "mvout", "rs2", "source_read_full", 0]}}
+        narrow = {"control": ["MVOUT", "mvout", "rs2", "source_read_full", 0]}
+        return {"raw": self.readouts()["raw"], "wrapped": narrow, "rectified": narrow}
 
     def software(self, parameters):
         cfg = self.cfg

@@ -3,11 +3,13 @@
 import math
 import struct
 
+from .arithmetic import wrap
 from .recipes import ACTIVATION_OBSERVERS, recipe  # Published import path.
 
 SCALED = ["convert_f32_rne", "multiply_f32_rne", "round_even", "saturate"]
+WRAPPED = ["wrap"]
 RECTIFIED = ["rectify"]
-UNSCALED = ([], RECTIFIED)
+UNSCALED = ([], WRAPPED, RECTIFIED)
 
 INTEGER_SHIFTS = (["right_shift_rne", "saturate"], ["right_shift_half_up", "saturate"])
 
@@ -145,7 +147,9 @@ def evaluate(design, name, value, *, scale=None, shift=None):
     if path["steps"] in UNSCALED:
         if scale is not None:
             raise ValueError("this readout has no scale")
-        return max(value, 0) if path["steps"] == RECTIFIED else value
+        if path["steps"] == RECTIFIED:
+            return max(value, 0)
+        return wrap(value, formats[path["output"]]["bits"], True)
 
     def f32(x):
         return struct.unpack("f", struct.pack("f", x))[0]

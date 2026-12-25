@@ -1,3 +1,4 @@
+from copy import deepcopy
 import random
 from math import prod
 
@@ -84,8 +85,8 @@ CASES = {
                      ["5x4xi8", "1x4xi8"], {"constant": 7, "exit": "raw"}, "weighted"),
     "scaled_window": (*WINDOW, {"exit": "scaled", "scale": 0.0725, "relu": True}, "accumulate"),
     "scale_per_output": (*WINDOW, {"exit": "scaled", "scale": np.linspace(0.01, 0.5, 9)}, "accumulate"),
-    "wide_difference": ((5, 4), (), [Access(0, ((1, 0), (0, 1)), (0, 0), 3), Access(1, ((0, 0), (0, 1)), (0, 0), -128)],
-                        ["5x4xi8", "1x4xi32"], {"constant": 7, "exit": "raw"}, "weighted_wide"),
+    "wrapped_difference": ((5, 4), (), [Access(0, ((1, 0), (0, 1)), (0, 0), 3), Access(1, ((0, 0), (0, 1)), (0, 0), -128)],
+                           ["5x4xi8", "1x4xi32"], {"constant": 7, "exit": "wrapped"}, "weighted_wide"),
     "rectified_window": (*WINDOW, {"constant": -5, "exit": "rectified"}, "weighted_wide"),
     "window_to_i64": (*WINDOW, {"exit": "raw", "widened": True}, "accumulate"),
     "fill": ((2, 3), (), [], [], {"constant": -4}, "transfer"),
@@ -141,7 +142,7 @@ def test_a_tensor_reduction_is_a_pure_body():
 
 
 EXITS = [("transfer", "copy"), *((name, exit) for name in ("accumulate", "weighted") for exit in ("raw", "scaled")),
-         *(("weighted_wide", exit) for exit in ("raw", "rectified"))]
+         *(("weighted_wide", exit) for exit in ("raw", "wrapped", "rectified"))]
 
 
 @pytest.mark.parametrize("mapping,exit", EXITS)
@@ -205,8 +206,8 @@ CHANGE_ONE = """%k = arith.constant 5 : {0}
   %t = arith.cmpi eq, %a, %k : {0}
   %r = arith.select %t, %h, %a : {0}"""
 REFUSED = {
-    "wrapping_add": ("may_wrap", "i8", "%r = arith.addi %a, %b : i8", "i8", "i8"),
-    "wrapping_product": ("may_wrap", "i8", "%k = arith.constant 2 : i8\n%r = arith.muli %a, %k : i8", "i8"),
+    "add_that_wraps_in_i16": ("may_wrap", "i16", "%x = arith.extsi %a : i8 to i16\n%k = arith.constant 300 : i16\n"
+                              "%r = arith.muli %x, %k : i16", "i8"),
     "wrap_then_widen": ("may_wrap", "i32", "%s = arith.addi %a, %b : i8\n%r = arith.extsi %s : i8 to i32", "i8", "i8"),
     "product": ("product_of_inputs", "i32", "%x = arith.extsi %a : i8 to i32\n%r = arith.muli %x, %x : i32", "i8"),
     "maximum": ("not_linear", "i8", "%r = arith.maxsi %a, %b : i8", "i8", "i8"),
@@ -214,7 +215,9 @@ REFUSED = {
     "float_plus_zero": ("not_integer", "f32", "%z = arith.constant 0.0 : f32\n%r = arith.addf %a, %z : f32", "f32"),
     "one_value_differs": ("tail_mismatch", "i8", CHANGE_ONE.format("i8", 6), "i8"),
     "one_of_every_i32_differs": ("tail_domain", "i32", CHANGE_ONE.format("i32", 6), "i32"),
-    "unsaturated_narrowing": ("tail_domain", "i8", "%r = arith.trunci %a : i32 to i8", "i32"),
+    "narrowing_to_an_undeclared_format": ("tail_domain", "i16", "%r = arith.trunci %a : i32 to i16", "i32"),
+    "wrap_then_clamp": ("may_wrap", "i8", "%n = arith.trunci %a : i32 to i8\n%z = arith.constant 0 : i8\n"
+                        "%r = arith.maxsi %n, %z : i8", "i32"),
     "clamp_then_wrap": ("tail_domain", "i8", "%z = arith.constant 0 : i32\n%m = arith.maxsi %a, %z : i32\n"
                         "%r = arith.trunci %m : i32 to i8", "i32"),
     "largest_of_an_i32_and_one": ("tail_domain", "i32", "%o = arith.constant 1 : i32\n%r = arith.maxsi %a, %o : i32", "i32"),
@@ -241,6 +244,28 @@ def test_a_body_that_is_not_shown_exact_is_refused(name):
     with pytest.raises(RegionRefused) as refusal:
         decode(GEMMINI, elementwise(result, scalars, *inputs))
     assert refusal.value.code == code
+
+
+WRAPPING = {
+    "add": ("i8", "%r = arith.addi %a, %b : i8", "i8", "i8"),
+    "product": ("i8", "%k = arith.constant 2 : i8\n%r = arith.muli %a, %k : i8", "i8"),
+    "narrowing": ("i8", "%r = arith.trunci %a : i32 to i8", "i32"),
+    "narrowing_of_a_wrapped_sum": ("i8", "%s = arith.addi %a, %b : i32\n%r = arith.trunci %s : i32 to i8", "i32", "i32"),
+}
+
+
+@pytest.mark.parametrize("name", WRAPPING)
+def test_a_sum_that_wraps_in_the_result_type_needs_a_wrapped_exit(name):
+    result, scalars, *inputs = WRAPPING[name]
+    block = elementwise(result, scalars, *inputs)
+    region, = decode(GEMMINI, block)
+    assert region.exit == "wrapped" and matches(GEMMINI, [region], block.arg_types) == ["weighted_wide"]
+    arrays = draws(list(block.arg_types))
+    assert value(region, arrays) == evaluated(block, arrays)[0].ravel().tolist()
+    without = deepcopy(GEMMINI)
+    del without.software["readout_bindings"]["weighted_wide"]["wrapped"]
+    with pytest.raises(RegionRefused):
+        decode(without, block)
 
 
 @pytest.mark.parametrize("text", ["%t = arith.cmpi sgt, %a, %z : i32\n%r = arith.select %t, %a, %z : i32",
@@ -365,6 +390,8 @@ CAPTURES = {
     "i32_negate": (lambda x: -x, ["6x8xi32"], ("weighted_wide", "raw")),
     "i32_difference": (lambda x, y: x - y * 2, ["6x8xi32"] * 2, ("weighted_wide", "raw")),
     "i32_times_a_number": (lambda x: x * 3, ["6x8xi32"], ("weighted_wide", "raw")),
+    "i32_copied_to_i8": (lambda x: x.char(), ["6x8xi32"], ("weighted_wide", "wrapped")),
+    "i32_prefix_sum_in_i8": (lambda x: x.cumsum(0, dtype=x.char().dtype), ["6x8xi32"], ("weighted_wide", "wrapped")),
     "mean_of_an_odd_count": (lambda x: narrowed(x.float().mean(0)), ["7x8xi8"], ("accumulate", "scaled")),
     "mean_of_an_even_count": (lambda x: narrowed(x.float().mean(0)), ["6x8xi8"], ("accumulate", "scaled")),
     "mean_past_the_enumerated_sums": (lambda x: narrowed(x.float().mean()), ["128x128xi8"], ("accumulate", "scaled")),

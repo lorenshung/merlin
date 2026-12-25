@@ -44,9 +44,10 @@ def test_region_stages_must_name_declared_isa_fields():
         changed("transfer", stages=stages)
 
 
-def test_an_integer_exit_takes_no_scale():
+@pytest.mark.parametrize("exit", ["wrapped", "rectified"])
+def test_an_integer_exit_takes_no_scale(exit):
     software = deepcopy(GEMMINI.software)
-    software["readout_bindings"]["weighted_wide"]["rectified"]["scale"] = software["readout_bindings"]["weighted"]["scaled"]["scale"]
+    software["readout_bindings"]["weighted_wide"][exit]["scale"] = software["readout_bindings"]["weighted"]["scaled"]["scale"]
     with pytest.raises(ValueError, match="unknown physical readout binding"):
         replace(GEMMINI, software=software)
 
