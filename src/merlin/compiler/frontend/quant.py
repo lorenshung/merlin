@@ -32,6 +32,7 @@ from xdsl.dialects.builtin import (
     f32,
     i32,
 )
+from xdsl.dialects.func import FuncOp
 from xdsl.dialects.linalg import ops as linalg
 from xdsl.ir import Block, Region
 from xdsl.ir.affine import AffineMap
@@ -56,12 +57,12 @@ def _integer_property(op: Any, name: str) -> int | None:
     return int(attribute.value.data)
 
 
-def admission_problems(op: Any) -> list[str]:
-    """Return errors for the supported quantization signatures."""
+def admission_problems(op: Any, unsigned: frozenset[int] = frozenset()) -> list[str]:
+    """Return errors for the supported quantization signatures. ``unsigned`` lists the arguments that hold uint8."""
     if op_name(op) == DEQUANTIZE_CHANNELS:
-        return _channel_problems(op)
+        return _channel_problems(op, unsigned)
     if op_name(op) == DEQUANTIZE:
-        return _tensor_problems(op)
+        return _tensor_problems(op, unsigned)
     if op_name(op) != QUANTIZE:
         return [f"{op_name(op)} is not {QUANTIZE}"]
     problems = []
@@ -90,7 +91,7 @@ def admission_problems(op: Any) -> list[str]:
     return problems
 
 
-def _channel_problems(op):
+def _channel_problems(op, unsigned):
     if len(op.operands) != 3 or len(op.results) != 1:
         return ["channel dequantization needs values, scales, zero points and one result"]
     value, scale, zp, result = [v.type for v in (*op.operands, *op.results)]
@@ -106,10 +107,10 @@ def _channel_problems(op):
     channels = (shape[axis],)
     if result.get_shape() != shape or scale.get_shape() != channels or zp.get_shape() != channels:
         return ["channel dequantization requires one scale and zero point per channel, with unchanged result shape"]
-    return _code_problems(op)
+    return _code_problems(op, unsigned)
 
 
-def _tensor_problems(op):
+def _tensor_problems(op, unsigned):
     if len(op.operands) != 3 or len(op.results) != 1:
         return ["dequantization needs values, a scale, a zero point and one result"]
     value, scale, zp, result = [v.type for v in (*op.operands, *op.results)]
@@ -120,7 +121,7 @@ def _tensor_problems(op):
         return ["dequantization needs i8/i32 values, an i32/i64 zero point and an f32 scale/result"]
     if value.get_shape() != result.get_shape() or scale.get_shape() != () or zp.get_shape() != ():
         return ["dequantization needs a rank-0 scale and zero point, with unchanged result shape"]
-    return _code_problems(op)
+    return _code_problems(op, unsigned)
 
 
 def _signed_maximum(op):
@@ -132,11 +133,13 @@ def _reads_unsigned(op) -> bool:
     return high is not None and high > _signed_maximum(op)
 
 
-def _code_signs(value) -> set[str]:
+def _code_signs(value, arguments) -> set[str]:
     """How the codes in ``value`` were written: signed, unsigned, either (they fit both) or unknown."""
     owner = value.owner
     if isinstance(owner, Block):
-        return {"signed"}  # rule C08 admits an i8 argument only for int8 data
+        if not isinstance(owner.parent_op(), FuncOp):
+            return {"unknown"}
+        return {"unsigned" if value.index in arguments else "signed"}
     if owner.name == "tensor.empty":
         return set()
     if op_name(owner) == QUANTIZE:
@@ -145,15 +148,15 @@ def _code_signs(value) -> set[str]:
             return {"unknown"}
         return {"unsigned" if high > _OUTPUTS["int8"][2] else "signed" if low < 0 else "either"}
     if owner.name in _LAYOUT_OPS:
-        return set().union(*(_code_signs(v) for v in owner.operands if isinstance(v.type, TensorType)))
+        return set().union(*(_code_signs(v, arguments) for v in owner.operands if isinstance(v.type, TensorType)))
     return {"unknown"}
 
 
-def _code_problems(op):
+def _code_problems(op, arguments):
     """Check the range, and that the sign it states is the sign of the codes."""
     low, high = (_integer_property(op, name) for name in ("quant_min", "quant_max"))
     byte = op.operands[0].type.element_type.width.data == 8
-    signs = _code_signs(op.operands[0]) if byte else {"signed"}  # wider codes are always signed
+    signs = _code_signs(op.operands[0], arguments) if byte else {"signed"}  # wider codes are always signed
     if low is None and high is None:
         return ["the codes are unsigned, but no quant_max states it"] if "unsigned" in signs else []
     unsigned = byte and _reads_unsigned(op)
@@ -185,17 +188,17 @@ def _replace_dequantize(op, transform, parameters, build):
     Rewriter.replace_op(op, [init, lowered])
 
 
-def _lower_each(module, name, lower) -> int:
+def _lower_each(module, name, unsigned, lower) -> int:
     operations = [op for op in module.walk() if op_name(op) == name]
     for op in operations:
-        if problems := admission_problems(op):
+        if problems := admission_problems(op, unsigned):
             raise ValueError(f"unadmitted {name}: {problems}")
     for op in operations:
         lower(op)
     return len(operations)
 
 
-def lower_tensor_dequantize(module) -> int:
+def lower_tensor_dequantize(module, unsigned=frozenset()) -> int:
     """Compute ``(f32(value) - f32(zero_point)) * scale``. Call before ``lower_quantize``: the sign check reads
     the quantize ops."""
     def lower(op):
@@ -208,10 +211,10 @@ def lower_tensor_dequantize(module) -> int:
 
         _replace_dequantize(op, "dequantize_per_tensor", AffineMap(len(op.results[0].type.get_shape()), 0, ()), build)
 
-    return _lower_each(module, DEQUANTIZE, lower)
+    return _lower_each(module, DEQUANTIZE, unsigned, lower)
 
 
-def lower_channel_dequantize(module) -> int:
+def lower_channel_dequantize(module, unsigned=frozenset()) -> int:
     """Compute ``f32(value - zero_point) * scale`` with per-channel indexing. Call before ``lower_quantize``."""
     def lower(op):
         widen = arith.ExtUIOp if _reads_unsigned(op) else arith.ExtSIOp
@@ -226,7 +229,7 @@ def lower_channel_dequantize(module) -> int:
         channel = AffineMap(rank, 0, (AffineMap.identity(rank).results[_integer_property(op, "axis") % rank],))
         _replace_dequantize(op, "dequantize_per_channel", channel, build)
 
-    return _lower_each(module, DEQUANTIZE_CHANNELS, lower)
+    return _lower_each(module, DEQUANTIZE_CHANNELS, unsigned, lower)
 
 
 def _carry(new: Any, original: Any, transform: str) -> None:

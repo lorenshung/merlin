@@ -327,6 +327,49 @@ def test_a_dequantize_whose_range_hides_the_sign_is_refused(authored_bundle, cod
     assert _errors(error.value) == {("C12", "received")}
 
 
+_UNSIGNED = """
+    builtin.module {{
+      func.func @forward(%w: tensor<2x3xi8>, %s: tensor<3xf32>, %z: tensor<3xi64>) -> (tensor<2x3xf32>, tensor<2x3xi8>) {{
+        %y = "quant_ext.dequantize_per_channel"(%w, %s, %z)
+            <{{axis = 1 : i64, quant_min = 0 : i64, quant_max = {high} : i64}}>
+            : (tensor<2x3xi8>, tensor<3xf32>, tensor<3xi64>) -> tensor<2x3xf32>
+        func.return %y, %w : tensor<2x3xf32>, tensor<2x3xi8>
+      }}
+    }}"""
+
+
+def test_uint8_arguments_and_results_use_byte_storage(authored_bundle, tmp_path):
+    import numpy as np
+
+    from merlin.infra.toolchains import ToolNotFound, resolve
+    from merlin.verification.native import native_check
+    from merlin.verification.numerical import verify_program
+
+    codes = np.array([[0, 127, 128], [200, 255, 3]], np.uint8)
+    scales, zeros = np.array([0.5, 0.25, 3], np.float32), np.array([128, 0, 255])
+    golden = ((codes.astype(np.int64) - zeros) * scales).astype(np.float32)
+    root = authored_bundle(_UNSIGNED.format(high=255), {"w": codes, "s": scales, "z": zeros}, [golden, codes])
+    (program,) = prepare(open_bundle(root))
+    report = verify_program(root, "forward", program.received_text, program.prepared_text)
+    assert report["ok"] and [row["exact"] for row in report["capture"]] == [True, True]
+    try:
+        for tool in ("mlir-opt", "mlir-translate", "clang"):
+            resolve(tool)
+    except ToolNotFound as missing:
+        pytest.skip(str(missing))
+    report = native_check(root, "forward", program.prepared_text, tmp_path / "native", repeats=1)
+    assert [row["exact"] for row in report["outputs"]] == [True, True]
+
+
+def test_uint8_codes_read_with_a_signed_range_are_refused(authored_bundle):
+    import numpy as np
+
+    arguments = {"w": np.full((2, 3), 200, np.uint8), "s": np.ones(3, np.float32), "z": np.zeros(3, np.int64)}
+    root = authored_bundle(_UNSIGNED.format(high=127), arguments, [np.full((2, 3), 200, np.float32), arguments["w"]])
+    with pytest.raises(FrontendRefusal, match="sign of the codes"):
+        prepare(open_bundle(root))
+
+
 def test_an_unregistered_op_is_refused_by_name(authored_bundle):
     import numpy as np
 

@@ -42,7 +42,7 @@ from xdsl.dialects.builtin import ModuleOp, TensorType
 from xdsl.ir import Block, Dialect, SSAValue
 
 from merlin.compiler.frontend import ir, quant
-from merlin.compiler.frontend.bundle import Bundle, Program, _argument_identity_problem
+from merlin.compiler.frontend.bundle import Bundle, Program, _argument_identity_problem, stored_element
 from merlin.infra.artifacts import text_sha256
 
 ALLOWED_DIALECTS = {"builtin", "func", "linalg", "tensor", "arith", "math", "scf", "cf"}
@@ -196,7 +196,7 @@ def _signature_rule(module: ModuleOp, program: Program, checker: _Checker, stora
     function = ir.entry_function(module)
     inputs, outputs = function.function_type.inputs.data, function.function_type.outputs.data
     mismatches = []
-    element = storage_type if storage_type is not None else lambda binding: binding.tensor.dtype
+    element = storage_type if storage_type is not None else lambda binding: stored_element(binding.tensor.dtype)
     if len(inputs) != len(program.arguments):
         mismatches.append(f"{len(inputs)} function arguments, {len(program.arguments)} bound")
     for argument, value_type in zip(program.arguments, inputs):
@@ -277,7 +277,8 @@ def prepare_program(program: Program, numerics: str, *, elements: frozenset[str]
     _signature_rule(module, program, received, storage_type)
     quant_ops = [op for op in module.walk() if ir.op_name(op) in quant.RECEIVED_OPS]
     quantizes = [op for op in quant_ops if ir.op_name(op) == quant.QUANTIZE]
-    problems = [f"{ir.op_name(op)}: {p}" for op in quant_ops for p in quant.admission_problems(op)]
+    unsigned = frozenset(argument.index for argument in program.arguments if argument.tensor.dtype == "ui8")
+    problems = [f"{ir.op_name(op)}: {p}" for op in quant_ops for p in quant.admission_problems(op, unsigned)]
     received.check("C12", "E", problems, f"quantization outside the admitted form: {'; '.join(dict.fromkeys(problems))}")
     if numerics == "fp32":
         received.check("C12", "E", quant_ops, "quantization ops in an fp32 program")
@@ -291,8 +292,8 @@ def prepare_program(program: Program, numerics: str, *, elements: frozenset[str]
         raise FrontendRefusal(program.name, received.findings)
 
     checked = time.perf_counter()
-    dequantized = {"dequantize_per_tensor": quant.lower_tensor_dequantize(module),
-                   "dequantize_per_channel": quant.lower_channel_dequantize(module)}
+    dequantized = {"dequantize_per_tensor": quant.lower_tensor_dequantize(module, unsigned),
+                   "dequantize_per_channel": quant.lower_channel_dequantize(module, unsigned)}
     lowered = quant.lower_quantize(module)
     lowered_at = time.perf_counter()
     prepared = _Checker("prepared")

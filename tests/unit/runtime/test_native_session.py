@@ -170,11 +170,11 @@ def test_external_input_sequence_consumes_one_aligned_tensor_per_invocation(tmp_
         write_harness(tmp_path, bundle, {"step": 2}, {}, _phases(bundle), input_sequences={("step", 1): values})
 
 
-def test_harness_uses_authored_storage_mapping(tmp_path):
-    values = np.array([255, 128], dtype=np.uint8)
+@pytest.mark.parametrize("dtype,values", [("ui8", np.array([255, 128], np.uint8)), ("i1", np.array([True, False]))])
+def test_harness_uses_authored_storage_mapping(tmp_path, dtype, values):
     np.savez(tmp_path / "inputs.npz", x=values)
-    argument = Argument(0, "x", "input", TensorRef("ui8", (2,), "inputs.npz", "x"))
-    result = Result(0, TensorRef("ui8", (2,), "outputs.npz", "out0"))
+    argument = Argument(0, "x", "input", TensorRef(dtype, (2,), "inputs.npz", "x"))
+    result = Result(0, TensorRef(dtype, (2,), "outputs.npz", "out0"))
     program = Program("forward", tmp_path, "forward", (argument,), (result,), {"files": {"inputs.npz": {}}})
     bundle = Bundle(tmp_path, {}, (program,))
     phases = [(signature("""
@@ -182,9 +182,12 @@ def test_harness_uses_authored_storage_mapping(tmp_path):
       func.return %x : tensor<2xi8>
     }"""), {})]
     args = tmp_path, bundle, {}, {}, phases
-    with raises(ValueError, contains="compiled signature differs from binding"):
-        write_harness(*args)
-    harness = write_harness(*args, storage_type=lambda binding: "i8")
+    if dtype == "ui8":  # MLIR states no sign, so uint8 needs no mapping
+        harness = write_harness(*args)
+    else:
+        with raises(ValueError, contains="compiled signature differs from binding"):
+            write_harness(*args)
+        harness = write_harness(*args, storage_type=lambda binding: "i8")
     assert (tmp_path / "arguments.bin").read_bytes() == values.tobytes()
     assert "emit(0, out_0_0, 2);" in harness.source.read_text()
 
