@@ -27,6 +27,9 @@ REGISTER = re.compile(r"\b(?:zero|ra|sp|gp|tp|f?[ast]\d+)\b")
 # Moves, comparisons and control flow carry data without computing a new value.
 UNCOUNTED = re.compile(r"(?:c\.)?(?:mv|sext\.w|slt.*|s(?:eqz|nez|ltz|gtz)|b.*|j.*|ret|f(?:mv|abs|sgnj|eq|lt|le)\..*)")
 FRESH = {"c.mv", "c.li", "c.lui", "c.addi4spn"}
+# An atomic access and a write to a control register move data that the counts below would miss.
+ATOMIC = re.compile(r"(?:amo|lr\.|sc\.).*")
+CONTROL_WRITE = re.compile(r"csrr?[wsc]")
 
 
 class HostWork(NamedTuple):
@@ -77,6 +80,8 @@ def count(lines, entry, constants, data) -> HostWork:
             continue
         if name.startswith("v"):
             raise ValueError(f"host work cannot be counted for the vector instruction {name}")
+        if ATOMIC.fullmatch(name) or CONTROL_WRITE.fullmatch(name) and operands and operands[-1] in tainted:
+            raise ValueError(f"host work cannot be counted for data moved by {name}")
         if (access := ACCESS.fullmatch(name)) and "mem" in record.effects:
             address = int(record.effects[record.effects.index("mem") + 1], 16)
             on_stack = sp <= address < top
@@ -101,16 +106,16 @@ def count(lines, entry, constants, data) -> HostWork:
     raise ValueError("the program did not return")
 
 
-def problem(work: HostWork, allowed: Limits, elements: int, element_bytes: int) -> str | None:
-    """Say which ``allowed`` limits ``work`` exceeds for a program that returns ``elements``."""
+def problem(work: HostWork, allowed: Limits, elements: int, output_bytes: int) -> str | None:
+    """Say which ``allowed`` limits ``work`` exceeds for a program that returns ``elements`` in ``output_bytes``."""
     rows = [
-        (work.arithmetic / elements, allowed.arithmetic_per_element,
-         "host arithmetic operations on data per output element"),
-        (work.floating / elements, allowed.float_per_element, "host floating-point operations per output element"),
-        (work.data_bytes / (elements * element_bytes), allowed.data_bytes_per_output_byte,
+        (work.arithmetic, elements, allowed.arithmetic_per_element, "host arithmetic operations on data per output element"),
+        (work.floating, elements, allowed.float_per_element, "host floating-point operations per output element"),
+        (work.data_bytes, output_bytes, allowed.data_bytes_per_output_byte,
          "bytes of data moved by the host per output byte"),
     ]
-    over = [f"{rate:.2f} {what} (limit {limit})" for rate, limit, what in rows if rate > limit]
+    over = [f"{amount / max(size, 1):.2f} {what} (limit {limit})"
+            for amount, size, limit, what in rows if amount > limit * size]
     return "; ".join(over) or None
 
 
