@@ -241,11 +241,11 @@ def variants(call, result_dtypes):
                 yield _call(call.overload, arguments, [*values[:i], replace(values[i], role=role), *values[i+1:]])
 
 
-def paired(call):
-    """The same call with one of its first two inputs in the wider type, when it has two."""
+def widened(call):
+    """The same call with all its inputs in the wider type, and with only the first or only the second of several."""
     data = [i for i, slot in enumerate(call.slots()) if slot.role == "data"]
-    for wide in data[:2] if len(data) > 1 else ():
-        yield replace(_with_slots(call, [replace(s, wide=i == wide) for i, s in enumerate(call.slots())]), source="pair")
+    for wide in (data, *([i] for i in data[:2] if len(data) > 1)):
+        yield replace(_with_slots(call, [replace(s, wide=i in wide) for i, s in enumerate(call.slots())]), source="wide")
 
 
 def rescaled(call, scalars=ROUNDING):
@@ -344,9 +344,15 @@ def resized(call, sizes):
     return replace(call, args=change(call.args), kwargs=change(call.kwargs), source="limit")
 
 
-def drawn(call, rng, tile):
-    """The same call with random lengths for the axes that cross the tile, one random number, and random inputs."""
-    call = resized(call, dict(zip(tile_axes(tile), rng.sample(range(1, 3 * tile), 3), strict=True)))
+def drawn(call, rng, tile, longest=None):
+    """The same call with random lengths for the axes that cross the tile, one random number, and random inputs.
+
+    One draw in three has an axis longer than ``longest``, the elements that one transfer moves.
+    """
+    lengths = rng.sample(range(1, 3 * tile), 3)
+    if longest and rng.random() < 1 / 3:
+        lengths[rng.randrange(3)] += longest
+    call = resized(call, dict(zip(tile_axes(tile), lengths, strict=True)))
     calls = list(rescaled(call, (rng.choice(SCALARS)(rng),))) or [call]
     return replace(rng.choice(calls), seed=rng.randrange(1 << 32), source="draw")
 
@@ -597,8 +603,8 @@ class Returned(Program):
         return results[0] if len(results) == 1 else tuple(results)
 
 
-class Paired(torch.nn.Module):
-    """One call on inputs of two types, with the results that PyTorch returns."""
+class Typed(torch.nn.Module):
+    """One call on inputs that each have their own type, with the results that PyTorch returns."""
 
     def __init__(self, call):
         super().__init__()
