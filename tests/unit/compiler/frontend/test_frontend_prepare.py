@@ -75,6 +75,26 @@ def test_as_authored_bf16_bundle_can_be_prepared_and_replayed(authored_bundle):
     np.testing.assert_array_equal(actual.view(np.uint16), words)
 
 
+@pytest.mark.parametrize("element,admitted", [("f32", True), ("i32", False)])
+def test_a_float_remainder_is_admitted_as_an_arith_operation(authored_bundle, element, admitted):
+    import numpy as np
+
+    values = np.array([5.5, -5.5], np.float32 if element == "f32" else np.int32)
+    bundle = open_bundle(authored_bundle(f"""
+    builtin.module {{
+      func.func @forward(%x: tensor<2x{element}>) -> tensor<2x{element}> {{
+        %y = "arith.remf"(%x, %x) : (tensor<2x{element}>, tensor<2x{element}>) -> tensor<2x{element}>
+        func.return %y : tensor<2x{element}>
+      }}
+    }}""", {"x": values}, [values]))
+    if not admitted:
+        with raises(FrontendRefusal, contains="module does not verify"):
+            prepare(bundle)
+        return
+    (program,) = prepare(bundle)
+    assert '"arith.remf"' in program.prepared_text and "builtin.unregistered" not in program.census["prepared"]["op_counts"]
+
+
 def test_int8_program_lowers_every_quantize_and_keeps_contractions():
     bundle = open_bundle(FIXTURES / "int8")
     (program,) = prepare(bundle)

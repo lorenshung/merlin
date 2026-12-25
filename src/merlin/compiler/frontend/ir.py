@@ -12,7 +12,7 @@ from collections import Counter
 from typing import Any
 
 from xdsl.context import Context
-from xdsl.dialects.arith import Arith
+from xdsl.dialects.arith import Arith, FloatingPointLikeBinaryOperation
 from xdsl.dialects.builtin import Builtin, ModuleOp, TensorType
 from xdsl.dialects.cf import Cf
 from xdsl.dialects.func import Func
@@ -21,15 +21,26 @@ from xdsl.dialects.math import Math
 from xdsl.dialects.scf import Scf
 from xdsl.dialects.tensor import Tensor
 from xdsl.ir import Dialect
+from xdsl.irdl import irdl_op_definition, traits_def
 from xdsl.printer import Printer
+from xdsl.traits import Pure
 
 from merlin.common.xdsl_parse import parse_module
+
+
+@irdl_op_definition
+class RemfOp(FloatingPointLikeBinaryOperation):
+    """MLIR's ``arith.remf``, which xDSL does not define. The result has the sign of the dividend, as C's ``fmod``."""
+
+    name = "arith.remf"
+    traits = traits_def(Pure())
 
 
 def context(*, dialects: tuple[Dialect, ...] = ()) -> Context:
     ctx = Context(allow_unregistered=True)
     for dialect in (Builtin, Func, Arith, Math, Linalg, Tensor, Scf, Cf, *dialects):
         ctx.load_dialect(dialect)
+    ctx.load_op(RemfOp)
     return ctx
 
 
