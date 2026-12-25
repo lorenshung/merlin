@@ -6,7 +6,8 @@ import struct
 from .recipes import ACTIVATION_OBSERVERS, recipe  # Published import path.
 
 SCALED = ["convert_f32_rne", "multiply_f32_rne", "round_even", "saturate"]
-
+RECTIFIED = ["rectify"]
+UNSCALED = ([], RECTIFIED)
 
 INTEGER_SHIFTS = (["right_shift_rne", "saturate"], ["right_shift_half_up", "saturate"])
 
@@ -44,12 +45,12 @@ def validate_readouts(design):
         if (
             path.get("input") not in formats
             or path.get("output") not in formats
-            or path.get("steps") not in ([], SCALED, *INTEGER_SHIFTS)
+            or path.get("steps") not in (*UNSCALED, SCALED, *INTEGER_SHIFTS)
             or any(
                 formats[path[k]]["kind"] != "signed_integer"
                 for k in ("input", "output")
             )
-            or not path["steps"]
+            or path["steps"] in ([], RECTIFIED)
             and formats[path["input"]] != formats[path["output"]]
         ):
             raise ValueError(f"{name}: invalid typed readout")
@@ -63,11 +64,12 @@ def validate_readouts(design):
         for name, binding in bindings.items():
             if name not in paths or paths[name]["input"] != accumulators[mapping]:
                 raise ValueError(f"{name}: missing arithmetic for physical readout")
-            required = {"control", "scale"} if paths[name]["steps"] else {"control"}
+            steps = paths[name]["steps"]
+            required = {"control"} if steps in UNSCALED else {"control", "scale"}
             allowed = required | (
                 {"scale_columns", "relu_after_narrow"}
-                if paths[name]["steps"]
-                else {"bias_preload"}
+                if steps not in UNSCALED
+                else set() if steps else {"bias_preload"}
             )
             if set(binding) - allowed:
                 raise ValueError("unknown physical readout binding")
@@ -140,10 +142,10 @@ def evaluate(design, name, value, *, scale=None, shift=None):
         return max(-limit, min(limit - 1, quotient + int(increment)))
     if shift is not None:
         raise ValueError("this readout has no integer shift")
-    if not path["steps"]:
+    if path["steps"] in UNSCALED:
         if scale is not None:
-            raise ValueError("raw readout has no scale")
-        return value
+            raise ValueError("this readout has no scale")
+        return max(value, 0) if path["steps"] == RECTIFIED else value
 
     def f32(x):
         return struct.unpack("f", struct.pack("f", x))[0]

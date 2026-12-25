@@ -49,7 +49,7 @@ def value(region, inputs):
         return total
     total = [(t + 2**31) % 2**32 - 2**31 for t in total]
     if region.scale is None:
-        return total
+        return [readout.evaluate(GEMMINI, region.exit, t) for t in total]
     narrow = [readout.evaluate(GEMMINI, region.exit, t, scale=float(s)) for t, s in zip(total, region.scale)]
     return [max(v, 0) for v in narrow] if region.relu else narrow
 
@@ -84,6 +84,9 @@ CASES = {
                      ["5x4xi8", "1x4xi8"], {"constant": 7, "exit": "raw"}, "weighted"),
     "scaled_window": (*WINDOW, {"exit": "scaled", "scale": 0.0725, "relu": True}, "accumulate"),
     "scale_per_output": (*WINDOW, {"exit": "scaled", "scale": np.linspace(0.01, 0.5, 9)}, "accumulate"),
+    "wide_difference": ((5, 4), (), [Access(0, ((1, 0), (0, 1)), (0, 0), 3), Access(1, ((0, 0), (0, 1)), (0, 0), -128)],
+                        ["5x4xi8", "1x4xi32"], {"constant": 7, "exit": "raw"}, "weighted_wide"),
+    "rectified_window": (*WINDOW, {"constant": -5, "exit": "rectified"}, "weighted_wide"),
     "window_to_i64": (*WINDOW, {"exit": "raw", "widened": True}, "accumulate"),
     "fill": ((2, 3), (), [], [], {"constant": -4}, "transfer"),
 }
@@ -137,7 +140,8 @@ def test_a_tensor_reduction_is_a_pure_body():
         _check_tensor_body(body(REDUCE.format("memref")))
 
 
-EXITS = [("transfer", "copy"), *((name, exit) for name in ("accumulate", "weighted") for exit in ("raw", "scaled"))]
+EXITS = [("transfer", "copy"), *((name, exit) for name in ("accumulate", "weighted") for exit in ("raw", "scaled")),
+         *(("weighted_wide", exit) for exit in ("raw", "rectified"))]
 
 
 @pytest.mark.parametrize("mapping,exit", EXITS)
@@ -211,6 +215,13 @@ REFUSED = {
     "one_value_differs": ("tail_mismatch", "i8", CHANGE_ONE.format("i8", 6), "i8"),
     "one_of_every_i32_differs": ("tail_domain", "i32", CHANGE_ONE.format("i32", 6), "i32"),
     "unsaturated_narrowing": ("tail_domain", "i8", "%r = arith.trunci %a : i32 to i8", "i32"),
+    "clamp_then_wrap": ("tail_domain", "i8", "%z = arith.constant 0 : i32\n%m = arith.maxsi %a, %z : i32\n"
+                        "%r = arith.trunci %m : i32 to i8", "i32"),
+    "largest_of_an_i32_and_one": ("tail_domain", "i32", "%o = arith.constant 1 : i32\n%r = arith.maxsi %a, %o : i32", "i32"),
+    "smallest_of_an_i32_and_zero": ("tail_mismatch", "i32", "%z = arith.constant 0 : i32\n%r = arith.minsi %a, %z : i32",
+                                    "i32"),
+    "unsigned_comparison_with_zero": ("tail_domain", "i32", "%z = arith.constant 0 : i32\n"
+                                      "%t = arith.cmpi ugt, %a, %z : i32\n%r = arith.select %t, %a, %z : i32", "i32"),
     "magnitude_of_every_i32": (
         "tail_domain", "i8", "%k = arith.constant -1.0 : f32\n%f = arith.sitofp %a : i32 to f32\n"
         "%g = arith.mulf %f, %k : f32\n%t = arith.cmpf olt, %f, %g : f32\n%q = arith.select %t, %g, %f : f32\n"
@@ -230,6 +241,17 @@ def test_a_body_that_is_not_shown_exact_is_refused(name):
     with pytest.raises(RegionRefused) as refusal:
         decode(GEMMINI, elementwise(result, scalars, *inputs))
     assert refusal.value.code == code
+
+
+@pytest.mark.parametrize("text", ["%t = arith.cmpi sgt, %a, %z : i32\n%r = arith.select %t, %a, %z : i32",
+                                  "%t = arith.cmpi sle, %a, %z : i32\n%r = arith.select %t, %z, %a : i32",
+                                  "%r = arith.maxsi %z, %a : i32"])
+def test_the_positive_part_of_every_i32_has_an_exit(text):
+    block = elementwise("i32", "%z = arith.constant 0 : i32\n" + text, "i32")
+    region, = decode(GEMMINI, block)
+    assert region.exit == "rectified"
+    arrays = [np.array([[-2**31, -1, 0], [1, 255, 2**31 - 1]], np.int32)]
+    assert value(region, arrays) == evaluated(block, arrays)[0].ravel().tolist() == [0, 0, 0, 1, 255, 2**31 - 1]
 
 
 def test_a_tail_that_changes_nothing_is_a_copy():
@@ -339,6 +361,10 @@ CAPTURES = {
     "difference": (lambda x, y: x.int() - y.int() * 2, ["6x8xi8"] * 2, ("weighted", "raw")),
     "wrapping_i32_add": (lambda x, y: x + y, ["6x8xi32"] * 2, ("accumulate", "raw")),
     "relu": (lambda x: x.relu(), ["6x8xi8"], ("accumulate", "scaled")),
+    "i32_relu": (lambda x: x.relu(), ["6x8xi32"], ("weighted_wide", "rectified")),
+    "i32_negate": (lambda x: -x, ["6x8xi32"], ("weighted_wide", "raw")),
+    "i32_difference": (lambda x, y: x - y * 2, ["6x8xi32"] * 2, ("weighted_wide", "raw")),
+    "i32_times_a_number": (lambda x: x * 3, ["6x8xi32"], ("weighted_wide", "raw")),
     "mean_of_an_odd_count": (lambda x: narrowed(x.float().mean(0)), ["7x8xi8"], ("accumulate", "scaled")),
     "mean_of_an_even_count": (lambda x: narrowed(x.float().mean(0)), ["6x8xi8"], ("accumulate", "scaled")),
     "mean_past_the_enumerated_sums": (lambda x: narrowed(x.float().mean()), ["128x128xi8"], ("accumulate", "scaled")),

@@ -9,7 +9,7 @@ from xdsl.ir import Block
 
 from merlin.compiler.interface.regions import COPY, Access, emit
 from merlin.contracts.numerics.arithmetic import evaluate_scalar, signed_bounds
-from merlin.contracts.numerics.readout import SCALED
+from merlin.contracts.numerics.readout import SCALED, UNSCALED
 from merlin.contracts.numerics.regions import OPAQUE
 
 PROBE_TERMS = 1 << 17
@@ -88,9 +88,9 @@ def _sums(design, name, row, shapes):
     raw = None
     for exit, binding in bindings.items():
         scaled = readouts[exit]["steps"] == SCALED
-        if readouts[exit]["steps"] and not scaled:
+        if readouts[exit]["steps"] not in (*UNSCALED, SCALED):
             continue
-        raw = raw if scaled else raw or exit
+        raw = raw if readouts[exit]["steps"] else raw or exit
         for geometry in shapes:
             for bits in widths:
                 yield one(f"terms.least.i{bits}", exit, geometry, bits=bits, constant=NOT_A_COPY,
@@ -102,7 +102,8 @@ def _sums(design, name, row, shapes):
 
     for form, weight, legal in (("weight.least", low, True), ("weight.greatest", high, True),
                                 ("weight.below", low - 1, False), ("weight.above", high + 1, False)):
-        yield one(form, raw, "tail", weight=weight, legal=legal)
+        for bits in widths:
+            yield one(f"{form}.i{bits}", raw, "tail", bits=bits, weight=weight, legal=legal, constant=NOT_A_COPY)
     if foreign := next((bits for bits in (8, 16, 32) if bits not in widths and signed_bounds(bits)[1] <= greatest), None):
         yield one(f"input.i{foreign}", raw, "tail", bits=foreign, legal=False)
 
