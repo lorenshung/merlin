@@ -7,8 +7,8 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from merlin.testgen.support.registry import (  # noqa: E402
-    Call, FloatBoundary, Program, Returned, Slot, candidate_calls, drawn, emptied, join_traced, matrix_calls, paired,
-    probe_shapes, rescaled, resized, runs, screen, told_apart, workload_calls,
+    Call, FloatBoundary, Program, Returned, Slot, candidate_calls, drawn, emptied, join_traced, matrix_calls,
+    probe_shapes, rescaled, resized, runs, screen, told_apart, widened, workload_calls,
 )
 from merlin.contracts import load_design  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
@@ -284,25 +284,27 @@ def test_the_search_keeps_a_call_with_telling_integers_and_names_unread_inputs()
     assert not any(record["hidden"] for *_, record in outcomes["aten.diagonal.default"]["witnesses"])
 
 
-def test_a_pair_program_reads_two_types_and_returns_what_pytorch_does():
+def test_a_wide_program_reads_the_types_of_its_slots_and_returns_what_pytorch_does():
     design = load_design("examples/designs/gemmini/spec")
     call = Call("aten.add.Tensor", (Slot((4, 5)), Slot((4, 5))), (("alpha", 1),))
-    first, second = paired(call)
-    assert [slot.wide for slot in first.slots()] == [True, False] and [slot.wide for slot in second.slots()] == [False, True]
-    model, arrays = program(second, torch.int8, torch.int32, "pair")
+    both, first, second = widened(call)
+    assert [[slot.wide for slot in c.slots()] for c in (both, first, second)] == [[True, True], [True, False], [False, True]]
+    model, arrays = program(second, torch.int8, torch.int32, "wide")
     assert [str(a.dtype) for a in arrays] == ["int8", "int32"]
     assert exact(eager(model, [torch.from_numpy(a) for a in arrays])[0], [arrays[0].astype(np.int32) + arrays[1]])
-    record = attempt(design, second, torch.int8, torch.int32, (torch.int8, torch.int32), form="pair")
+    record = attempt(design, second, torch.int8, torch.int32, (torch.int8, torch.int32), form="wide")
     assert record["written_as"].endswith("int8 int32 -> int32")
-    assert not list(paired(Call("aten.neg.default", (Slot((4, 5)),))))
+    (alone,) = widened(Call("aten.neg.default", (Slot((4, 5)),)))
+    assert alone.args[0].wide
 
 
-def test_the_search_and_the_draw_keep_two_type_calls():
+def test_the_search_and_the_draw_keep_wide_inputs_and_rows_longer_than_a_transfer():
     design = load_design("examples/designs/gemmini/spec")
     outcomes = search(design, ["aten.cat.default"], jobs=1)
-    assert "pair" in {record["form"] for *_, record in outcomes["aten.cat.default"]["witnesses"]}
-    forms = {record["form"] for seed in range(4) for *_, record in fresh_draws(design, outcomes, seed, 1)[0]}
-    assert forms == {"raw", "pair"}
+    found = [record for *_, record in outcomes["aten.cat.default"]["witnesses"]]
+    assert {("int32 int32 -> int32" in r["written_as"], r["long"]) for r in found} >= {(True, False), (False, True)}
+    drawn_records = [record for seed in range(6) for *_, record in fresh_draws(design, outcomes, seed, 1)[0]]
+    assert {r["form"] for r in drawn_records} == {"raw", "wide"} and any(r["long"] for r in drawn_records)
 
 
 def test_a_draw_says_why_it_dropped_its_calls(monkeypatch):
@@ -311,3 +313,11 @@ def test_a_draw_says_why_it_dropped_its_calls(monkeypatch):
     monkeypatch.setattr("merlin.testgen.support.search.attempt", lambda *_, **__: "result_type:bool")
     found, reasons = _draw(design, 1, ("aten.neg.default", [witness]))
     assert not found and reasons == {"result_type:bool": 24, "too_few_calls": 3}
+
+
+def test_a_draw_whose_result_ignores_an_input_is_drawn_again(monkeypatch):
+    design = load_design("examples/designs/gemmini/spec")
+    witness = Call("aten.mul.Scalar", (Slot((17, 18)), 1e-17)), torch.float32, {"form": "raw", "small": False}
+    monkeypatch.setattr("merlin.testgen.support.search.attempt", lambda *_, **__: {"form": "raw", "hidden": [0], "terms": (2,)})
+    found, reasons = _draw(design, 1, ("aten.mul.Scalar", [witness]))
+    assert not found and reasons["input_not_read"] == 24

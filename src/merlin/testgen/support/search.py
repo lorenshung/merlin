@@ -46,6 +46,12 @@ def tile_edge(design):
     return max(m["row_elements"] for m in design.software["memories"].values())
 
 
+def longest_transfer(design):
+    """The most narrow elements that one move between host and local memory carries, when the design states it."""
+    size = ((design.configuration or {}).get("constants") or {}).get("DMA_MAX_BYTES")
+    return size and size * 8 // probe_types(design)[0]
+
+
 def inputs(call, bits, wide=None):
     """Full-range values that differ between slots, or the smallest value everywhere. A wide slot has ``wide`` bits."""
     rng = np.random.default_rng(call.seed)
@@ -155,15 +161,15 @@ def program(call, narrow, compute, form="raw"):
     """The program that makes this call in one of four forms, and its inputs.
 
     ``raw`` reads narrow integers and returns integers, ``returned`` reads ``compute`` integers and returns what
-    PyTorch does, and ``boundary`` reads and returns floats that stand for narrow integers. ``pair`` reads ``compute``
+    PyTorch does, and ``boundary`` reads and returns floats that stand for narrow integers. ``wide`` reads ``compute``
     integers in the wide slots and narrow ones in the others, and returns what PyTorch does.
     """
     import torch
 
-    from merlin.testgen.support.registry import FloatBoundary, Paired, Program, Returned
+    from merlin.testgen.support.registry import FloatBoundary, Program, Returned, Typed
 
-    if form == "pair":
-        return Paired(call), inputs(call, torch.iinfo(narrow).bits, torch.iinfo(compute).bits)
+    if form == "wide":
+        return Typed(call), inputs(call, torch.iinfo(narrow).bits, torch.iinfo(compute).bits)
     if form == "boundary":
         model = FloatBoundary(call, narrow)
         return model, float_inputs(call, model.step)
@@ -232,7 +238,9 @@ def attempt(design, call, narrow, compute, held, *, form="raw", record=None):
             return "reference_numerical_mismatch"
         written = [*sorted({op.name for op in converted.module.walk()}), *(str(a.dtype) for a in arrays), "->",
                    *(str(r.dtype) for r in results)]
-        return record | {"form": form, "past": _past(design, arrays, results), "written_as": " ".join(written),
+        rows = [a.shape[-1] for a in (*arrays, *results) if a.size and a.ndim]
+        return record | {"form": form, "past": _past(design, arrays, results),
+                         "long": max(rows, default=0) > (longest_transfer(design) or math.inf), "written_as": " ".join(written),
                          "small": min((max(a.shape) for a in (*arrays, *results) if a.ndim), default=1) <= tile_edge(design)}
     except Exception as error:
         return f"{stage}_refused:{type(error).__name__}"
@@ -275,9 +283,9 @@ def _probe(design, types, item):
 
     A plain call returns its input unchanged or reads none. Enough means two calls that are not plain, that read every
     input, and that together show two kinds of computation. The most telling call is tried again with integers that a
-    lowering cannot ignore or swap, with inputs of two types, and with each scalar that rounds.
+    lowering cannot ignore or swap, with a row longer than one transfer, with wide inputs, and with each scalar that rounds.
     """
-    from merlin.testgen.support.registry import accept, paired, rescaled
+    from merlin.testgen.support.registry import accept, rescaled, widened
 
     _, calls = item
     narrow, wide, _ = types
@@ -307,14 +315,14 @@ def _probe(design, types, item):
                 reasons[result] += 1
             else:
                 found.append((call, compute, result))
-    pairs = []
-    for call in paired(found[0][0]) if found else ():
-        result = attempt(design, call, narrow, wide, (narrow, wide), form="pair")
+    typed = []
+    for call in widened(found[0][0]) if found else ():
+        result = attempt(design, call, narrow, wide, (narrow, wide), form="wide")
         if isinstance(result, str):
             reasons[result] += 1
         else:
-            pairs.append((call, wide, result))
-    found = [*told, *found, *pairs]
+            typed.append((call, wide, result))
+    found = [*_lengthened(design, types, [*told, *found]), *told, *found, *typed]
     return [*found, *_float_forms(design, narrow, wide, found)], reasons
 
 
@@ -336,6 +344,23 @@ def _tell_apart(design, types, call, reasons):
                 break
             reasons[result] += 1
     return found
+
+
+def _lengthened(design, types, witnesses):
+    """The first witness that still has a mapping with an axis so long that one transfer cannot move a row."""
+    from merlin.testgen.support.registry import WORKLOAD_ELEMENTS, resized
+
+    narrow, wide, _ = types
+    longest = longest_transfer(design)
+    for call, compute, record in witnesses[:WITNESSES] if longest else ():
+        for size in sorted({slot.shape[-1] for slot in call.slots() if slot.shape}):
+            longer = resized(call, {size: longest + size})
+            if sum(math.prod(slot.shape) for slot in longer.slots()) > WORKLOAD_ELEMENTS:
+                continue
+            result = attempt(design, longer, narrow, compute, (narrow, wide))
+            if not isinstance(result, str) and result["long"]:
+                return [(longer, compute, result | {k: record[k] for k in ("told",) if k in record})]
+    return []
 
 
 def _probe_empty(design, types, call):
@@ -514,7 +539,7 @@ def _draw(design, seed, item):
 
     overload, witnesses = item
     empty = [witness for witness in witnesses if "empty" in witness[2]]
-    full = [witness for witness in witnesses if witness[2]["form"] in ("raw", "pair") and "empty" not in witness[2]]
+    full = [witness for witness in witnesses if witness[2]["form"] in ("raw", "wide") and "empty" not in witness[2]]
     full = [witness for witness in full if not witness[2]["small"]] or full
     rng, found, reasons = random.Random(f"{seed}/{overload}"), [], Counter()
     narrow, wide = (getattr(torch, f"int{b}") for b in probe_types(design))
@@ -522,10 +547,12 @@ def _draw(design, seed, item):
         made = []
         for _ in range(DRAWN_TRIES if pool else 0):
             call, compute, record = rng.choice(pool)
-            call = drawn(call, rng, tile_edge(design))
+            call = drawn(call, rng, tile_edge(design), longest_transfer(design))
             if rng.random() < 0.5:
                 call = replace(told_apart(call, lambda c: runs(c, (narrow, wide, torch.float32)), rng), source="draw")
             result = attempt(design, call, narrow, compute, (narrow, wide), form=record["form"])
+            if not isinstance(result, str) and result.get("hidden") and not record.get("hidden"):
+                result = "input_not_read"
             if isinstance(result, str):
                 reasons[result] += 1
             else:

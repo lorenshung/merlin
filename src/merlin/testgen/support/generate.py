@@ -316,7 +316,8 @@ def _proves(overload, record):
             ("written", *mapped, record["written_as"], rounds), ("overload", overload),
             *(("past", *mapped, limit) for limit in record["past"]), *([("empty", overload)] if "empty" in record else ()),
             *(("told", overload, name) for name in record.get("told", ())),
-            *([("pair", overload, record["written_as"])] if record["form"] == "pair" else ())}
+            *([("wide", overload, record["written_as"])] if record["form"] == "wide" else ()),
+            *([("long", overload)] if record["long"] else ())}
 
 
 def _obligations(design, mapping, raw, bindings):
@@ -694,7 +695,7 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
             "matched_overloads": sorted(o for o, row in found.items() if row["status"] == "matched"),
             "domain": "Inputs use the narrowest signed integer that a local memory holds. Each call runs on them "
             "directly, widened to the accumulator format, and in binary32 with a rounded and saturated result. "
-            "A call with two inputs also runs with each of them in the accumulator format. "
+            "It also runs with all inputs in the accumulator format, and a call with two inputs with only one of them. "
             "A call that returns one float for each integer also runs unrounded, and between two float tensors",
             "overloads": dict(sorted(found.items())),
             "mappings": mappings,
