@@ -455,7 +455,7 @@ def search(design, overloads=None, *, jobs=None, sites=()):
     calls = join_traced({o: s for o, s in zip(overloads, screened, strict=True) if not isinstance(s, str)})
     probe = partial(_probe, design, types)
     items = [(o, c) for o, c in calls.items() if c]
-    items += [(call.overload, [call]) for call in workload_calls(sites) if call.overload in outcomes]
+    items += [(call.overload, [call]) for call in workload_calls(sites)[0] if call.overload in outcomes]
     retry = []
     for (overload, tried), result in zip(items, isolated(probe, items, jobs), strict=True):
         if isinstance(result, str):
@@ -492,12 +492,19 @@ def limit_witnesses(design, found):
 
 
 def fresh_draws(design, outcomes, seed, jobs):
-    """Random calls of every matched overload. The same seed gives the same calls."""
+    """Random calls of every matched overload, and why others were not kept, as ``{reason: {overload: count}}``.
+
+    The same seed gives the same calls.
+    """
     items = [(overload, outcome["witnesses"]) for overload, outcome in outcomes.items() if outcome["witnesses"]]
     results = isolated(partial(_draw, design, seed), items, jobs or cpu_pool.capacity(), timeout=300)
     if lost := [overload for (overload, _), result in zip(items, results, strict=True) if isinstance(result, str)]:
         raise RuntimeError("the draw lost its worker on " + ", ".join(lost))
-    return [witness for result in results for witness in result]
+    refused = {}
+    for (overload, _), (_, reasons) in zip(items, results, strict=True):
+        for reason, count in reasons.items():
+            refused.setdefault(reason, {})[overload] = count
+    return [witness for found, _ in results for witness in found], refused
 
 
 def _draw(design, seed, item):
@@ -509,7 +516,7 @@ def _draw(design, seed, item):
     empty = [witness for witness in witnesses if "empty" in witness[2]]
     full = [witness for witness in witnesses if witness[2]["form"] in ("raw", "pair") and "empty" not in witness[2]]
     full = [witness for witness in full if not witness[2]["small"]] or full
-    rng, found = random.Random(f"{seed}/{overload}"), []
+    rng, found, reasons = random.Random(f"{seed}/{overload}"), [], Counter()
     narrow, wide = (getattr(torch, f"int{b}") for b in probe_types(design))
     for pool, wanted in ((full, DRAWN), (empty, 1)):
         made = []
@@ -519,12 +526,15 @@ def _draw(design, seed, item):
             if rng.random() < 0.5:
                 call = replace(told_apart(call, lambda c: runs(c, (narrow, wide, torch.float32)), rng), source="draw")
             result = attempt(design, call, narrow, compute, (narrow, wide), form=record["form"])
-            if not isinstance(result, str):
+            if isinstance(result, str):
+                reasons[result] += 1
+            else:
                 made.append((call, compute, result))
             if len(made) == wanted:
                 break
+        reasons["too_few_calls"] += bool(pool) and wanted - len(made)
         found += made
-    return [*found, *_float_forms(design, narrow, wide, found)]
+    return [*found, *_float_forms(design, narrow, wide, found)], +reasons
 
 
 def _merge(outcome, result):

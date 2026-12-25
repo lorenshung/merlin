@@ -364,19 +364,30 @@ def emptied(call):
 
 
 def workload_calls(sites):
-    """The distinct calls that captured workloads make, from their recorded signatures, smallest first."""
-    calls = {}
+    """The distinct calls that captured workloads make, from their recorded signatures, smallest first.
+
+    Also returns why the others are not tried, as ``{reason: {overload: count}}``.
+    """
+    calls, dropped = {}, {}
+
+    def drop(reason, overload):
+        dropped.setdefault(reason, Counter())[overload] += 1
+
     for site in sites:
         try:
             arguments = resolve(site["overload"])._schema.arguments
             given = dict(zip([a.name for a in arguments], site["args"], strict=False)) | site["kwargs"]
             values = [_recorded(given[a.name], str(a.real_type)) if a.name in given else a.default_value
                       for a in arguments]
-        except (AttributeError, ValueError, SyntaxError):
+        except (AttributeError, ValueError, SyntaxError) as error:
+            drop(f"unreadable:{type(error).__name__}", site["overload"])
             continue
         call = replace(_call(site["overload"], arguments, values), source="workload")
         calls[call] = sum(math.prod(slot.shape) for slot in call.slots())
-    return sorted((call for call, size in calls.items() if size <= WORKLOAD_ELEMENTS), key=calls.get)
+    for call, size in calls.items():
+        if size > WORKLOAD_ELEMENTS:
+            drop(f"more_than_{WORKLOAD_ELEMENTS}_elements", call.overload)
+    return sorted((call for call, size in calls.items() if size <= WORKLOAD_ELEMENTS), key=calls.get), dropped
 
 
 def _recorded(value, kind):

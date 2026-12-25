@@ -12,7 +12,7 @@ from merlin.testgen.support.registry import (  # noqa: E402
 )
 from merlin.contracts import load_design  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
-    _limit_calls, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
+    _draw, _limit_calls, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
     search, tile_edge,
 )
 
@@ -96,7 +96,7 @@ def recorded(overload, *args, **kwargs):
 
 def test_a_workloads_calls_are_read_back_from_its_inventory_smallest_first():
     image, step, index = torch.zeros(2, 3, 9, 9), torch.zeros(5, 4), torch.zeros(3, dtype=torch.int64)
-    calls = workload_calls([
+    calls, dropped = workload_calls([
         recorded("aten.mean.dim", image, [2, 3], True, dtype=torch.float32),
         recorded("aten.index_select.default", step, 0, index),
         recorded("aten.index_select.default", step, 0, index),
@@ -107,6 +107,8 @@ def test_a_workloads_calls_are_read_back_from_its_inventory_smallest_first():
         "aten.index_select.default(data[5, 4], 0, index[3])",
         "aten.mean.dim(data[2, 3, 9, 9], [2, 3], True, dtype=torch.float32)",
     ]
+    assert dropped == {"more_than_65536_elements": {"aten.relu.default": 1},
+                       "unreadable:AttributeError": {"aten.no_such_operator.default": 1}}
 
 
 @pytest.mark.parametrize("name", ["gemmini", "atlas"])
@@ -219,7 +221,7 @@ def test_a_draw_makes_new_calls_of_the_matched_overloads():
     outcomes = search(design, ["aten.div.Scalar", "aten.sum.dim_IntList"], jobs=2)
 
     def draw(seed):
-        return [(call, compute, record["form"]) for call, compute, record in fresh_draws(design, outcomes, seed, 2)]
+        return [(call, compute, record["form"]) for call, compute, record in fresh_draws(design, outcomes, seed, 2)[0]]
 
     first = draw(1)
     assert first == draw(1) and not {call for call, *_ in first} & {call for call, *_ in draw(2)}
@@ -299,5 +301,13 @@ def test_the_search_and_the_draw_keep_two_type_calls():
     design = load_design("examples/designs/gemmini/spec")
     outcomes = search(design, ["aten.cat.default"], jobs=1)
     assert "pair" in {record["form"] for *_, record in outcomes["aten.cat.default"]["witnesses"]}
-    forms = {record["form"] for seed in range(4) for *_, record in fresh_draws(design, outcomes, seed, 1)}
+    forms = {record["form"] for seed in range(4) for *_, record in fresh_draws(design, outcomes, seed, 1)[0]}
     assert forms == {"raw", "pair"}
+
+
+def test_a_draw_says_why_it_dropped_its_calls(monkeypatch):
+    design = load_design("examples/designs/gemmini/spec")
+    witness = Call("aten.neg.default", (Slot((17, 18)),)), torch.int8, {"form": "raw", "small": False}
+    monkeypatch.setattr("merlin.testgen.support.search.attempt", lambda *_, **__: "result_type:bool")
+    found, reasons = _draw(design, 1, ("aten.neg.default", [witness]))
+    assert not found and reasons == {"result_type:bool": 24, "too_few_calls": 3}

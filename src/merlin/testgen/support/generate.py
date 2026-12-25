@@ -658,7 +658,7 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
     import torch
     from m2m import coverage as m2m_coverage
 
-    from merlin.testgen.support.registry import functional_schemas
+    from merlin.testgen.support.registry import functional_schemas, workload_calls
 
     out = Path(out)
     if out.exists() or out.is_symlink():
@@ -675,7 +675,7 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
             _write(root / "workload-inventory.json", workloads)
             sites = workloads["sites"]
         outcomes = search(design, functional if overloads is None else overloads, jobs=jobs, sites=sites)
-        kept = _telling(design, outcomes) if seed is None else fresh_draws(design, outcomes, seed, jobs)
+        kept, refused = (_telling(design, outcomes), {}) if seed is None else fresh_draws(design, outcomes, seed, jobs)
         rows, mappings = _capture(root, design, kept, jobs), []
         if seed is None:
             mappings += [_mapping(root, design, name, outcomes, rows) for name in design.software["mappings"]]
@@ -698,6 +698,8 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
             "A call that returns one float for each integer also runs unrounded, and between two float tensors",
             "overloads": dict(sorted(found.items())),
             "mappings": mappings,
+            "refused_draws": refused,
+            "untried_workload_calls": workload_calls(sites)[1],
             "cases": rows,
         }
         if bundles:
