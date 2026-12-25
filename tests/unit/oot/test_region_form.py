@@ -41,7 +41,7 @@ def starter(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def drawn(starter):
-    return probe.draw(21, 3, kinds=("dispatch_region",), max_dim=40, unit="gemmini", manifest=load(starter),
+    return probe.draw(24, 3, kinds=("dispatch_region",), max_dim=40, unit="gemmini", manifest=load(starter),
                       design=GEMMINI)
 
 
