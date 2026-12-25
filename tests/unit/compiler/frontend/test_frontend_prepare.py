@@ -51,41 +51,20 @@ def test_fp32_program_is_prepared_unchanged():
     assert program.census["prepared"]["integer_contractions"] == 0
 
 
-def test_as_authored_bf16_bundle_can_be_prepared_and_replayed(tmp_path):
-    import json
-    import struct
-
+def test_as_authored_bf16_bundle_can_be_prepared_and_replayed(authored_bundle):
     import numpy as np
 
     from merlin.compiler.frontend.prepare import prepare_program
-    from merlin.infra.artifacts import file_sha256
     from merlin.verification.numerical import load_arguments
     from merlin.verification.reference import evaluate
 
-    directory = tmp_path / "forward"
-    directory.mkdir()
-    (directory / "model.mlir").write_text("""
+    words = np.array([0x8000, 0x3F81], dtype="<u2")
+    bundle = open_bundle(authored_bundle("""
     builtin.module {
       func.func @forward(%x: tensor<2xbf16>) -> tensor<2xbf16> {
         func.return %x : tensor<2xbf16>
       }
-    }""")
-    words = np.array([0x8000, 0x3F81], dtype="<u2")
-    for file, key in (("inputs.safetensors", "x"), ("outputs.safetensors", "out0")):
-        header = json.dumps({key: {"dtype": "BF16", "shape": [2],
-                                   "data_offsets": [0, words.nbytes]}}).encode()
-        (directory / file).write_bytes(struct.pack("<Q", len(header)) + header + words.tobytes())
-    tensor = {"index": 0, "dtype": "bf16", "shape": [2]}
-    files = ("model.mlir", "inputs.safetensors", "outputs.safetensors")
-    manifest = {"schema": "m2m.bundle", "format": "as_authored", "workload": {"name": "bf16"}, "programs": [{
-        "name": "forward", "dir": "forward", "entry": "forward",
-        "census": {"integer_contractions": 0},
-        "arguments": [{**tensor, "key": "x", "name": "x", "kind": "input", "source": "inputs.safetensors"}],
-        "results": [{**tensor, "key": "out0", "golden": "outputs.safetensors"}],
-        "files": {name: {"sha256": file_sha256(directory / name)} for name in files},
-    }]}
-    (tmp_path / "bundle.json").write_text(json.dumps(manifest))
-    bundle = open_bundle(tmp_path)
+    }""", {"x": (words, "bf16")}, [(words, "bf16")]))
     with pytest.raises(FrontendRefusal) as error:
         prepare(bundle)
     assert ("C06", "received") in _errors(error.value)
@@ -190,7 +169,70 @@ def test_noncanonical_integer_contraction_is_refused(bundle_copy):
     rewrite("model.mlir", lambda t: t.replace('"arith.addi"(%', '"arith.subi"(%', 1))
     with pytest.raises(FrontendRefusal) as error:
         prepare(open_bundle(root))
-    assert {("C09", "received"), ("C10", "received")} & _errors(error.value)
+    assert ("C10", "received") in _errors(error.value)
+
+
+@pytest.mark.parametrize("element,widen", [("i8", None), ("i32", None), ("i64", None), ("i8", "extui")])
+def test_other_integer_products_stay_on_the_host_beside_a_dispatched_one(authored_bundle, element, widen):
+    import numpy as np
+
+    from merlin.api import lower
+    from merlin.compiler.placement.outlined import dispatches
+    from merlin.contracts import load_design
+    from merlin.verification.reference import evaluate
+
+    maps = ", ".join(f"affine_map<(m, n, k) -> {axes}>" for axes in ("(m, k)", "(k, n)", "(m, n)"))
+    # Each product wraps in its own type, or widens unsigned codes. The i32 and i64 values do not fit in fewer bits.
+    out = "i32" if widen else element
+    factors = (f"%ue = arith.{widen} %u : i8 to i32\n          %ve = arith.{widen} %v : i8 to i32\n"
+               "          %q = arith.muli %ue, %ve : i32" if widen else f"%q = arith.muli %u, %v : {element}")
+    text = f"""
+    builtin.module {{
+      func.func @forward(%x: tensor<4x4xi8>, %w: tensor<4x4xi8>, %a: tensor<4x4x{element}>)
+          -> (tensor<4x4xi32>, tensor<4x4x{out}>) {{
+        %zero = arith.constant 0 : i32
+        %start = tensor.splat %zero : tensor<4x4xi32>
+        %placed = linalg.generic {{indexing_maps = [{maps}], iterator_types = ["parallel", "parallel", "reduction"]}}
+            ins(%x, %w : tensor<4x4xi8>, tensor<4x4xi8>) outs(%start : tensor<4x4xi32>) {{
+        ^bb0(%l: i8, %r: i8, %acc: i32):
+          %le = arith.extsi %l : i8 to i32
+          %re = arith.extsi %r : i8 to i32
+          %p = arith.muli %le, %re : i32
+          %s = arith.addi %acc, %p : i32
+          linalg.yield %s : i32
+        }} -> tensor<4x4xi32>
+        %none = arith.constant 0 : {out}
+        %begin = tensor.splat %none : tensor<4x4x{out}>
+        %other = linalg.generic {{indexing_maps = [{maps}], iterator_types = ["parallel", "parallel", "reduction"]}}
+            ins(%a, %a : tensor<4x4x{element}>, tensor<4x4x{element}>) outs(%begin : tensor<4x4x{out}>) {{
+        ^bb1(%u: {element}, %v: {element}, %sum: {out}):
+          {factors}
+          %t = arith.addi %sum, %q : {out}
+          linalg.yield %t : {out}
+        }} -> tensor<4x4x{out}>
+        func.return %placed, %other : tensor<4x4xi32>, tensor<4x4x{out}>
+      }}
+    }}"""
+    draw = np.random.default_rng(3)
+    x, w = (draw.integers(-128, 128, (4, 4), dtype=np.int8) for _ in range(2))
+    dtype = np.dtype(element.replace("i", "int"))
+    a = draw.integers(np.iinfo(dtype).min, np.iinfo(dtype).max, (4, 4), dtype=dtype)
+    expected = [x.astype(np.int32) @ w.astype(np.int32), a @ a]
+    if widen:
+        wide = a.view(np.uint8).astype(np.int32)
+        expected[1] = wide @ wide
+    root = authored_bundle(text, {"x": x, "w": w, "a": a}, expected, integer_contractions=2 if widen else 1)
+
+    (program,) = prepare(open_bundle(root))
+    assert [f.count for f in program.warnings if f.rule == "C09" and f.stage == "prepared"] == [1]
+    (lowered,) = lower(root, [load_design(FIXTURES.parents[2] / "examples/designs/gemmini/spec")])
+    module = ir.parse(lowered.text)
+    (dispatch,) = dispatches(module)
+    assert ir.element_type(dispatch.call.operands[0].type) == "i8"
+    assert any(ir.integer_reduction(op) and not ir.integer_contraction(op)
+               for op in ir.entry_function(module).walk())
+    for actual, golden in zip(evaluate(module, [x, w, a]), expected, strict=True):
+        np.testing.assert_array_equal(actual, golden, strict=True)
 
 
 def test_quantize_admission_reads_the_received_op():

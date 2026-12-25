@@ -15,8 +15,9 @@ Rules (E: refuse, W: report):
            extensions, and the element types declared by bound tiles
     C07 E  the module verifies; printing is deterministic and round-trips
     C08 E  arguments and results match the bundle's bound tensors
-    C09 E  every integer multiply-accumulate is a canonical i8 x i8 -> i32 contraction
-    C10 E  integer contractions match the capture (int8: integerized count; fp32: none)
+    C09 W  integer multiply-accumulates that are not canonical i8 x i8 -> i32 contractions; the host runs them
+    C10 E  integer contractions match the capture (int8: integerized count; fp32: none;
+           as authored: the census count, which includes other i8 x i8 -> i32 products)
     C11 W  integer contraction operands come from a quantize or an i8 weight argument
     C12 E  quantization is admitted, each lowered quantize has the canonical body, and the
            int8 conversions marked prov.int8_conversion are 0..n-1 for the n recorded
@@ -172,8 +173,8 @@ def _structure_rules(module: ModuleOp, program: Program, checker: _Checker, *, r
                    for key in ("static_offsets", "static_sizes", "static_strides")):
                 bad_slices.append(op)
     checker.check("C18", "E", bad_slices, "static slice arrays shorter than the source rank")
-    checker.check("C09", "E", [op for op in module.walk() if ir.integer_reduction(op) and not ir.integer_contraction(op)],
-                  "integer multiply-accumulates that are not canonical i8 x i8 -> i32 contractions")
+    checker.check("C09", "W", [op for op in module.walk() if ir.integer_reduction(op) and not ir.integer_contraction(op)],
+                  "integer multiply-accumulates the host runs: not canonical i8 x i8 -> i32 contractions")
     reductions = Counter()
     for op in module.walk():
         if (op.name == "linalg.generic" and "reduction" in str(op.iterator_types)
@@ -236,8 +237,9 @@ def _contraction_rules(module: ModuleOp, program: Program, numerics: str, checke
     expected = record.get("integer_contractions", record.get("integerized", 0)) if numerics == "int8" else 0
     if numerics == "as_authored":
         expected = program.record.get("census", {}).get("integer_contractions")
-    checker.check("C10", "E", [f"{len(contractions)} integer contractions, capture records {expected}"]
-                  if len(contractions) != expected else [], "integer contraction count differs from the capture")
+    count = sum(map(ir.byte_product, module.walk())) if numerics == "as_authored" else len(contractions)
+    checker.check("C10", "E", [f"{count} integer contractions, capture records {expected}"]
+                  if count != expected else [], "integer contraction count differs from the capture")
     untraced = [op for op in contractions if {_trace_to_source(v) for v in op.inputs} - {"quantize", "argument"}]
     checker.check("C11", "W", untraced, "integer contraction operands not traced to a quantize or i8 weight")
 
