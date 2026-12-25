@@ -7,12 +7,12 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from merlin.testgen.support.registry import (  # noqa: E402
-    Call, FloatBoundary, Program, Returned, Slot, candidate_calls, drawn, emptied, join_traced, matrix_calls,
+    Call, FloatBoundary, Program, Returned, Slot, candidate_calls, drawn, elements, emptied, join_traced, matrix_calls,
     probe_shapes, rescaled, resized, runs, screen, told_apart, widened, workload_calls,
 )
 from merlin.contracts import load_design  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
-    _draw, _limit_calls, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
+    LIMIT_ELEMENTS, _draw, _limit_calls, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
     search, tile_edge,
 )
 
@@ -139,6 +139,19 @@ def test_limit_calls_cross_each_store_and_running_sum_of_the_design(scale):
     assert crossed == {*design.software["memories"], "partial_sum"}
     memory = design.software["memories"]["scratchpad"]
     assert largest == memory["bytes"] // memory["row_elements"] + 1
+
+
+def test_every_operator_that_holds_an_operand_crosses_the_operand_store():
+    design = load_design("examples/designs/gemmini/spec")
+    held = (Call("aten.mm.default", (Slot((17, 18)), Slot((18, 19)))), Call("aten.linear.default", (Slot((17, 18)), Slot((17, 18)))),
+            Call("aten.conv2d.default", (Slot((2, 34, 7, 7)), Slot((18, 17, 3, 3)), None, (1, 2), (1, 2), (1, 2), 2)))
+    passed = Call("aten.permute.default", (Slot((17, 18)), (1, 0))), Call("aten.t.default", (Slot((17, 18)),))
+    record = {call: attempt(design, call, torch.int8, torch.int32, (torch.int8, torch.int32)) for call in held + passed}
+    empty = Call("aten.mm.default", (Slot((0, 18)), Slot((18, 19)))), torch.int32, record[held[0]] | {"empty": [(0, 18)]}
+    limited = list(limit_witnesses(design, [empty, *((c, torch.int32, r) for c, r in record.items())]))
+    crossed = {call.overload for call, _, r in limited if "scratchpad:input0" in r["past"]}
+    assert crossed == {*(call.overload for call in held), "aten.permute.default"}
+    assert max(elements(call, torch.int32) for call, *_ in limited) <= LIMIT_ELEMENTS
 
 
 def test_every_input_is_emptied_together_and_alone():
