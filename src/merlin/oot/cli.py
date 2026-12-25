@@ -611,6 +611,12 @@ def _sites(value: str) -> int | None:
     return count
 
 
+def _positive(value: str) -> int:
+    if (count := int(value)) < 1:
+        raise ValueError(f"must be at least 1, not {value}")
+    return count
+
+
 def _qualify(args) -> int:
     """``merlin oot qualify``: one compiler (``--baseline`` measures its speed against another), or several
     versions graded together (``A B@REV ...``, as ``run`` grades them), on sites or whole phases."""
@@ -652,6 +658,8 @@ def _qualify(args) -> int:
             raise ValueError("--limit-host-work requires --whole-phase")
         if args.exact_float and not args.whole_phase:
             raise ValueError("--exact-float requires --whole-phase")
+        if args.phases is not None and not args.whole_phase:
+            raise ValueError("--phases requires --whole-phase")
         if args.whole_phase:
             if not (args.fidelity or args.engine):  # a whole phase is graded on RTL unless told otherwise; a
                 # compile-only check executes nothing, so any engine of the target will do for its link
@@ -662,6 +670,7 @@ def _qualify(args) -> int:
             options["paired"] = args.paired
             options["limit_host_work"] = args.limit_host_work
             options["exact_float"] = args.exact_float
+            options |= dict(count=args.phases, seed=args.seed, max_work=args.max_macs)
             if args.paired and not (args.fidelity or args.engine):
                 options["fidelity"] = "cycle-approx"
             if args.out:
@@ -1267,6 +1276,8 @@ def register(commands) -> None:
                     help="with --whole-phase on functional Spike: fail a program whose host computes on its data")
     qu.add_argument("--exact-float", action="store_true",
                     help="with --whole-phase: compare floating outputs byte for byte, not within the float policy")
+    qu.add_argument("--phases", type=_positive, metavar="N",
+                    help="with --whole-phase: grade N phases, drawn with --seed from those within --max-macs")
     qu.add_argument("--paired", action="store_true",
                     help="warm, measure and resume the baseline and candidate separately on Annotated Spike")
     qualified = qu.add_mutually_exclusive_group()
@@ -1281,7 +1292,7 @@ def register(commands) -> None:
     _simulator_options(qu, execution.DEFAULT_FIDELITY)
     qu.add_argument("--max-macs", type=int,
                     help=f"skip sites with more multiply-accumulates (default {SITE_MAX_MACS}; 0: no bound; "
-                    "--blocks: no limit)")  # fmt: skip
+                    "--blocks: no limit; --phases: no limit, and tensor elements count too)")  # fmt: skip
     qu.add_argument("--timeout", type=float, default=600.0, help="seconds per compile and per engine run")
     qu.add_argument("--jobs", type=int, help=JOBS_HELP + "; --whole-phase: by default no more phases in flight than "
                     "the engine's run.concurrency")  # fmt: skip
