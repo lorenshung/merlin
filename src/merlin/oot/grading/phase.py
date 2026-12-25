@@ -226,7 +226,8 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
     and ``<out>/baseline/phase-<i>`` with a baseline; ``out`` must be empty or new. ``compile_only``
     compiles and links every phase (forbidden instructions included) and executes none (:class:`CompileOnly`).
     ``count`` grades that many phases, drawn with ``seed`` (default: :func:`~merlin.oot.grading.probe.eval_seed`)
-    from those that take at most ``max_work`` multiply-accumulates and tensor elements.
+    from those that take at most ``max_work`` multiply-accumulates and tensor elements. ``program`` names one phase,
+    or is a set of names.
     """
     seed = None if count is None else eval_seed(seed)
     if paired and baseline is None:
@@ -398,7 +399,8 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
     if places is not None and len(places) != len(found_versions):
         raise ValueError(f"{len(places)} output directories for {len(found_versions)} versions")
     admitted = load_bundle(bundle)
-    phases = [p for p in prepare(admitted) if program is None or p.name == program]
+    wanted = {program} if isinstance(program, str) else program
+    phases = [p for p in prepare(admitted) if wanted is None or p.name in wanted]
     if not phases:
         raise ValueError(f"no captured phase matching {program!r}")
     if count is not None:

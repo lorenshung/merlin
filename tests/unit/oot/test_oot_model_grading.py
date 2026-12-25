@@ -432,6 +432,13 @@ def test_phases_run_at_once_in_their_order_up_to_the_engine_concurrency(tmp_path
         phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / "o", sims=fake["sims"], tools=_tools())
 
 
+def test_one_phase_or_a_set_of_phases_is_chosen_by_name(tmp_path, fake, phases):
+    for out, program, names in (("one", phases[1], phases[1:2]), ("two", {phases[0], phases[2]}, [phases[0], phases[2]])):
+        report = phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / out, sims=fake["sims"],
+                                     tools=_tools(), program=program)
+        assert [check["name"] for check in report["checks"]] == names
+
+
 def test_a_sample_of_phases_follows_the_seed_and_fits_the_bundle(tmp_path, fake, phases, monkeypatch, capsys):
     def sampled(out, seed, count):
         report = phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / out, sims=fake["sims"],
