@@ -308,6 +308,19 @@ class RunConfig:
         """The parameters of ``tool`` the run supplies, by name (resolved ones only)."""
         return {b.param: b.path for b in self.tool_inputs if b.tool == tool and b.path is not None}
 
+    @property
+    def operator_gate(self) -> tuple[str, ...] | None:
+        """The ``merlin oot`` arguments of the gate that grades all of ``operator_programs``, which they name by path."""
+        for tier in self.tiers:
+            argv = tier.argv
+            if (tier.final or tier.advisory or tier.measure or "--phases" in argv
+                    or not {"merlin.oot", "--bundle-env"} <= set(argv)):
+                continue
+            programs = config_env(argv[argv.index("--bundle-env") + 1])
+            if programs and self.operator_programs and Path(programs).resolve() == self.operator_programs:
+                return (*argv[argv.index("merlin.oot") + 1:], "--bundle", str(self.operator_programs))
+        return None
+
     def validate(self) -> None:
         c = self.codex
         c.validate()

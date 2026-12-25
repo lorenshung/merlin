@@ -282,7 +282,10 @@ def tool_input_problems(config: RunConfig, grant: Grant) -> list[str]:
 
 def bindings(config: RunConfig, grant: Grant) -> dict[str, dict[str, Path]]:
     """The inputs the broker supplies in this arm: the bound parameters of granted tools only."""
-    return {t: config.bound(t) for t in grant.names if config.bound(t)}
+    found = {t: config.bound(t) for t in grant.names if config.bound(t)}
+    if "oot" in grant.names and config.operator_gate:
+        found.setdefault("oot", {})["gate"] = config.run_dir / "broker" / "operator-gate.json"
+    return found
 
 
 def tool_input_records(config: RunConfig, grant: Grant) -> dict[str, dict[str, dict]]:
@@ -547,6 +550,8 @@ class Architect:
         prompt_dir.mkdir(exist_ok=True)
         if guide_records:
             write_json(prompt_dir / "optimization-guides.json", guide_records)
+        if gate := self.bindings.get("oot", {}).get("gate"):
+            write_json(gate, cfg.operator_gate)
         sessions = {}
         for role in self.loop.roles:
             subagent = ROLES[role]

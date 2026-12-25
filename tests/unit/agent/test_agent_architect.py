@@ -14,10 +14,13 @@ from tests.assertions import raises
 from scripted import EXAMPLE, RIGHT, TRUNCATES, WRONG, ScriptedRunner, report, review
 
 from merlin.agent import Architect, ConfigError, Experiment, RunError, StopReason, load_config
+from merlin.agent.architect import bindings
 from merlin.agent.codex import TurnStatus, Usage
 from merlin.agent.codex.tools import SKILLS_DIR
 from merlin.agent.config import Objective
 from merlin.agent.nodes.steps.grade import Grade
+from merlin.agent.nodes.tools import TOOLS
+from merlin.agent.nodes.tools.broker import Broker, _run as run_tool
 from merlin.agent.prices import Price
 from merlin.agent.state import RoundRecord, RunState
 from merlin.agent.subagents import REPORT_SCHEMA, REVIEW_SCHEMA
@@ -489,6 +492,95 @@ def test_the_functional_experiment_starts_with_the_derived_operator_tests(tmp_pa
     assert (started / "tests/case-000/program.mlir").read_text() == "tests/case-000/program.mlir"
     assert not (started / "programs").exists()
     assert (tmp_path / "draw/programs").resolve() in arch.deny
+
+
+@pytest.fixture
+def operator_check(tmp_path, functional, monkeypatch):
+    """The author's operator check in a run whose ``b`` and ``c`` fail; ``graded`` lists what reached the grader."""
+    config, support = functional
+    bundle = support / "programs"
+    for directory, names in ((bundle, "abc"), (tmp_path / "draw/programs", "xyz")):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "bundle.json").write_text(json.dumps({"programs": [{"name": name} for name in names]}))
+    arch = Architect(config, runners={"author": ScriptedRunner(config.workspace, [])})
+    arch.run_dir.mkdir()
+    server, = arch._sessions(RunState("functional"))["author"].toolset.mcp
+    config.workspace.mkdir()
+    broker = Broker([TOOLS["oot"]], config.workspace, arch.deny, None, arch.bindings, scratch=tmp_path / "scratch")
+    graded, wrong = [], {"b": "2 wrong elements", "c": "9.00 bytes of data (limit 0.5)"}
+
+    def qualify_phase(repo, bundle, *, program=None, out=None, **options):
+        names = [p["name"] for p in json.loads((bundle / "bundle.json").read_text())["programs"]]
+        names = [name for name in names if program is None or name in program]
+        graded.append((repo, bundle, names, options))
+        checks = [{"name": name, "passed": name not in wrong, "detail": wrong.get(name, "")} for name in names]
+        return {"passed": all(c["passed"] for c in checks), "summary": "", "checks": checks}
+
+    monkeypatch.setattr("merlin.oot.grading.phase.qualify_phase", qualify_phase)
+
+    def check(cases):
+        argv = ["operators", str(config.workspace), "--cases", cases, "--gate", str(arch.bindings["oot"]["gate"])]
+        code, text = run_tool(TOOLS["oot"], argv)
+        return code, json.loads(text) if text.startswith("{") else text
+
+    return SimpleNamespace(arch=arch, server=server, broker=broker, check=check, graded=graded, wrong=wrong,
+                           bundle=bundle)
+
+
+def test_the_authors_operator_check_is_the_operator_gate(operator_check, capsys):
+    from merlin.oot.cli import main
+
+    code, reply = operator_check.check("all")
+    assert code == 1 and reply["failing"] == operator_check.wrong
+    (tier,) = [t for t in operator_check.arch.config.tiers if t.name == "operators"]
+    assert main([*tier.argv[3:], str(operator_check.arch.config.workspace)]) == 0
+    assert operator_check.graded[0] == operator_check.graded[1]
+    assert operator_check.graded[0][3]["limit_host_work"] and operator_check.graded[0][3]["exact_float"]
+
+
+def test_the_operator_check_repeats_what_failed(operator_check):
+    assert "no case failed" in operator_check.check("failed")[1]
+    operator_check.check("all")
+    del operator_check.wrong["b"]
+    assert operator_check.check("a,b")[0] == 0
+    code, reply = operator_check.check("failed")
+    assert code == 1 and list(reply["failing"]) == ["c"]
+    assert [names for *_, names, _ in operator_check.graded] == [["a", "b", "c"], ["a", "b"], ["c"]]
+
+
+def test_the_operator_check_cannot_reach_the_fresh_draw(tmp_path, operator_check):
+    draw = tmp_path / "draw/programs"
+    assert draw in operator_check.arch.deny
+    assert str(draw) not in operator_check.arch.bindings["oot"]["gate"].read_text()
+    assert not any(str(draw) in value for value in operator_check.server.env.values())
+    for name in ("x", str(draw), f"a,{draw / 'x'}"):
+        code, text = operator_check.check(name)
+        assert code == 2 and "no operator program" in text
+    for argument in ({"gate": str(draw)}, {"bundle": str(draw)}, {"repo": str(draw)}):
+        text, error = operator_check.broker.call("oot_operators", {"cases": "all", **argument})
+        assert error and text.startswith("refused")
+    assert not operator_check.graded
+    config = operator_check.arch.config
+    final_first = dataclasses.replace(config, tiers=config.tiers[::-1])
+    assert final_first.operator_gate == config.operator_gate
+    only_final = dataclasses.replace(config, tiers=tuple(t for t in config.tiers if t.final))
+    assert only_final.operator_gate is None
+
+
+def test_the_operator_check_is_served_as_a_job_when_the_run_has_the_programs(operator_check):
+    assert "oot_operators" in operator_check.server.tools
+    broker = operator_check.broker
+    tools = {t["name"]: t for t in broker.handle({"id": 1, "method": "tools/list"})["result"]["tools"]}
+    assert set(tools["oot_operators"]["inputSchema"]["properties"]) == {"repo", "cases"}
+    broker.jobs.command = lambda tool, argv: [sys.executable, "-c", "print('graded')"]
+    try:
+        text, error = broker.call("oot_operators", {"cases": "a"})
+        assert not error and json.loads(text)["state"] in ("queued", "running")
+        assert "graded" in broker.call("oot_result", {"job": json.loads(text)["job"], "wait_s": 20})[0]
+    finally:
+        broker.close()
+    config = dataclasses.replace(operator_check.arch.config, operator_programs=None)
+    assert "gate" not in bindings(config, operator_check.arch.grant).get("oot", {})
 
 
 def test_an_operator_notice_is_delivered_once_and_kept_with_its_round(tmp_path):

@@ -12,6 +12,10 @@ agent cannot point a run at another ``sims/`` directory. The variables that sele
 programs or the baseline are removed from their environment (:data:`HIDDEN_ENV`), and
 they never read them.
 
+``operators`` is not a sample: it runs the command of the run's own operator gate (``RunConfig.operator_gate``)
+on the public derived programs, or on some of them, so its verdict is the gate's. The run binds that command, which
+names the programs, so no argument of the agent's reaches another bundle.
+
 ``run`` may also go to the background (``wait: false``): the broker queues it as a job on a
 snapshot of the repository and returns a job id; ``oot_status`` and ``oot_result`` report on it
 (:mod:`merlin.agent.nodes.tools.jobs`). Either way the run takes the shared CPU allowance at the
@@ -21,18 +25,22 @@ and its outputs go to the session's scratch directory (``$MERLIN_AGENT_SCRATCH``
 
 from __future__ import annotations
 
+import argparse
 import contextlib
+import io
 import json
 import os
 import tempfile
 from pathlib import Path
 
+from merlin.agent.codex.transcript import write_json
 from merlin.agent.nodes import cpu
 from merlin.agent.nodes.tools.base import Action, Param, ToolSpec, Transport
 from merlin.agent.nodes.tools.jobs import MAX_WAIT_S, SCRATCH_ENV
 from merlin.common import cpu_pool
 
 MAX_COUNT, MAX_DIM, TIMEOUT_S = 4, 32, 120.0
+DETAIL_CHARS = 15_000  # of failure details in one reply, below the broker's cap on output
 PUBLIC_SEED = 0
 # Agent seeds draw from [2^30, 2^31); evaluation seeds must lie below 2^30 (RunConfig.validate).
 SEED_SPACE = 2**30
@@ -108,20 +116,38 @@ TOOLS = (
                 background=True,
             ),
             Action(
+                "oot_operators",
+                "Grade the compiler on the derived operator programs with the grader's own operator check: the same "
+                "programs, options and limits, so the verdict is the grader's. Returns every failing case with the "
+                "grader's detail. It always runs as a background job on a snapshot of the repository as it is now and "
+                "returns a job id: keep working, and collect it with oot_result.",
+                ("operators",),
+                (
+                    Param("repo", "path", "repository root (default: the workspace)", positional=True),
+                    Param("cases", "str", "case names, comma-separated; failed: those that failed when they last ran "
+                          "here; all: every case", required=True),
+                    Param("gate", "path", "the operator check of this run", required=True),
+                ),
+                background=True,
+                detached=True,
+                requires_bound=("gate",),
+                workspace_repo=True,
+            ),
+            Action(
                 "oot_status",
-                "State of background oot_run jobs: queued (with position in the queue), running, or done; with "
+                "State of background oot jobs: queued (with position in the queue), running, or done; with "
                 "how many run at once and how busy the machine is. Without job, every job of this session.",
                 (),
-                (Param("job", "str", "a job id from oot_run(wait=false) (default: all jobs)"),),
+                (Param("job", "str", "a job id from oot_run(wait=false) or oot_operators (default: all jobs)"),),
                 job="status",
             ),
             Action(
                 "oot_result",
-                "The result of a background oot_run job, the same reply oot_run gives when it waits. If the job is "
-                "not done within wait_s seconds, returns its status instead; call again later.",
+                "The result of a background job of oot_run (the same reply it gives when it waits) or oot_operators. "
+                "If the job is not done within wait_s seconds, returns its status instead; call again later.",
                 (),
                 (
-                    Param("job", "str", "a job id from oot_run(wait=false)", required=True),
+                    Param("job", "str", "a job id from oot_run(wait=false) or oot_operators", required=True),
                     Param("wait_s", "int", f"seconds to wait for it to finish, at most {MAX_WAIT_S} (default 60; "
                           "0 only looks)"),
                 ),
@@ -140,6 +166,11 @@ def register(commands) -> None:
     commands.choices["probe"].set_defaults(func=_probe, seed=PUBLIC_SEED)
     commands.choices["run"].set_defaults(func=_run, count=2, max_dim=16, seed=PUBLIC_SEED)
     commands.choices["offload"].set_defaults(func=_offload, count=2, max_dim=16, seed=PUBLIC_SEED)
+    operators = commands.add_parser("operators")
+    operators.add_argument("repo", type=Path)
+    operators.add_argument("--cases", required=True)
+    operators.add_argument("--gate", type=Path, required=True)
+    operators.set_defaults(func=_operators)
 
 
 def agent_seed(seed: int | None) -> int:
@@ -164,6 +195,52 @@ def _offload(args) -> int:
     args.seed, args.sandbox, args.out = agent_seed(args.seed), True, None
     with _without(HIDDEN_ENV):
         return offload(args)
+
+
+def _operators(args) -> int:
+    """Run the gate's command on the chosen cases; report, and remember beside the command, those that fail."""
+    from merlin.oot import cli
+
+    parser = argparse.ArgumentParser()
+    cli.register(parser.add_subparsers(required=True))
+    gate = parser.parse_args(json.loads(args.gate.read_text()))
+    known = [p["name"] for p in json.loads((gate.bundle / "bundle.json").read_text())["programs"]]
+    record = args.gate.with_name("operator-failures.json")
+
+    def failures() -> set[str]:
+        return set(json.loads(record.read_text())) if record.is_file() else set()
+
+    named = {"all": set(known), "failed": failures()}.get(args.cases)
+    chosen = {name.strip() for name in args.cases.split(",") if name.strip()} if named is None else named
+    if unknown := sorted(chosen - set(known)):
+        print(f"error: no operator program {', '.join(unknown)}; the names run from {known[0]} to {known[-1]}")
+        return 2
+    if not chosen:
+        print("error: no case failed when it last ran here; name cases, or ask for all")
+        return 2
+    output = io.StringIO()
+    with tempfile.TemporaryDirectory(dir=os.environ.get(SCRATCH_ENV) or None) as out:
+        gate.repo, gate.out, gate.verdict = [args.repo], Path(out), True
+        gate.program = None if args.cases == "all" else chosen
+        with _without(HIDDEN_ENV), contextlib.redirect_stdout(output):
+            if code := gate.func(gate):
+                return code
+    verdict = json.loads(output.getvalue())
+    passed = {c["name"] for c in verdict["checks"] if c["passed"]}
+    left = failures() - chosen | chosen - passed
+    write_json(record, sorted(left))
+    details, others, room = {}, [], DETAIL_CHARS
+    for check in verdict["checks"]:
+        if check["passed"]:
+            continue
+        room -= len(check["detail"])
+        if room > 0:
+            details[check["name"]] = check["detail"]
+        else:
+            others.append(check["name"])
+    print(json.dumps({"passed": verdict["passed"], "summary": verdict["summary"], "failing": details,
+                      "failing_without_detail": ",".join(others), "failed_when_last_run": len(left)}, indent=1))  # fmt: skip
+    return 0 if verdict["passed"] else 1
 
 
 @contextlib.contextmanager
