@@ -400,7 +400,9 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
         raise ValueError(f"{len(places)} output directories for {len(found_versions)} versions")
     admitted = load_bundle(bundle)
     wanted = {program} if isinstance(program, str) else program
-    phases = [p for p in prepare(admitted) if wanted is None or p.name in wanted]
+    chosen = admitted if wanted is None else replace(
+        admitted, programs=tuple(p for p in admitted.programs if p.name in wanted))
+    phases = [p for p in prepare(chosen) if wanted is None or p.name in wanted]
     if not phases:
         raise ValueError(f"no captured phase matching {program!r}")
     if count is not None:

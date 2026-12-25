@@ -439,6 +439,15 @@ def test_one_phase_or_a_set_of_phases_is_chosen_by_name(tmp_path, fake, phases):
         assert [check["name"] for check in report["checks"]] == names
 
 
+def test_only_the_chosen_phases_are_prepared(tmp_path, fake, phases, monkeypatch):
+    prepared, prepare = [], phase.prepare
+    monkeypatch.setattr(phase, "prepare", lambda bundle: prepared.append(len(bundle.programs)) or prepare(bundle))
+    for name in ("forward", "forward_b"):  # the bundle itself holds only the first
+        phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / name, sims=fake["sims"], tools=_tools(),
+                            program=name)
+    assert prepared == [1, 0]
+
+
 def test_a_sample_of_phases_follows_the_seed_and_fits_the_bundle(tmp_path, fake, phases, monkeypatch, capsys):
     def sampled(out, seed, count):
         report = phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / out, sims=fake["sims"],
