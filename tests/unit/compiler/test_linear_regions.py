@@ -85,6 +85,21 @@ def test_an_imported_linear_program_becomes_one_verified_dispatch(function, shap
     assert_same_values(result, source, random_inputs(source))
 
 
+def test_a_sum_of_saturated_sums_is_a_region_of_its_own():
+    def program(torch, x, y):
+        def narrow(value):
+            return value.round().clamp(-128, 127).to(torch.int8)
+
+        total = narrow((x.int() + y.int()).float() * 0.5)
+        return narrow(torch.nn.functional.adaptive_avg_pool2d(total.float(), (5, 5)))
+
+    source = imported(program, (1, 3, 8, 8), (1, 3, 8, 8))
+    result = place(source)
+    assert [row.mapping for row in regions(result)] == ["accumulate", "accumulate"]
+    assert result.record["interface"]["host_ops"] == 0
+    assert_same_values(result, source, random_inputs(source))
+
+
 def test_products_with_constant_matrices_may_form_a_region():
     source = imported(lambda t, x: t.nn.functional.interpolate(x[None].float(), scale_factor=2)[0].to(t.int8), (3, 4, 5))
     result = place(source)
