@@ -24,7 +24,7 @@ RIGHT = f"echo '{engines.MARKER} cycles=5 mismatches=0'"
 WRONG = f"echo '{engines.MARKER} cycles=5 mismatches=2'; exit 1"
 HANG = "exec sleep 60"
 CYCLE_LIMIT = "echo 'out of cycles'; exit 124"
-TRAP = "echo 'bad trap'; kill -SEGV $$"
+TRAP = "echo 'bad trap'; kill -TERM $$"  # not SEGV: a crash reporter can take longer than LIMIT_S
 LIMIT_S = 2
 
 
