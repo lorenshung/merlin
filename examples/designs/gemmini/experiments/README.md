@@ -6,6 +6,42 @@
 | [Compiler study](compiler/) | Build an OOT compiler, check correctness and offload, and tune performance on workload families and captured phases |
 | [Replay tools](replay/) | Reproduce selected numerical and compiler checks |
 
+## Generate the functional compiler
+
+The repository holds no finished Gemmini compiler. An agent writes one from an empty starter, against tests that Merlin derives from the design.
+
+1. Install Merlin, LLVM and the simulators as in the [main README](../../../../README.md). Set `MERLIN_EXT_CHIPYARD`, `MERLIN_MLIR_INSTALL` and `MERLIN_EXT_SPIKE_TIMING`. Point `MERLIN_M2M_DIR` at a checkout of the `model2mlir-frontend` commit in [sources.lock.json](../../../../sources.lock.json). Install and log in to the author's command line tool.
+2. Derive the public tests, and a second draw that the author cannot read. Choose your own seed and keep it out of the run directory.
+
+   ```sh
+   SPEC=examples/designs/gemmini/spec
+   CONFIG=examples/designs/gemmini/experiments/compiler/run-claude-functional.json
+   CAPTURES=tests/fixtures/frontend
+   merlin design support "$SPEC" --out "$WORK/derived" --bundle $CAPTURES/int8 --bundle $CAPTURES/fp32 \
+     --bundle $CAPTURES/attention-int8 --bundle $CAPTURES/session-int8
+   merlin design support "$SPEC" --seed "$SEED" --out "$WORK/fresh"
+   ```
+
+3. Bind the inputs, and list what the author may read. The sandbox then hides everything else outside the system directories, `/tmp` included.
+
+   ```sh
+   export MERLIN_OPERATOR_PROGRAMS="$WORK/derived/programs" MERLIN_FRESH_OPERATOR_PROGRAMS="$WORK/fresh/programs"
+   mkdir -p "$WORK/no-facts" "$WORK/tmp"
+   export MERLIN_GEMMINI_FACTS="$WORK/no-facts" TMPDIR="$WORK/tmp" CLAUDE_CODE_TMPDIR="$WORK/tmp"
+   export MERLIN_AGENT_ALLOW="$TMPDIR:$PWD/$SPEC:$MERLIN_MLIR_INSTALL:$MERLIN_EXT_CHIPYARD/.conda-env/riscv-tools:$HOME/.local:$HOME/.cache"
+   merlin agent doctor "$CONFIG"
+   ```
+
+4. Start the run. This one stops writing after two hours and then grades the best version on the hidden draw and on Verilator.
+
+   ```sh
+   merlin agent run "$CONFIG" --run-dir "$WORK/run" --authoring-seconds 7200
+   merlin agent status "$WORK/run"
+   merlin oot export "$WORK/run" "$WORK/compiler"
+   ```
+
+The [grader guide](compiler/grader/README.md) explains each tier.
+
 ## Prepare a compiler study
 
 [Notebook 02](../../../tutorials/02-experiment-prep.ipynb) generates the design, numerical cases, RTL facts and dispatch catalogs. [Notebook 02c](../../../tutorials/02c-coverage-and-study-handoff.ipynb) checks the development and qualification captures and writes a pinned preflight receipt. The preparation manifest is [compiler/preparation.json](compiler/preparation.json).
