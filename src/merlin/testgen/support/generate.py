@@ -314,7 +314,7 @@ def _proves(overload, record):
              tuple(max(-2, min(w, 2)) for w in record.get("weights", ())),
              tuple((scale < 0, abs(scale) > 1) for scale in scales), record.get("relu", False)),
             ("written", *mapped, record["written_as"], rounds), ("overload", overload),
-            *(("past", *mapped, limit) for limit in record["past"]), *([("empty", overload)] if "empty" in record else ()),
+            *(("past", *mapped, record.get("tiled"), limit) for limit in record["past"]), *([("empty", overload)] if "empty" in record else ()),
             *(("told", overload, name) for name in record.get("told", ())),
             *([("wide", overload, record["written_as"])] if record["form"] == "wide" else ()),
             *([("long", overload)] if record["long"] else ())}

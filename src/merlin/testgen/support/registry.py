@@ -344,6 +344,12 @@ def resized(call, sizes):
     return replace(call, args=change(call.args), kwargs=change(call.kwargs), source="limit")
 
 
+def lengthened(call, length):
+    """The same call with another length for the first axis of its first input alone."""
+    first, *rest = call.slots()
+    return replace(_with_slots(call, [replace(first, shape=(length, *first.shape[1:])), *rest]), source="limit")
+
+
 def drawn(call, rng, tile, longest=None):
     """The same call with random lengths for the axes that cross the tile, one random number, and random inputs.
 
@@ -439,6 +445,17 @@ def accept(call, dtypes, refusals):
         else:
             accepted[dtype] = signature
     return accepted
+
+
+def elements(call, dtype):
+    """How many elements the inputs and results of a call hold together, or none when the abstract kernel refuses it."""
+    try:
+        with warnings.catch_warnings(), torch.no_grad():
+            warnings.simplefilter("ignore")
+            inputs = _meta(call, dtype)
+            return sum(t.numel() for t in (*inputs, *tensors_of(call(*inputs))))
+    except Exception:
+        return 0
 
 
 def runs(call, dtypes):

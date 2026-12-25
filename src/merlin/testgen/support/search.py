@@ -29,6 +29,7 @@ REFUSED_IMPORTS = 4
 WITNESSES = 2
 PROBED = 8
 MEMORY_BYTES = 8 << 30  # Of one worker. Some PyTorch kernels fill any size that an integer argument asks for.
+LIMIT_ELEMENTS = 1 << 21  # Of all the inputs and results of a call that crosses a hardware limit.
 DRAWN = 3
 DRAWN_TRIES = 24
 TIMEOUT_S = 60
@@ -130,8 +131,12 @@ def _past(design, arrays, results):
 
 
 def _limit_calls(design, call):
-    """Small versions of a probed call that may cross one hardware limit each, by one long axis."""
-    from merlin.testgen.support.registry import resized, tile_axes
+    """Small versions of a probed call that may cross one hardware limit each, by one long axis.
+
+    An operator that needs its other axes, like a convolution, gets only a longer first axis of its first input, and so
+    does one whose other input would grow with that axis.
+    """
+    from merlin.testgen.support.registry import lengthened, resized, tile_axes
 
     narrow, _ = probe_types(design)
     axes = tile_axes(tile_edge(design))
@@ -141,6 +146,10 @@ def _limit_calls(design, call):
     for _, rows, _, _ in _stores(design):
         for axis in axes:
             yield resized(call, dict.fromkeys(axes, 1) | {axis: rows + 1})
+    for _, rows, width, sums in _stores(design):
+        first = next((s.shape for s in call.slots() if s.role == "data" and len(s.shape) > 1), None)
+        if first and not sums:
+            yield lengthened(call, rows // (math.prod(first[1:-1]) * math.ceil(first[-1] / width)) + 1)
 
 
 def _classify(design, module, sites, overload):
@@ -322,7 +331,7 @@ def _probe(design, types, item):
             reasons[result] += 1
         else:
             typed.append((call, wide, result))
-    found = [*_lengthened(design, types, [*told, *found]), *told, *found, *typed]
+    found = [*told, *found, *typed, *_lengthened(design, types, [*told, *found])]
     return [*found, *_float_forms(design, narrow, wide, found)], reasons
 
 
@@ -498,8 +507,13 @@ def search(design, overloads=None, *, jobs=None, sites=()):
 
 
 def limit_witnesses(design, found):
-    """For each mapping and exit, the ways that the first probed call able to crosses a hardware limit."""
+    """For each mapping and exit, the ways that the first probed call able to crosses a hardware limit.
+
+    An operator with a tile mapping holds an operand in local memory, so each one of these crosses the limits itself.
+    """
     import torch
+
+    from merlin.testgen.support.registry import elements
 
     if not found:
         return
@@ -507,13 +521,17 @@ def limit_witnesses(design, found):
     crossed = set()
     for call, compute, record in found:
         mapped = record["mapping"], record["exit"]
-        if mapped in crossed or call.source == "workload":
+        tiled = call.overload if record["mapping"] in design.software["mappings"] else None
+        if (*mapped, tiled) in crossed or call.source == "workload" or "empty" in record:
             continue
         for limited in _limit_calls(design, call):
+            if not 0 < elements(limited, compute) <= LIMIT_ELEMENTS:
+                continue
             result = attempt(design, limited, narrow, compute, (narrow, wide))
             if not isinstance(result, str) and result["past"] and (result["mapping"], result["exit"]) == mapped:
-                crossed.add(mapped)
-                yield limited, compute, result
+                if not tiled or any(":input" in limit for limit in result["past"]):
+                    crossed.add((*mapped, tiled))
+                yield limited, compute, result | {"tiled": tiled}
 
 
 def fresh_draws(design, outcomes, seed, jobs):
