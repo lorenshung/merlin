@@ -94,10 +94,12 @@ def test_exact_floats_fail_one_wrong_element_that_the_float_policy_accepts(exact
     ("", None),
     ("x[4] += 1;", "changed its input"),
     ("for (int i = 0; i < 16; i++) x[i] ^= 0x80;", "changed its input"),
+    ("x[19] = 0;", "wrote outside its input"),
+    ("x[-1] = 0;", "wrote outside its input"),
     ("out[5] = 0;", "wrote outside its result"),
     ("out[-1] = 0;", "wrote outside its result"),
-], ids=["clean", "input", "input-signs", "past-the-end", "before-the-start"])
-def test_a_program_that_writes_outside_its_results_fails(harness, write, damage, tmp_path):
+], ids=["clean", "input", "input-signs", "past-an-input", "before-an-input", "past-the-end", "before-the-start"])
+def test_a_program_that_writes_outside_its_tensors_fails(harness, write, damage, tmp_path):
     x = np.arange(-9, 10, dtype=np.int8)
     params = [Param("x", "i8", x.shape), Param("out", "i32", (5,), output=True)]
     forward = f"void forward(int8_t *x, int32_t *out) {{ for (int i = 0; i < 5; i++) out[i] = x[i]; {write} }}"

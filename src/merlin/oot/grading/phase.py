@@ -45,7 +45,7 @@ def harness(dest, params, inputs, goldens, policy: FloatPolicy = FloatPolicy(), 
     ``.incbin``. The outputs themselves are zero-initialized arrays (no bytes in the ELF) that
     ``merlin_prepare()`` sets to the complement of their expected bytes before the clock starts, so
     every output byte starts different from its golden, including zero and NaN results. Guard zones
-    surround each output, and the inputs must be unchanged after the call.
+    surround each tensor, and the inputs must be unchanged after the call.
     """
     if not goldens:
         raise ValueError("whole-phase grading needs at least one stored result")
@@ -79,14 +79,14 @@ def harness(dest, params, inputs, goldens, policy: FloatPolicy = FloatPolicy(), 
                 )
             name = f"merlin_arg{i}"
             call.append(name)
+            zone, before, after = execution.guard_bytes(value), f"{name}_before", f"{name}_after"
+            guarded.append((f"{'result' if param.output else 'input'} {name}", (before, after), zone))
             if param.output:
                 embed(name + "_expected", value)
-                zone, before, after = execution.guard_bytes(value), f"{name}_before", f"{name}_after"
                 asm.extend([".section .bss", ".balign 64"])
                 for symbol, size in ((before, zone), (name, value.nbytes), (after, zone)):
                     asm.extend([f".globl {symbol}", f"{symbol}:", f".zero {size}"])
                     declarations.append(f"extern unsigned char {symbol}[];")
-                guarded.append((name, (before, after), zone))
                 prepare_lines.append(
                     f"  for (size_t i = 0; i < {value.nbytes}; ++i) "
                     f"{name}[i] = (unsigned char)~{name}_expected[i];\n"
@@ -102,7 +102,11 @@ def harness(dest, params, inputs, goldens, policy: FloatPolicy = FloatPolicy(), 
                         f"      if ({name}[offset] != {name}_expected[offset]) {{ ++bad; break; }}\n    }}\n"
                     )
             else:
+                filled = f".fill {zone}, 1, {execution.GUARD:#x}"
+                asm.extend([".section .rodata", ".balign 64", f".globl {before}", f"{before}:", filled])
                 embed(name, value)
+                asm.extend([f".globl {after}", f"{after}:", filled])
+                declarations.extend(f"extern const unsigned char {symbol}[];" for symbol in (before, after))
                 held.append((name, value))
     declarations.append("static void merlin_prepare(void) {\n" + "".join(prepare_lines) + "}")
     sources = [dest / "harness.c", dest / "capture.S"]
