@@ -405,6 +405,17 @@ for module in sys.argv[1:]:
     return Check(name, "ok" if ok else "fail", detail)
 
 
+def _runners(path: Path) -> set[str]:
+    from merlin.agent.config import ConfigError, load_config, read_settings
+    from merlin.agent.study import load_study
+
+    try:
+        sources = load_study(path).run_configs if "arms" in read_settings(path) else [path]
+        return {load_config(source).codex.runner for source in sources}
+    except (ConfigError, OSError, json.JSONDecodeError):
+        return set()
+
+
 def _config(path: Path, levels: Sequence[int] = ()) -> list[Check]:
     from merlin.agent.architect import resolve_grant
     from merlin.agent.config import ConfigError, load_config, read_settings
@@ -528,4 +539,6 @@ def run(config: Path | None = None, levels: Sequence[int] = ()) -> list[Check]:
         result = step()
         checks += result if isinstance(result, list) else [result]
     checks += _config(config, levels) if config is not None else [_helpers(CodexSettings()), _cpus(CodexSettings())]
+    if checks[0].status == "fail" and config is not None and _runners(config) == {"claude"}:
+        checks[0] = Check("codex CLI", "skip", "the claude runner does not use it; the sandbox checks here need it")
     return checks

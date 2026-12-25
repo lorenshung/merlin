@@ -32,7 +32,7 @@ The repository holds no finished Gemmini compiler. An agent writes one from an e
    merlin agent doctor "$CONFIG"
    ```
 
-4. Start the run. This one stops writing after two hours and then grades the best version on the hidden draw and on Verilator.
+4. Start the run. This one stops writing after two hours and then grades the best version on the hidden draw and on Verilator. A run refuses to start with less than 200 GB of free disk. Set `MERLIN_MIN_FREE`, for example to `30G`, on a smaller machine.
 
    ```sh
    merlin agent run "$CONFIG" --run-dir "$WORK/run" --authoring-seconds 7200
