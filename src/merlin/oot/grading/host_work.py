@@ -10,8 +10,10 @@ A design's software view may state its own limits (:func:`limits`). The defaults
 host-compute audit, which counted the emitted LLVM instead.
 """
 
+import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import NamedTuple
 
@@ -136,7 +138,10 @@ def layout(symbols: str, sections: str):
 
 
 def measure(engine, tools, elf: Path, *, timeout: float, isa=None) -> HostWork:
-    """Rerun a linked whole-phase ELF on functional Spike and count what ``forward`` does on the host."""
+    """Rerun a linked whole-phase ELF on functional Spike and count what ``forward`` does on the host.
+
+    A process of its own reads the log: threads of one Python process would count one program at a time.
+    """
     command = engine.command(tools, elf, isa=isa)
     symbols, sections = (
         subprocess.run([tools.bin / tool, option, elf], capture_output=True, text=True, check=True).stdout
@@ -144,6 +149,26 @@ def measure(engine, tools, elf: Path, *, timeout: float, isa=None) -> HostWork:
     )
     with engine.hold(label="host work"), subprocess.Popen(
         [command[0], "-l", "--log-commits", *command[1:]], cwd=elf.parent, stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE, text=True, errors="replace",
+        stderr=subprocess.PIPE,
     ) as process, watchdog(process, timeout, engine.name):
-        return count(process.stderr, *layout(symbols, sections))
+        counted = subprocess.run([sys.executable, "-m", __name__, json.dumps(layout(symbols, sections))],
+                                 stdin=process.stderr, capture_output=True, text=True)
+        if counted.returncode:
+            raise RuntimeError(f"the host work counter failed: {counted.stderr[-2000:]}")
+        reply = json.loads(counted.stdout)
+        if "problem" in reply:
+            raise ValueError(reply["problem"])
+        return HostWork(**reply)
+
+
+def _main() -> None:
+    sys.stdin.reconfigure(errors="replace")
+    try:
+        reply = count(sys.stdin, *json.loads(sys.argv[1]))._asdict()
+    except ValueError as error:
+        reply = {"problem": str(error)}
+    print(json.dumps(reply))
+
+
+if __name__ == "__main__":
+    _main()
