@@ -177,9 +177,9 @@ def parse_verdict(stdout: str) -> Verdict:
             if not isinstance(score, (int, float)) or isinstance(score, bool):
                 score = (sum(bool(c.passed) for c in checks) / len(checks)) if checks else float(data["passed"])
             metrics = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
-            failed = [check.name for check in checks if check.passed is False]
+            failed = [check.name for check in checks if check.passed is not True]
             if data["passed"] and failed and not data.get("advisory") and "gate" not in data:
-                raise ValueError("the tier printed a pass with failed checks: " + ", ".join(failed))
+                raise ValueError("the tier printed a pass with checks that did not pass: " + ", ".join(failed))
             if data["passed"] and data.get("checks") == [] and not data.get("advisory"):
                 raise ValueError("the tier printed a pass without a check")
             artifacts = tuple(a for a in data.get("artifacts") or () if isinstance(a, dict))

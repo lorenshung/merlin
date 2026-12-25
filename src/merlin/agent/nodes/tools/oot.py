@@ -220,7 +220,7 @@ def _operators(args) -> int:
         return 2
     output = io.StringIO()
     with tempfile.TemporaryDirectory(dir=os.environ.get(SCRATCH_ENV) or None) as out:
-        gate.repo, gate.out, gate.verdict = [args.repo], Path(out), True
+        gate.repo, gate.out, gate.verdict, gate.sandbox = [args.repo], Path(out), True, True
         gate.program = None if args.cases == "all" else chosen
         with _without(HIDDEN_ENV), contextlib.redirect_stdout(output):
             if code := gate.func(gate):

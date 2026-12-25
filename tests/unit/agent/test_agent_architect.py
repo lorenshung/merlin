@@ -14,7 +14,7 @@ from tests.assertions import raises
 from scripted import EXAMPLE, RIGHT, TRUNCATES, WRONG, ScriptedRunner, report, review
 
 from merlin.agent import Architect, ConfigError, Experiment, RunError, StopReason, load_config
-from merlin.agent.architect import bindings
+from merlin.agent.architect import bindings, hidden_paths
 from merlin.agent.codex import TurnStatus, Usage
 from merlin.agent.codex.tools import SKILLS_DIR
 from merlin.agent.config import Objective
@@ -283,7 +283,7 @@ def test_task_paths_fill_the_task_text(tmp_path, monkeypatch):
 
 
 def test_an_allow_list_hides_everything_else_on_the_machine(tmp_path, monkeypatch):
-    from merlin.agent.architect import hidden_paths, unlisted
+    from merlin.agent.architect import unlisted
 
     for name in ("usr/lib", "data/me/tools/llvm", "data/me/answers", "data/you", "scratch"):
         (tmp_path / name).mkdir(parents=True)
@@ -301,8 +301,6 @@ def test_an_allow_list_hides_everything_else_on_the_machine(tmp_path, monkeypatc
 
 
 def test_hidden_paths_cover_records_other_runs_and_the_machine_list(tmp_path, monkeypatch):
-    from merlin.agent.architect import hidden_paths
-
     sibling = tmp_path / "other-run"
     sibling.mkdir()
     (sibling / "state.json").write_text("{}")
@@ -494,6 +492,13 @@ def test_the_functional_experiment_starts_with_the_derived_operator_tests(tmp_pa
     assert (tmp_path / "draw/programs").resolve() in arch.deny
 
 
+def test_a_fresh_draw_is_hidden_with_its_seed_and_its_second_copy(tmp_path, functional):
+    config, _ = functional
+    (tmp_path / "draw").mkdir()
+    (tmp_path / "draw/support.json").write_text('{"seed": 7}')
+    assert (tmp_path / "draw").resolve() in hidden_paths(config)
+
+
 @pytest.fixture
 def operator_check(tmp_path, functional, monkeypatch):
     """The author's operator check in a run whose ``b`` and ``c`` fail; ``graded`` lists what reached the grader."""
@@ -536,6 +541,13 @@ def test_the_authors_operator_check_is_the_operator_gate(operator_check, capsys)
     assert main([*tier.argv[3:], str(operator_check.arch.config.workspace)]) == 0
     assert operator_check.graded[0] == operator_check.graded[1]
     assert operator_check.graded[0][3]["limit_host_work"] and operator_check.graded[0][3]["exact_float"]
+
+
+def test_the_operator_check_confines_the_compiler_whatever_the_gate_says(operator_check):
+    gate = operator_check.arch.bindings["oot"]["gate"]
+    gate.write_text(json.dumps([word for word in json.loads(gate.read_text()) if word != "--sandbox"]))
+    operator_check.check("a")
+    assert operator_check.graded[0][3]["sandbox"]
 
 
 def test_the_operator_check_repeats_what_failed(operator_check):

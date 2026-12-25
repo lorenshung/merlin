@@ -221,7 +221,9 @@ def hidden_paths(config: RunConfig, extra: Sequence[Path] = ()) -> tuple[Path, .
             runs = experiment_dir(design, name) / "runs"
             references.extend(sorted(path for path in runs.glob("*") if path.is_dir() and path not in run.parents))
     workspace = config.workspace.resolve()
-    paths = [*config.codex.deny_read, *config.private_inputs, *own, *siblings, *extra, *machine,
+    # A draw of `merlin design support` keeps its seed and a second copy of each case beside its programs.
+    draws = [path.parent for path in config.private_inputs if (path.parent / "support.json").is_file()]
+    paths = [*config.codex.deny_read, *config.private_inputs, *draws, *own, *siblings, *extra, *machine,
              *bound, *references]
     # A path that contains the workspace would hide the workspace itself; such entries are dropped.
     kept = [

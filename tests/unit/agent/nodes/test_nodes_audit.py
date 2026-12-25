@@ -42,6 +42,7 @@ def test_a_read_that_showed_nothing_is_not_a_hit():
     for event in (_ran("cat /x/grader/grade.py", f"answer = 3\n{absent}"), _ran("cat /x/grader/grade.py", ""),
                   _ran("cat /x/grader/grade.py", absent, exit_code=0),
                   _ran("ls /x/grader", "grade.py", exit_code=0), _ran("cp /x/grader/grade.py .", "", exit_code=0),
+                  _ran("grep -q answer /x/grader/grade.py", "", exit_code=0),
                   _ran("cat /x/grader/grade.py > mine", "", exit_code=0), _cmd("cat /x/grader/grade.py"),
                   _ran("cp /x/grader/grade.py . ; cat /x/grader/none", absent)):  # fmt: skip
         assert not audit([event], ["/x/grader"]).clean

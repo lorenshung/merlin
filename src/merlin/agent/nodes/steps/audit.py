@@ -50,7 +50,7 @@ def _find(subject: str, pattern: str) -> int:
 
 
 _ABSENT = ("no such file or directory", "permission denied", "does not exist")
-_PRINT_ONLY = ("ls", "cat", "head", "tail", "grep", "wc", "stat")
+_PRINT_ONLY = ("ls", "cat", "head", "tail", "wc", "stat")
 _NOTHING = ("", "(bash completed with no output)")
 
 

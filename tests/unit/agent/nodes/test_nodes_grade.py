@@ -107,7 +107,10 @@ def test_grader_crash_is_an_error_not_a_fail(tmp_path):
 def test_a_pass_with_a_failed_check_is_an_error_unless_that_check_gates_nothing(tmp_path):
     claim = {"passed": True, "checks": [{"name": "a", "passed": True}, {"name": "b", "passed": False}]}
     v = Ladder([_tier(tmp_path, "claims", _prints(claim))]).grade(tmp_path, 0, tmp_path)
-    assert not v.passed and "failed checks: b" in v.error
+    assert not v.passed and "checks that did not pass: b" in v.error
+    unmeasured = {"passed": True, "checks": [{"name": "a", "passed": True}, {"name": "b", "passed": None}]}
+    v = Ladder([_tier(tmp_path, "claims", _prints(unmeasured))]).grade(tmp_path, 0, tmp_path)
+    assert not v.passed and "checks that did not pass: b" in v.error
     for allowed in ({"advisory": True}, {"advisory": False, "gate": ["a"]}):
         assert parse_verdict(json.dumps(claim | allowed)).passed
 
