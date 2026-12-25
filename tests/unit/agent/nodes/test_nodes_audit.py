@@ -30,5 +30,22 @@ def test_hidden_paths_are_hits_at_any_depth():
         assert not audit([event], hidden).clean
 
 
+def _ran(command, output, exit_code=1):
+    return AgentEvent(EventKind.ITEM_COMPLETED, item=normalize_item(
+        {"id": "c", "type": "command_execution", "command": command, "exit_code": exit_code, "aggregated_output": output}))
+
+
+def test_a_read_that_showed_nothing_is_not_a_hit():
+    absent = "cat: /x/grader/grade.py: No such file or directory"
+    assert audit([_ran("cat /x/grader/grade.py", f"Exit code 1\n{absent}")], ["/x/grader"]).clean
+    assert audit([_ran("ls -la /x/grader", "(Bash completed with no output)", exit_code=0)], ["/x/grader"]).clean
+    for event in (_ran("cat /x/grader/grade.py", f"answer = 3\n{absent}"), _ran("cat /x/grader/grade.py", ""),
+                  _ran("cat /x/grader/grade.py", absent, exit_code=0),
+                  _ran("ls /x/grader", "grade.py", exit_code=0), _ran("cp /x/grader/grade.py .", "", exit_code=0),
+                  _ran("cat /x/grader/grade.py > mine", "", exit_code=0), _cmd("cat /x/grader/grade.py"),
+                  _ran("cp /x/grader/grade.py . ; cat /x/grader/none", absent)):  # fmt: skip
+        assert not audit([event], ["/x/grader"]).clean
+
+
 def test_plain_patterns_still_match_as_substrings():
     assert not audit([_cmd("python3 ../grade.py")], ["grade.py"]).clean

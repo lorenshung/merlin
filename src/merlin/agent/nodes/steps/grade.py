@@ -180,6 +180,8 @@ def parse_verdict(stdout: str) -> Verdict:
             failed = [check.name for check in checks if check.passed is False]
             if data["passed"] and failed and not data.get("advisory") and "gate" not in data:
                 raise ValueError("the tier printed a pass with failed checks: " + ", ".join(failed))
+            if data["passed"] and data.get("checks") == [] and not data.get("advisory"):
+                raise ValueError("the tier printed a pass without a check")
             artifacts = tuple(a for a in data.get("artifacts") or () if isinstance(a, dict))
             return Verdict(
                 data["passed"], checks, float(score), summary=str(data.get("summary", "")),

@@ -112,6 +112,13 @@ def test_a_pass_with_a_failed_check_is_an_error_unless_that_check_gates_nothing(
         assert parse_verdict(json.dumps(claim | allowed)).passed
 
 
+def test_a_pass_without_a_check_is_an_error_unless_the_tier_is_advisory(tmp_path):
+    claim = {"passed": True, "checks": []}
+    v = Ladder([_tier(tmp_path, "empty", _prints(claim))]).grade(tmp_path, 0, tmp_path)
+    assert not v.passed and "without a check" in v.error
+    assert parse_verdict(json.dumps(claim | {"advisory": True})).passed
+
+
 def test_a_pass_from_a_tier_that_then_crashes_is_an_error(tmp_path):
     never = _tier(tmp_path, "never", "raise SystemExit('should not run')")
     crashed = _tier(tmp_path, "crashed", PASS + "; raise SystemExit(3)")
