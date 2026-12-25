@@ -7,7 +7,7 @@ generated machine dialect, so a compiler can name and recognize them, but a comp
 not issue them. A design that forbids nothing is not scanned.
 
 ``merlin oot check`` (the ``format`` tier) compiles one small fresh program of every family the
-manifest accepts with the repository's own driver (under ``codex sandbox`` when grading, that is
+manifest accepts with the repository's own driver (under bubblewrap when grading, that is
 when ``$MERLIN_LOOP_DENY`` is set), within one time budget, and scans what it wrote:
 
 - every stage IR for operations of a forbidden instruction: ``<dialect>.<op>`` with the machine

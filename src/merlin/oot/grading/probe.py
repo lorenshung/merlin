@@ -37,7 +37,7 @@ Programs are drawn from ``families`` (default: the manifest's ``accepts``) with
 a fresh one). The report lists each program's family, shape and sha256, so a
 draw can be repeated and compared across runs.
 
-With ``sandbox=True`` the repository's commands run under ``codex sandbox``: they
+With ``sandbox=True`` the repository's commands run under bubblewrap: they
 may write only the repository and temporary files, cannot reach the network, and
 cannot read the paths in ``deny`` or ``$MERLIN_LOOP_DENY`` (the grader, Merlin's
 source, other runs), so the code under test cannot read the answers or tamper with
@@ -460,10 +460,11 @@ def _compile(repo: Path, manifest: Manifest, plan, program: Program, timeout_s: 
 
 def _jail(deny: tuple[Path, ...], *, write: tuple[Path, ...] = ()) -> CompileSandbox:
     """Confine candidate code and allow writes to the specified compile output directories."""
-    if shutil.which("codex") is None:
-        raise RuntimeError("sandboxed grading needs the codex CLI on PATH")
+    if shutil.which("bwrap") is None:
+        raise RuntimeError("sandboxed grading needs bwrap (bubblewrap) on PATH")
     paths = [*deny, *(Path(p) for p in os.environ.get("MERLIN_LOOP_DENY", "").split(os.pathsep) if p)]
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    paths.append(Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"))
     paths += sorted(home.glob("auth.json*")) + [home / n for n in ("sessions", "archived_sessions", "history.jsonl")]
     denied = {p.resolve() for p in paths}
     return CompileSandbox(tuple(sorted(path for path in denied if not denied.intersection(path.parents))), write)
