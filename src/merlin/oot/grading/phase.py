@@ -43,13 +43,15 @@ def harness(dest, params, inputs, goldens, policy: FloatPolicy = FloatPolicy(), 
     ``capture.bin`` holds the inputs and the expected outputs once; the ELF reads them with
     ``.incbin``. The outputs themselves are zero-initialized arrays (no bytes in the ELF) that
     ``merlin_prepare()`` sets to the complement of their expected bytes before the clock starts, so
-    every output byte starts different from its golden, including zero and NaN results.
+    every output byte starts different from its golden, including zero and NaN results. Guard zones
+    surround each output, and the inputs must be unchanged after the call.
     """
     if not goldens:
         raise ValueError("whole-phase grading needs at least one stored result")
     if _CLOCK not in execution.HARNESS:
         raise RuntimeError("merlin oot run's harness changed: whole-phase grading cannot place merlin_prepare()")
     asm, declarations, checks, call, prepare_lines = [], [], [], [], []
+    held, guarded = [], []
     payload = dest / "capture.bin"
     with payload.open("wb") as stream:
 
@@ -78,12 +80,16 @@ def harness(dest, params, inputs, goldens, policy: FloatPolicy = FloatPolicy(), 
             call.append(name)
             if param.output:
                 embed(name + "_expected", value)
-                declarations.append(
-                    f"static unsigned char {name}[{max(value.nbytes, 1)}] __attribute__((aligned(64)));"
-                )
+                zone, before, after = execution.guard_bytes(value), f"{name}_before", f"{name}_after"
+                asm.extend([".section .bss", ".balign 64"])
+                for symbol, size in ((before, zone), (name, value.nbytes), (after, zone)):
+                    asm.extend([f".globl {symbol}", f"{symbol}:", f".zero {size}"])
+                    declarations.append(f"extern unsigned char {symbol}[];")
+                guarded.append((name, (before, after), zone))
                 prepare_lines.append(
                     f"  for (size_t i = 0; i < {value.nbytes}; ++i) "
                     f"{name}[i] = (unsigned char)~{name}_expected[i];\n"
+                    f"  for (size_t i = 0; i < {zone}; ++i) {before}[i] = {after}[i] = {execution.GUARD:#x};\n"
                 )
                 if value.dtype in FLOAT_CTYPES and not exact_float:
                     checks.append(float_check(name, value, policy))
@@ -96,6 +102,7 @@ def harness(dest, params, inputs, goldens, policy: FloatPolicy = FloatPolicy(), 
                     )
             else:
                 embed(name, value)
+                held.append((name, value))
     declarations.append("static void merlin_prepare(void) {\n" + "".join(prepare_lines) + "}")
     sources = [dest / "harness.c", dest / "capture.S"]
     sources[1].write_text("\n".join(asm) + "\n")
@@ -119,13 +126,13 @@ def harness(dest, params, inputs, goldens, policy: FloatPolicy = FloatPolicy(), 
         template = template.replace("  forward({call});\n", "  forward({call});\n" + completion, 1)
         template = template.replace(' : "=r"(value));', ' : "=r"(value) :: "memory");', 1)
     sources[0].write_text(
-        "#include <stddef.h>\n"
-        + template.format(
+        template.format(
             name="whole phase",
+            memory=execution.MEMORY,
             prototype=prototype,
             arrays="\n".join(declarations),
             call=", ".join(call),
-            checks="".join(checks),
+            checks="".join(checks) + execution.memory_checks(held, guarded),
             marker=execution.MARKER,
         )
     )

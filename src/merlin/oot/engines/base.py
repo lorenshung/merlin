@@ -234,12 +234,15 @@ def read_result(log: str, returncode: int, engine: str = "engine") -> tuple[bool
     """(passed, cycles, detail) from the harness's output and the engine's exit status."""
     result = None
     first = None
+    damage = []
     for line in log.splitlines():
         _, marker, record = line.partition(f"{MARKER} ")
         if not marker:
             continue
         if first is None and record.startswith("first mismatch: "):
             first = record.removeprefix("first mismatch: ").strip()
+        elif record.startswith("damage: "):
+            damage.append(record.removeprefix("damage: ").strip())
         elif result is None and record.startswith("cycles="):
             cycles, separator, mismatches = record.removeprefix("cycles=").partition(" mismatches=")
             words = mismatches.split(maxsplit=1)
@@ -250,7 +253,8 @@ def read_result(log: str, returncode: int, engine: str = "engine") -> tuple[bool
         return False, None, f"{engine} exit {returncode} with no result (a trap, hang or crash): {tail}"
     cycles, bad = result
     if bad:
-        return False, cycles, f"{bad} output elements wrong; first: {first or '?'}"
+        wrong = [f"{bad - len(damage)} output elements wrong; first: {first or '?'}"] if bad > len(damage) else []
+        return False, cycles, "; ".join([*wrong, *(f"the program {what}" for what in damage)])
     if returncode != 0:
         return False, cycles, f"{engine} exit {returncode} after a correct result"
     return True, cycles, f"{cycles} cycles"

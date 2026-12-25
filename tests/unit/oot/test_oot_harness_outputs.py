@@ -41,7 +41,9 @@ def _grade(harness, directory, params, inputs, expected, forward):
     for instruction in ('__asm__ volatile("rdcycle %0" : "=r"(value));', '__asm__ volatile("fence" ::: "memory");'):
         assert instruction in text
         text = text.replace(instruction, "value = 0;" if "rdcycle" in instruction else "")
-    sources[0].write_text(text)
+    sources[0].write_text(text.replace("static const", "static"))  # The target has no read-only memory.
+    for assembly in sources[1:]:
+        assembly.write_text(assembly.read_text().replace(".section .rodata", ".section .data"))
     (directory / "forward.c").write_text("#include <stdint.h>\n" + forward)
     subprocess.run([CC, "-O1", "-w", *sources, directory / "forward.c", "-o", directory / "p"], check=True)
     proc = subprocess.run([directory / "p"], capture_output=True, text=True)
@@ -84,6 +86,30 @@ def test_exact_floats_fail_one_wrong_element_that_the_float_policy_accepts(exact
     forward = f"void forward(const float *x, float *out) {{ for (int i = 0; i < {x.size}; i++) out[i] = x[i] + (i == 7); }}"
     harness = partial(phase.harness, exact_float=exact)
     assert _grade(harness, tmp_path, params, [x], [x], forward)[0] is passes
+
+
+@needs_cc
+@HARNESSES
+@pytest.mark.parametrize("write,damage", [
+    ("", None),
+    ("x[4] += 1;", "changed its input"),
+    ("for (int i = 0; i < 16; i++) x[i] ^= 0x80;", "changed its input"),
+    ("out[5] = 0;", "wrote outside its result"),
+    ("out[-1] = 0;", "wrote outside its result"),
+], ids=["clean", "input", "input-signs", "past-the-end", "before-the-start"])
+def test_a_program_that_writes_outside_its_results_fails(harness, write, damage, tmp_path):
+    x = np.arange(-9, 10, dtype=np.int8)
+    params = [Param("x", "i8", x.shape), Param("out", "i32", (5,), output=True)]
+    forward = f"void forward(int8_t *x, int32_t *out) {{ for (int i = 0; i < 5; i++) out[i] = x[i]; {write} }}"
+    passed, _, detail = _grade(harness, tmp_path, params, [x], [x[:5].astype(np.int32)], forward)
+    assert passed is (damage is None) and (damage is None or damage in detail)
+
+
+@needs_cc
+def test_a_program_that_writes_to_an_empty_result_fails(tmp_path):
+    params = [Param("x", "i8", (2,)), Param("out", "i32", (0, 3), output=True)]
+    x, empty = np.array([1, 2], np.int8), np.zeros((0, 3), np.int32)
+    assert not _grade(phase.harness, tmp_path, params, [x], [empty], "void forward(int8_t *x, int32_t *out) { *out = 0; }")[0]
 
 
 def test_a_reference_of_another_element_type_is_refused_not_compared_by_value(tmp_path):
