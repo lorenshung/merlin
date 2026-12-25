@@ -6,6 +6,7 @@ import math
 import multiprocessing
 import os
 import random
+import resource
 import time
 import traceback
 import warnings
@@ -27,6 +28,7 @@ from merlin.verification.tile import exact_words
 REFUSED_IMPORTS = 4
 WITNESSES = 2
 PROBED = 8
+MEMORY_BYTES = 8 << 30  # Of one worker. Some PyTorch kernels fill any size that an integer argument asks for.
 DRAWN = 3
 DRAWN_TRIES = 24
 TIMEOUT_S = 60
@@ -322,7 +324,10 @@ def _kind(record):
 
 
 def isolated(function, items, jobs, timeout=TIMEOUT_S):
-    """Map in worker processes. An item that kills or stalls its worker yields ``"worker_lost"`` instead of a result."""
+    """Map in worker processes.
+
+    An item that kills or stalls its worker, or needs too much memory, yields ``"worker_lost"`` instead of a result.
+    """
     context = multiprocessing.get_context("spawn")
     results, pending, live = [None] * len(items), list(enumerate(items))[::-1], {}
 
@@ -374,6 +379,7 @@ def isolated(function, items, jobs, timeout=TIMEOUT_S):
 def _serve(function, pipe):
     import torch
 
+    resource.setrlimit(resource.RLIMIT_DATA, (MEMORY_BYTES, MEMORY_BYTES))
     os.dup2(os.open(os.devnull, os.O_WRONLY), 2)  # PyTorch prints a native warning for most probed calls.
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True, warn_only=True)  # Fills uninitialized results with NaN.
@@ -383,6 +389,8 @@ def _serve(function, pipe):
             pipe.send(("started", None))
             try:
                 reply = "done", function(item)
+            except MemoryError:
+                reply = "done", "worker_lost"
             except Exception:
                 reply = "raised", traceback.format_exc()
         pipe.send(reply)

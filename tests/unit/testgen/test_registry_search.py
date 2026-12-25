@@ -12,7 +12,8 @@ from merlin.testgen.support.registry import (  # noqa: E402
 )
 from merlin.contracts import load_design  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
-    _limit_calls, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, limit_witnesses, search, tile_edge,
+    _limit_calls, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, search,
+    tile_edge,
 )
 
 TYPES = (torch.int8, torch.int32, torch.float32)
@@ -226,3 +227,11 @@ def test_a_draw_makes_new_calls_of_the_matched_overloads():
     assert {form for call, _, form in first if call.overload == "aten.div.Scalar"} == {"raw", "returned", "boundary"}
     sizes = [min(call.slots()[0].shape) for call, *_ in first if call.overload == "aten.sum.dim_IntList"]
     assert min(sizes) == 0 and sum(size > 0 for size in sizes) == 3
+
+
+def reserved(size):
+    return len(bytearray(size))
+
+
+def test_a_worker_that_needs_too_much_memory_loses_only_its_item():
+    assert isolated(reserved, [64 << 30, 4], 1) == ["worker_lost", 4]
