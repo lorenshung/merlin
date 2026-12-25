@@ -1,4 +1,4 @@
-"""Upstream MLIR bufferization and CPU lowering for a static tensor program."""
+"""Upstream MLIR bufferization and CPU lowering for a tensor program."""
 
 from xdsl.dialects import bufferization, func, tensor
 from xdsl.dialects.builtin import TensorType
@@ -9,9 +9,17 @@ _RESHAPES = (tensor.ExpandShapeOp, tensor.CollapseShapeOp, tensor.CastOp, tensor
 _SLICES = (tensor.ExtractSliceOp, tensor.InsertSliceOp)
 
 
-def tensor_to_llvm(*, bare_pointers=False, expand_bf16=False, stack_limit=None, fuse_host=False):
-    """Use dense caller-owned result buffers and the requested memref argument convention."""
+def tensor_to_llvm(*, bare_pointers=False, expand_bf16=False, stack_limit=None, fuse_host=False, sized_results=False):
+    """Use dense caller-owned result buffers and the requested memref argument convention.
+
+    With ``sized_results`` the program allocates its results and returns their descriptors through a C wrapper,
+    because only the program knows their sizes.
+    """
     func = "convert-func-to-llvm{use-bare-ptr-memref-call-conv}" if bare_pointers else "convert-func-to-llvm"
+    results, clones = "buffer-results-to-out-params{modify-public-functions hoist-static-allocs},", ""
+    if sized_results:
+        func, results = "func.func(llvm-request-c-wrappers),convert-func-to-llvm", ""
+        clones = "convert-bufferization-to-memref,"  # A returned view or argument gets its own buffer.
     arith = ",arith-expand{include-bf16}" if expand_bf16 else ""
     promote = f"func.func(promote-buffers-to-stack{{max-alloc-size-in-bytes={stack_limit}}})," if stack_limit else ""
     # The shared normalizer limits fusion to one-to-one elementwise uses.
@@ -21,8 +29,7 @@ def tensor_to_llvm(*, bare_pointers=False, expand_bf16=False, stack_limit=None, 
             if fuse_host else "linalg-generalize-named-ops")
     return (f"builtin.module(func.func({host}),"
             "one-shot-bufferize{bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map},"
-            "buffer-results-to-out-params{modify-public-functions hoist-static-allocs},"
-            f"{promote}buffer-deallocation-pipeline,"
+            f"{results}{promote}buffer-deallocation-pipeline,{clones}"
             f"func.func(convert-linalg-to-loops{arith}),convert-scf-to-cf,expand-strided-metadata,lower-affine,"
             "convert-math-to-llvm,convert-math-to-libm,finalize-memref-to-llvm,convert-arith-to-llvm,"
             "convert-index-to-llvm,convert-cf-to-llvm,"

@@ -143,6 +143,35 @@ def test_rule_violations_are_refused(bundle_copy, rule, mutate):
     assert (rule, "received") in _errors(error.value)
 
 
+def test_a_size_known_only_at_run_time_is_refused_unless_the_caller_admits_it(bundle_copy):
+    root, rewrite = bundle_copy("fp32")
+
+    def change(text):
+        """Return a tensor of the declared rank whose first size the program decides."""
+        from xdsl.dialects.arith import ConstantOp
+        from xdsl.dialects.builtin import DYNAMIC_INDEX, FunctionType, IndexType, IntegerAttr, TensorType
+        from xdsl.dialects.tensor import EmptyOp
+
+        module = ir.parse(text)
+        function = ir.entry_function(module)
+        block = function.body.block
+        kinds = [TensorType(kind.element_type, [DYNAMIC_INDEX, *kind.get_shape()[1:]])
+                 for kind in function.function_type.outputs]
+        size = ConstantOp(IntegerAttr(1, IndexType()))
+        empty = [EmptyOp([size.result], kind) for kind in kinds]
+        block.insert_ops_before([size, *empty], block.last_op)
+        block.last_op.operands = [op.tensor for op in empty]
+        function.function_type = FunctionType.from_lists(list(function.function_type.inputs), kinds)
+        return ir.print_generic(module)
+
+    rewrite("model.mlir", change)
+    with pytest.raises(FrontendRefusal) as error:
+        prepare(open_bundle(root))
+    assert _errors(error.value) == {("C05", "received")}
+    (program,) = prepare(open_bundle(root), dynamic_sizes=True)
+    assert "tensor<?x" in program.prepared_text
+
+
 def test_quantize_outside_admitted_bounds_is_refused(bundle_copy):
     root, rewrite = bundle_copy("int8")
     rewrite("model.mlir", lambda t: t.replace("quant_min = -128 : i64", "quant_min = -129 : i64", 1))

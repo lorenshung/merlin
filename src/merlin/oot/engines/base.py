@@ -108,6 +108,10 @@ class Engine:
     def __init__(self, option: Option):
         self.option = option
 
+    def without_extension(self) -> Engine:
+        """This engine with the host alone, where an accelerator instruction traps, if it can run so."""
+        return self
+
     @property
     def name(self) -> str:
         return self.option.name
