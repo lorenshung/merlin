@@ -154,6 +154,12 @@ def test_every_operator_that_holds_an_operand_crosses_the_operand_store():
     assert max(elements(call, torch.int32) for call, *_ in limited) <= LIMIT_ELEMENTS
 
 
+def test_an_input_with_room_for_every_value_of_its_type_holds_each_one():
+    first, second, small = inputs(Call("aten.cat.default", ((Slot((2, 17, 18)), Slot((2, 17, 18)), Slot((5, 7))), 0)), 8)
+    assert np.unique(first).size == np.unique(second).size == 256 and not np.array_equal(first, second)
+    assert np.unique(small).size > 20 and small.min() < 0 < small.max()
+
+
 def test_every_input_is_emptied_together_and_alone():
     call = Call("aten.cat.default", ((Slot((17, 18)), Slot((17, 18))), 0))
     shapes = [tuple(slot.shape for slot in empty.slots()) for empty in emptied(call)]
