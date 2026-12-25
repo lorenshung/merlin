@@ -432,6 +432,24 @@ def test_phases_run_at_once_in_their_order_up_to_the_engine_concurrency(tmp_path
         phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / "o", sims=fake["sims"], tools=_tools())
 
 
+def test_a_sample_of_phases_follows_the_seed_and_fits_the_bundle(tmp_path, fake, phases, monkeypatch, capsys):
+    def sampled(out, seed, count):
+        report = phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / out, sims=fake["sims"],
+                                     tools=_tools(), count=count, seed=seed)
+        return [check["name"] for check in report["checks"]]
+
+    chosen = [sampled(f"s{seed}", seed, 1) for seed in range(8)]
+    assert sampled("again", 3, 1) == chosen[3] and {name for names in chosen for name in names} == set(phases)
+    assert sampled("all", 3, len(phases) + 5) == list(phases)
+    with raises(ValueError, contains="no phase takes at most 1 "):
+        phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / "none", sims=fake["sims"], tools=_tools(),
+                            count=1, max_work=1)
+    monkeypatch.setenv("MERLIN_EVAL_SEED", "3")
+    assert sampled("eval", None, 1) == chosen[3]
+    assert cli.main(["qualify", str(fake["repos"]["fast"]), "--bundle", str(BUNDLE), "--phases", "1", "--verdict"]) == 2
+    assert "--phases requires --whole-phase" in capsys.readouterr().err
+
+
 def test_a_whole_phase_baseline_measures_and_never_fails(tmp_path, fake, phases):
     result = phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / "o", sims=fake["sims"],
                                  tools=_tools(), baseline=fake["repos"]["slow"])  # fmt: skip
