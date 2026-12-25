@@ -235,6 +235,108 @@ def test_other_integer_products_stay_on_the_host_beside_a_dispatched_one(authore
         np.testing.assert_array_equal(actual, golden, strict=True)
 
 
+def _quantize(result, bounds, output, zero_point="%z"):
+    return f"""%{result} = "quant_ext.quantize_per_tensor"(%x, %s, {zero_point})
+        <{{quant_min = {bounds[0]} : i64, quant_max = {bounds[1]} : i64, output_dtype = "{output}"}}>
+        : (tensor<2x3xf32>, tensor<f32>, tensor<i64>) -> tensor<2x3xi8>"""
+
+
+def _dequantize(result, codes, bounds, shape="2x3", channels=None):
+    stated = f"quant_min = {bounds[0]} : i64, quant_max = {bounds[1]} : i64" if bounds else ""
+    if channels is None:
+        return f"""%{result} = "quant_ext.dequantize_per_tensor"(%{codes}, %s, %z) <{{{stated}}}>
+        : (tensor<{shape}xi8>, tensor<f32>, tensor<i64>) -> tensor<{shape}xf32>"""
+    return f"""%{result} = "quant_ext.dequantize_per_channel"(%{codes}, %cs, %cz) <{{axis = {channels} : i64{", " + stated if stated else ""}}}>
+        : (tensor<{shape}xi8>, tensor<3xf32>, tensor<3xi64>) -> tensor<{shape}xf32>"""
+
+
+_TURN = """%e = tensor.empty() : tensor<3x2xi8>
+        %t = linalg.transpose ins(%q : tensor<2x3xi8>) outs(%e : tensor<3x2xi8>) permutation = [1, 0]"""
+_ROUNDED = """%e = tensor.empty() : tensor<2x3xi8>
+        %q = linalg.generic {indexing_maps = [affine_map<(a, b) -> (a, b)>, affine_map<(a, b) -> (a, b)>],
+                             iterator_types = ["parallel", "parallel"]}
+            ins(%x : tensor<2x3xf32>) outs(%e : tensor<2x3xi8>) {
+        ^bb0(%v: f32, %o: i8):
+          %i = arith.fptosi %v : f32 to i32
+          %n = arith.trunci %i : i32 to i8
+          linalg.yield %n : i8
+        } -> tensor<2x3xi8>"""
+
+
+def _quantized_bundle(authored_bundle, body, result, expected, zero_point):
+    import numpy as np
+
+    arguments = {"x": np.array([[-40, -0.3, 0.5], [3, 31.9, 90]], np.float32), "s": np.array(0.25, np.float32),
+                 "z": np.array(zero_point), "cs": np.array([0.5, 0.25, 3], np.float32), "cz": np.array([3, -5, 128])}
+    return authored_bundle(f"""
+    builtin.module {{
+      func.func @forward(%x: tensor<2x3xf32>, %s: tensor<f32>, %z: tensor<i64>, %cs: tensor<3xf32>, %cz: tensor<3xi64>)
+          -> {result} {{
+        {body}
+        func.return %y : {result}
+      }}
+    }}""", arguments, [expected]), list(arguments.values())
+
+
+@pytest.mark.parametrize("zero_point,output,bounds,channels", [
+    (-3, "int8", (-128, 127), None), (128, "uint8", (0, 255), None), (0, "uint8", (0, 100), None),
+    (-3, "int8", (-128, 127), 0), (128, "uint8", (0, 255), 0)])
+def test_a_kept_dequantize_runs_on_the_host(authored_bundle, tmp_path, zero_point, output, bounds, channels):
+    import numpy as np
+
+    from merlin.infra.toolchains import ToolNotFound, resolve
+    from merlin.verification.native import compile_program, execute
+    from merlin.verification.reference import evaluate
+
+    x = np.array([[-40, -0.3, 0.5], [3, 31.9, 90]], np.float32)
+    codes = np.clip(np.rint(x / 0.25) + zero_point, *bounds).T
+    if channels is None:
+        expected = (codes - zero_point) * 0.25
+    else:
+        expected = (codes - np.array([[3], [-5], [128]])) * np.array([[0.5], [0.25], [3]])
+    body = "\n        ".join((_quantize("q", bounds, output), _TURN, _dequantize("y", "t", bounds, "3x2", channels)))
+    root, arguments = _quantized_bundle(authored_bundle, body, "tensor<3x2xf32>", expected.astype(np.float32), zero_point)
+
+    (program,) = prepare(open_bundle(root))
+    for module in (ir.parse(program.received_text), program.module):
+        np.testing.assert_array_equal(evaluate(module, arguments)[0], expected.astype(np.float32), strict=True)
+    try:
+        for tool in ("mlir-opt", "mlir-translate", "clang"):
+            resolve(tool)
+    except ToolNotFound as missing:
+        pytest.skip(str(missing))
+    compiled = compile_program(program.prepared_text, tmp_path / "native")
+    np.testing.assert_array_equal(execute(compiled, arguments, repeats=1)[0][0], expected.astype(np.float32))
+
+
+@pytest.mark.parametrize("channels", [None, 1])
+@pytest.mark.parametrize("codes,bounds", [
+    (_quantize("q", (0, 255), "uint8"), (0, 127)),  # codes above 127 would read as negative
+    (_quantize("q", (0, 255), "uint8"), (-128, 127)),
+    (_quantize("q", (0, 255), "uint8"), None),
+    (_quantize("q", (-128, 127), "int8"), (0, 255)),
+    (_ROUNDED, (0, 127)),  # nothing states the sign
+])
+def test_a_dequantize_whose_range_hides_the_sign_is_refused(authored_bundle, codes, bounds, channels):
+    import numpy as np
+
+    body = codes + "\n        " + _dequantize("y", "q", bounds, channels=channels)
+    root, _ = _quantized_bundle(authored_bundle, body, "tensor<2x3xf32>", np.zeros((2, 3), np.float32), 0)
+    with pytest.raises(FrontendRefusal, match="dequantize_per_.*(sign of the codes|codes are unsigned)") as error:
+        prepare(open_bundle(root))
+    assert _errors(error.value) == {("C12", "received")}
+
+
+def test_an_unregistered_op_is_refused_by_name(authored_bundle):
+    import numpy as np
+
+    body = """%y = "quant_ext.quantize_per_channel"(%x, %cs, %cz) <{axis = 1 : i64}>
+        : (tensor<2x3xf32>, tensor<3xf32>, tensor<3xi64>) -> tensor<2x3xi8>"""
+    root, _ = _quantized_bundle(authored_bundle, body, "tensor<2x3xi8>", np.zeros((2, 3), np.int8), 0)
+    with pytest.raises(FrontendRefusal, match="C03 .*: quant_ext.quantize_per_channel"):
+        prepare(open_bundle(root))
+
+
 def test_quantize_admission_reads_the_received_op():
     module = ir.parse((FIXTURES / "int8" / "programs" / "forward" / "model.mlir").read_text())
     quantizes = [op for op in module.walk() if ir.op_name(op) == QUANTIZE]

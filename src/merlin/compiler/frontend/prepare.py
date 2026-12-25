@@ -142,7 +142,8 @@ def _structure_rules(module: ModuleOp, program: Program, checker: _Checker, *, r
     allowed = ALLOWED_DIALECTS | {dialect.name for dialect in dialects}
     if received:
         allowed.add("quant_ext")
-    checker.check("C03", "E", unregistered, "unregistered ops")
+    names = ", ".join(sorted({ir.op_name(op) for op in unregistered}))
+    checker.check("C03", "E", unregistered, f"unregistered ops: {names}")
     checker.check("C04", "E", [op for op in module.walk()
                                if ir.op_name(op) != SOURCE and ir.op_name(op).split(".")[0] not in allowed
                                or (op.name.startswith("cf.") and op.name != "cf.assert")],
@@ -276,8 +277,8 @@ def prepare_program(program: Program, numerics: str, *, elements: frozenset[str]
     _signature_rule(module, program, received, storage_type)
     quant_ops = [op for op in module.walk() if ir.op_name(op) in quant.RECEIVED_OPS]
     quantizes = [op for op in quant_ops if ir.op_name(op) == quant.QUANTIZE]
-    received.check("C12", "E", [f"{ir.op_name(op)}: {p}" for op in quant_ops for p in quant.admission_problems(op)],
-                   "quantization outside the admitted form")
+    problems = [f"{ir.op_name(op)}: {p}" for op in quant_ops for p in quant.admission_problems(op)]
+    received.check("C12", "E", problems, f"quantization outside the admitted form: {'; '.join(dict.fromkeys(problems))}")
     if numerics == "fp32":
         received.check("C12", "E", quant_ops, "quantization ops in an fp32 program")
     marks = sorted(int(op.attributes["prov.int8_conversion"].value.data) for op in module.walk()
@@ -290,8 +291,9 @@ def prepare_program(program: Program, numerics: str, *, elements: frozenset[str]
         raise FrontendRefusal(program.name, received.findings)
 
     checked = time.perf_counter()
+    dequantized = {"dequantize_per_tensor": quant.lower_tensor_dequantize(module),
+                   "dequantize_per_channel": quant.lower_channel_dequantize(module)}
     lowered = quant.lower_quantize(module)
-    dequantized = quant.lower_channel_dequantize(module)
     lowered_at = time.perf_counter()
     prepared = _Checker("prepared")
     prepared_text = _round_trip(module, prepared, dialects)
@@ -303,9 +305,9 @@ def prepare_program(program: Program, numerics: str, *, elements: frozenset[str]
     prepared.check("C12", "E", [p for op in bodies for p in quant.lowered_quantize_problems(op)],
                    "lowered quantize body")
     expected_dequantized = len(quant_ops) - len(quantizes)
-    prepared.check("C12", "E", [] if dequantized == expected_dequantized else
-                   [f"{dequantized} lowered channel dequantizes for {expected_dequantized} received"],
-                   "channel dequantization lowering count")
+    prepared.check("C12", "E", [] if sum(dequantized.values()) == expected_dequantized else
+                   [f"{dequantized} lowered dequantizes for {expected_dequantized} received"],
+                   "dequantization lowering count")
     _contraction_rules(module, program, numerics, prepared)
     findings = received.findings + prepared.findings
     if any(f.severity == "E" for f in prepared.findings):
@@ -313,9 +315,7 @@ def prepare_program(program: Program, numerics: str, *, elements: frozenset[str]
     census["prepared"] = ir.census(module)
     timing = {"read_and_parse_s": parsed - clock, "received_checks_s": checked - parsed,
               "quantize_lowering_s": lowered_at - checked, "prepared_checks_s": time.perf_counter() - lowered_at}
-    rewrites = {"quantize_per_tensor": lowered}
-    if dequantized:
-        rewrites["dequantize_per_channel"] = dequantized
+    rewrites = {"quantize_per_tensor": lowered, **{name: count for name, count in dequantized.items() if count}}
     return FrontendProgram(
         name=program.name, entry=program.entry, numerics=numerics,
         received_text=received_text, received_sha256=text_sha256(received_text),
