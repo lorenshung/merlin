@@ -698,7 +698,7 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
         }
         if bundles:
             report["observations"] = _observations(design, bundles, root)
-        write_programs(root, rows)
+        report["mlir_verified"] = write_programs(root, rows)
         _write(root / "support.json", report)
         (root / "README.md").write_text(_index(report))
         shutil.copyfile(
