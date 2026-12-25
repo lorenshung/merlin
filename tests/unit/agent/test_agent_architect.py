@@ -456,16 +456,33 @@ def test_the_spend_cap_stops_before_paying_for_another_round(tmp_path):
         load_config(tmp_path / "run.json")
 
 
-def test_the_functional_experiment_starts_with_the_derived_operator_tests(tmp_path, monkeypatch):
+@pytest.fixture
+def functional(tmp_path, monkeypatch):
+    """The functional experiment with a small derived suite, a held-out bundle and a fresh draw."""
     support = tmp_path / "support"
-    for name in ("programs/bundle.json", "tests/case-000/program.mlir", "support.json"):
-        (support / name).parent.mkdir(parents=True, exist_ok=True)
-        (support / name).write_text(name)
+    for name in ("support/programs/bundle.json", "support/tests/case-000/program.mlir", "held-out/bundle.json"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(name.removeprefix("support/"))
+    (support / "support.json").write_text("{}")
     monkeypatch.setenv("MERLIN_OPERATOR_PROGRAMS", str(support / "programs"))
     monkeypatch.setenv("MERLIN_FRESH_OPERATOR_PROGRAMS", str(tmp_path / "draw/programs"))
     monkeypatch.setenv("MERLIN_GEMMINI_FACTS", str(support))
     experiment = Path(__file__).resolve().parents[3] / "examples/designs/gemmini/experiments/compiler"
-    config = load_config(experiment / "run-functional.json", run_dir=tmp_path / "run")
+    return load_config(experiment / "run-functional.json", run_dir=tmp_path / "run"), support
+
+
+def test_a_suite_made_from_a_held_out_model_is_refused(tmp_path, functional):
+    config, support = functional
+    held_out = tmp_path / "held-out"
+    config = dataclasses.replace(config, private_inputs=(*config.private_inputs, held_out))
+    seen = {hashlib.sha256((held_out / "bundle.json").read_bytes()).hexdigest(): "model"}
+    (support / "support.json").write_text(json.dumps({"observations": {"bundles": seen}}))
+    with raises(RunError, contains="which the author may not read"):
+        Architect(config, runners={"author": ScriptedRunner(config.workspace, [])})
+
+
+def test_the_functional_experiment_starts_with_the_derived_operator_tests(tmp_path, functional):
+    config, _ = functional
     arch = Architect(config, runners={"author": ScriptedRunner(config.workspace, [])})
     arch._init_workspace(RunState("functional"))
     started = config.workspace / "tests/capsules/operators"

@@ -15,6 +15,7 @@ import numpy as np
 from xdsl.utils.exceptions import VerifyException
 
 from merlin.common import cpu_pool
+from merlin.common.digest import sha256_file
 from merlin.compiler.discovery.space import analyze_dispatch
 from merlin.compiler.frontend import ir
 from merlin.contracts.numerics.arithmetic import bounded_signed_dot, signed_bounds
@@ -563,7 +564,7 @@ def _observations(design, bundles, root):
     results = coverage(design, root / "workload-inventory.json", bundles)
     _write(root / "workload-coverage.json", results)
     return {
-        "bundles": len(bundles),
+        "bundles": {sha256_file(Path(bundle) / "bundle.json"): Path(bundle).name for bundle in bundles},
         "deployed_sites": len(results["deployed_sites"]),
         "matched_deployed_sites": sum(
             bool(s["regions"]) for s in results["deployed_sites"]
