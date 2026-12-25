@@ -302,9 +302,10 @@ def _probe(design, types, item):
 
     A plain call returns its input unchanged or reads none. Enough means two calls that are not plain, that read every
     input, and that together show two kinds of computation. The most telling call is tried again with integers that a
-    lowering cannot ignore or swap, with a row longer than one transfer, with wide inputs, and with each scalar that rounds.
+    lowering cannot ignore or swap, with a row longer than one transfer, with wide inputs, and with each scalar that rounds
+    or that is tiny or huge.
     """
-    from merlin.testgen.support.registry import accept, rescaled, widened
+    from merlin.testgen.support.registry import EXTREMES, ROUNDING, accept, rescaled, widened
 
     _, calls = item
     narrow, wide, _ = types
@@ -327,15 +328,17 @@ def _probe(design, types, item):
     found.sort(key=lambda witness: (witness[2].get("plain", False), bool(witness[2].get("hidden")), witness[2]["small"],
                                     -_kind(witness[2])[-1]))
     told = _tell_apart(design, types, found[0][0], reasons) if found else []
-    for call in rescaled(found[0][0]) if found else ():
-        for compute in accept(call, types, Counter()):
-            result = attempt(design, call, narrow, compute, (narrow, wide))
-            if isinstance(result, str):
-                reasons[result] += 1
-            else:
-                found.append((call, compute, result))
+    first = found[0][0] if found else None
+    for scalars in (ROUNDING, *zip(EXTREMES)) if found else ():
+        for call in rescaled(first, scalars):
+            for compute in accept(call, types, Counter()):
+                result = attempt(design, call, narrow, compute, (narrow, wide))
+                if isinstance(result, str):
+                    reasons[result] += 1
+                else:
+                    found.append((call, compute, result | ({"extreme": scalars[0]} if scalars is not ROUNDING else {})))
     typed = []
-    for call in widened(found[0][0]) if found else ():
+    for call in widened(first) if found else ():
         result = attempt(design, call, narrow, wide, (narrow, wide), form="wide")
         if isinstance(result, str):
             reasons[result] += 1
@@ -567,7 +570,8 @@ def _draw(design, seed, item):
 
     overload, witnesses = item
     empty = [witness for witness in witnesses if "empty" in witness[2]]
-    full = [witness for witness in witnesses if witness[2]["form"] in ("raw", "wide") and "empty" not in witness[2]]
+    full = [witness for witness in witnesses
+            if witness[2]["form"] in ("raw", "wide") and not witness[2].keys() & {"empty", "extreme"}]
     full = [witness for witness in full if not witness[2]["small"]] or full
     rng, found, reasons = random.Random(f"{seed}/{overload}"), [], Counter()
     narrow, wide = (getattr(torch, f"int{b}") for b in probe_types(design))

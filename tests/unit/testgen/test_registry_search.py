@@ -11,6 +11,7 @@ from merlin.testgen.support.registry import (  # noqa: E402
     probe_shapes, rescaled, resized, runs, screen, told_apart, widened, workload_calls,
 )
 from merlin.contracts import load_design  # noqa: E402
+from merlin.testgen.support.generate import _telling  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
     LIMIT_ELEMENTS, _draw, _limit_calls, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
     search, tile_edge,
@@ -201,6 +202,20 @@ def test_a_call_that_scales_one_element_is_also_kept_in_float():
     forms = {(record["form"], str(compute)) for _, compute, record in outcome["witnesses"]}
     assert forms == {("raw", "torch.float32"), ("returned", "torch.int8"), ("returned", "torch.int32"),
                      ("boundary", "torch.float32")}
+
+
+def test_the_suite_holds_a_tiny_and_a_huge_scalar_whose_result_saturates():
+    design, held = load_design("examples/designs/gemmini/spec"), torch.iinfo(torch.int64).max
+    outcomes = search(design, ["aten.div.Scalar", "aten.mul.Scalar", "aten.true_divide.Scalar"], jobs=2)
+    for overload in outcomes:
+        saturated = {}
+        for call, compute, record in _telling(design, outcomes):
+            if call.overload == overload and record["form"] == "raw":
+                model, arrays = program(call, torch.int8, compute)
+                (result,), _ = eager(model, tuple(map(torch.from_numpy, arrays)))
+                saturated[call.args[1]] = set(np.unique(result)) == {-128, 0, 127}
+        assert saturated[min(saturated)] != saturated[max(saturated)]
+        assert min(saturated) * held < 1 and max(saturated) > held
 
 
 def test_a_float_program_with_wrong_values_is_refused(monkeypatch):

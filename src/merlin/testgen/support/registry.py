@@ -21,6 +21,7 @@ LAYOUTS = 64
 VARIED = 12
 WORKLOAD_ELEMENTS = 1 << 16  # A larger recorded call shows nothing that a smaller one or a hardware limit does not.
 ROUNDING = (3, 0.1)  # Neither is a power of two, so a product with one or a quotient by it has to round.
+EXTREMES = (1e-20, 1e20)  # A nonzero integer divided by the first or multiplied by the second fits in no integer type.
 SCALARS = (  # Negative, whole, fractional, tiny and huge.
     lambda rng: rng.choice((-rng.randint(1, 100), -rng.uniform(0.01, 100))),
     lambda rng: rng.randint(2, 127),

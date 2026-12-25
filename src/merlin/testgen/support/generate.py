@@ -306,7 +306,12 @@ def _capture(root, design, kept, jobs):
 
 
 def _proves(overload, record):
-    """The operator, the kind of computation that the mapping executes, and what a compiler reads it from."""
+    """The operator, the kind of computation that the mapping executes, and what a compiler reads it from.
+
+    A call with an extreme scalar shows only that it saturates or vanishes, so it takes the place of no other call.
+    """
+    if "extreme" in record:
+        return {("extreme", overload, record["extreme"])} if record["form"] == "raw" else set()
     mapped = record["mapping"], record["exit"]
     scales = record.get("scales", ())
     rounds = any(abs(math.frexp(scale)[0]) != 0.5 for scale in scales)
