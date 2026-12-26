@@ -61,7 +61,7 @@ class GemminiTarget:
             },
             "weighted_wide": {
                 "inputs": ["operand", "accumulator"], "terms": None, "weights": [-limit, limit - 1],
-                "result": "accumulator",
+                "result": "accumulator", "products": "matmul",
                 "stages": [_stage("load", "MVIN", "move_in", destination_is_accumulator=0), *self.stages()[:-1],
                            _stage("reload", "MVIN", "move_in", destination_accumulate="accumulate_destination",
                                   destination_is_accumulator=1),

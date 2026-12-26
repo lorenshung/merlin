@@ -391,8 +391,8 @@ def _proves(call, record):
             *([("wide", overload, record["written_as"])] if record["form"] == "wide" else ()),
             *([("option", overload, record["option"])] if "option" in record else ()),
             *([("scalar", overload, *record["scalar"])] if "scalar" in record else ()),
-            *([("rank", overload, call.rank())] if max(record.get("terms", (2,))) > 1 else ()),
-            *([("small", overload)] if record["small"] else ()),
+            *([("rank", overload, call.rank(), record["form"] == "wide")] if max(record.get("terms", (2,))) > 1 else ()),
+            *([("small", overload, record["form"] == "wide")] if record["small"] else ()),
             *([("long", overload, record["form"] == "wide")] if record["long"] else ())}
 
 

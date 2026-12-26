@@ -479,6 +479,39 @@ def test_a_wide_program_reads_the_types_of_its_slots_and_returns_what_pytorch_do
     assert alone.args[0].wide
 
 
+@pytest.mark.parametrize("overload,args,mapping", [
+    ("aten.mm.default", (Slot((5, 6)), Slot((6, 7))), "weighted_wide"),
+    ("aten.bmm.default", (Slot((2, 5, 6)), Slot((2, 6, 7))), "weighted_wide"),
+    ("aten.addmm.default", (Slot((5, 7)), Slot((5, 6)), Slot((6, 7))), "weighted_wide"),
+    ("aten.convolution.default",
+     (Slot((2, 3, 6, 6)), Slot((4, 3, 3, 3)), None, (1, 1), (1, 1), (1, 1), False, (0, 0), 1), "weighted_wide"),
+    ("aten.sum.dim_IntList", (Slot((5, 6)), (1,)), "accumulate"),
+    ("aten.cumsum.default", (Slot((5, 6)), 0), "accumulate"),
+    ("aten.mul.Tensor", (Slot((5, 6)), Slot((5, 6))), None),
+    ("aten.dot.default", (Slot((6,)), Slot((6,))), None),
+])
+def test_only_matrix_products_and_sums_of_wide_inputs_have_a_mapping(overload, args, mapping):
+    design = load_design("examples/designs/gemmini/spec")
+    call = list(widened(Call(overload, args), (torch.int32,)))[mapping == "accumulate"]
+    record = attempt(design, call, torch.int8, torch.int32, (torch.int8, torch.int32), form="wide")
+    if mapping is None:
+        assert record == "region_refused:product_of_inputs"
+        return
+    assert (record["mapping"], record["exit"]) == (mapping, "raw")
+    model, arrays = program(call, torch.int8, torch.int32, "wide")
+    (wanted,), _ = eager(model, list(map(torch.from_numpy, arrays)))
+    (cut,), _ = eager(model, [torch.from_numpy(a & 0xFFFFFF) for a in arrays])
+    assert (cut != wanted).any()
+
+
+def test_wide_products_are_kept_beside_the_narrow_ones():
+    design = load_design("examples/designs/gemmini/spec")
+    kept, _ = _telling(design, search(design, ["aten.bmm.default"], jobs=1))
+    shown = {(r["mapping"], mark) for *_, r in kept for mark in ("small", "long", "past") if r[mark]}
+    assert shown >= {(mapping, mark) for mapping in ("matmul", "weighted_wide") for mark in ("small", "long")}
+    assert ("matmul", "past") in shown and {r["exit"] for *_, r in kept if r["mapping"] == "weighted_wide"} == {"raw", "wrapped"}
+
+
 def test_the_search_and_the_draw_keep_wide_inputs_and_rows_longer_than_a_transfer():
     design = load_design("examples/designs/gemmini/spec")
     outcomes = search(design, ["aten.cat.default"], jobs=1)

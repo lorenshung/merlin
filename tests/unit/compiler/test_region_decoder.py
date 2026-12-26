@@ -12,7 +12,7 @@ from merlin.compiler.interface import InterfaceError, _check_tensor_body
 from merlin.compiler.interface.regions import Access, RegionRefused, check, decode, draw, emit, matches
 from merlin.contracts import load_design
 from merlin.contracts.numerics import readout
-from merlin.verification import reference
+from merlin.verification import design_reference, reference
 
 GEMMINI = load_design("examples/designs/gemmini/spec")
 FORMATS = {name: IntegerType(int(name[1:])) for name in ("i8", "i32")} | {"f32": f32}
@@ -267,6 +267,45 @@ def test_a_sum_that_wraps_in_the_result_type_needs_a_wrapped_exit(name):
     del without.software["readout_bindings"]["weighted_wide"]["wrapped"]
     with pytest.raises(RegionRefused):
         decode(without, block)
+
+
+def product(left, text):
+    return body(f"""func.func @forward(%x: tensor<3x4x{left}>, %y: tensor<4x5xi32>) -> tensor<3x5xi32> {{
+      %z = arith.constant 0 : i32
+      %e = tensor.splat %z : tensor<3x5xi32>
+      %r = linalg.generic {{indexing_maps = [affine_map<(m, n, k) -> (m, k)>, affine_map<(m, n, k) -> (k, n)>,
+          affine_map<(m, n, k) -> (m, n)>], iterator_types = ["parallel", "parallel", "reduction"]}}
+          ins(%x, %y : tensor<3x4x{left}>, tensor<4x5xi32>) outs(%e : tensor<3x5xi32>) {{
+      ^bb0(%a: {left}, %b: i32, %c: i32):
+        {text}
+        %s = arith.addi %c, %p : i32
+        linalg.yield %s : i32
+      }} -> tensor<3x5xi32>
+      func.return %r : tensor<3x5xi32>
+    }}""")
+
+
+@pytest.mark.parametrize("left,text", [
+    ("i32", "%k = arith.constant -3 : i32\n%q = arith.muli %a, %k : i32\n%p = arith.muli %b, %q : i32"),
+    ("i8", "%w = arith.extsi %a : i8 to i32\n%p = arith.muli %w, %b : i32")])
+def test_a_matrix_product_needs_a_row_that_declares_products(left, text):
+    block = product(left, text)
+    types, regions = list(block.arg_types), decode(GEMMINI, block)
+    arrays = draws(types)
+    np.testing.assert_array_equal(evaluated(block, arrays)[0], design_reference.region(GEMMINI, regions, arrays)[0])
+    assert matches(GEMMINI, regions, types) == ["weighted_wide"]
+    without = deepcopy(GEMMINI)
+    del without.software["region_mappings"]["weighted_wide"]["products"]
+    assert matches(without, regions, types) == []
+
+
+@pytest.mark.parametrize("text", [
+    "%q = arith.muli %a, %b : i32\n%p = arith.muli %q, %b : i32",
+    "%k = arith.constant 0.5 : f32\n%f = arith.sitofp %a : i32 to f32\n%d = arith.mulf %f, %k : f32\n"
+    "%h = arith.fptosi %d : f32 to i32\n%p = arith.muli %h, %b : i32"], ids=["three_inputs", "rounded_input"])
+def test_a_product_of_anything_but_two_elements_is_refused(text):
+    with pytest.raises(RegionRefused, match="product_of_inputs|not_linear"):
+        decode(GEMMINI, product("i32", text))
 
 
 @pytest.mark.parametrize("text", ["%t = arith.cmpi sgt, %a, %z : i32\n%r = arith.select %t, %a, %z : i32",

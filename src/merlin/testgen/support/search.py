@@ -92,11 +92,11 @@ def exact(actual, expected):
     return len(actual) == len(expected) and all(map(exact_words, actual, expected))
 
 
-def classify_region(design, module):
+def classify_region(design, module, *, products=True):
     """Decode a whole program and name the region rows that admit it, or say why the decoder refused."""
     block = ir.entry_function(module).body.block
     try:
-        regions = decode(design, block)
+        regions = decode(design, block, products=products)
     except RegionRefused as error:
         return None, {"admitted": [], "refusal": error.code}
     counts = np.concatenate([np.bincount(r.linear.row, minlength=r.linear.rows) for r in regions])
@@ -111,7 +111,7 @@ def classify_region(design, module):
         "relu": any(r.relu for r in regions),
         "inputs": len(block.args),
         "plain": not counts.any() or all(map(_identity, regions)),
-        "hidden": sorted(set(range(len(block.args))) - {int(i) for r in regions for i in np.unique(r.linear.operand)}),
+        "hidden": sorted(set(range(len(block.args))) - {i for r in regions for i in r.linear.inputs(len(block.args))}),
     }
 
 
@@ -171,9 +171,12 @@ def _limit_calls(design, call):
             yield lengthened(call, rows // (math.prod(first[1:-1]) * math.ceil(first[-1] / width)) + 1)
 
 
-def _classify(design, module, sites, overload):
-    """(regions, record) for the mapping that executes this call, else the reason that none does."""
-    regions, record = classify_region(design, module)
+def _classify(design, module, sites, overload, form):
+    """(regions, record) for the mapping that executes this call, else the reason that none does.
+
+    Outside the ``wide`` form, a product of inputs is left to the matrix mapping.
+    """
+    regions, record = classify_region(design, module, products=form == "wide")
     if record["admitted"]:
         return regions, {"mapping": record["admitted"][0], **record}
     called = {s["site"] for s in sites if s["overload"] == overload}
@@ -258,7 +261,7 @@ def attempt(design, call, narrow, compute, held, *, form="raw", record=None):
         regions = None
         if record is None:
             stage = "discovery"
-            regions, record = _classify(design, converted.module, converted.original_aten_sites, call.overload)
+            regions, record = _classify(design, converted.module, converted.original_aten_sites, call.overload, form)
             if isinstance(record, str):
                 return record
         stage = "mlir_execution"
@@ -360,13 +363,19 @@ def _probe(design, types, item):
                 found += [(call, compute, record | {"scalar" if scalars is CLASSES else "extreme": (name, scalar)})
                           for _, _, record in tried_as(call, compute, "raw", f"{name}={scalar}")]
     typed = []
-    for call in widened(first) if found else ():
+    for call in widened(first, (wide, narrow)) if found else ():
         typed += tried_as(call, wide, "wide", "wide")
+    if found and (first, narrow) not in [witness[:2] for witness in found]:
+        typed += tried_as(first, narrow, "wide", "narrow")
     small, edge = [], tile_edge(design)
-    for call, compute, record in [*typed, *found]:
-        call = resized(call, dict(zip(tile_axes(edge), (edge // 3, edge // 5, edge // 4), strict=True)))
-        if small := tried_as(call, compute, record["form"], "small"):
+    for witnesses in (typed, found):
+        if small and not _kind(small[0][2])[-1]:
             break
+        for call, compute, record in witnesses:
+            call = resized(call, dict(zip(tile_axes(edge), (edge // 3, edge // 5, edge // 4), strict=True)))
+            if tiny := tried_as(call, compute, record["form"], "small"):
+                small += tiny
+                break
     options = _options(design, types, [call for call, _, _ in [*told, *found]], reasons)
     found = [*told, *found, *options, *typed, *small, *_lengthened(design, types, [*told, *found], reasons),
              *_lengthened(design, types, typed, reasons)]

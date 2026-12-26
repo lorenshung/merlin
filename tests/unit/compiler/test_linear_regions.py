@@ -71,8 +71,9 @@ def imported(function, *shapes):
     (lambda t, x, y: ((x.int() + y.int()).float() * 0.5).round().clamp(-128, 127).to(t.int8), [(6, 5), (6, 5)],
      "accumulate", "scaled"),
     (lambda t, x: x.view(3, 10), [(6, 5)], "transfer", "copy"),
+    (lambda t, x, y: x @ y, [(6, 5), (5, 4)], "weighted_wide", "wrapped"),
     (lambda t, x: t.full((2, 3), 7, dtype=t.int8), [(1,)], "transfer", "copy"),
-], ids=["sum", "cumsum", "slice", "permute", "cat", "scaled_add", "view", "full"])
+], ids=["sum", "cumsum", "slice", "permute", "cat", "scaled_add", "view", "product", "full"])
 def test_an_imported_linear_program_becomes_one_verified_dispatch(function, shapes, row, exit):
     source = imported(function, *shapes)
     result = place(source)
