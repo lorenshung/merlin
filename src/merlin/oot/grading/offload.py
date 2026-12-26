@@ -11,9 +11,10 @@ embeds the inputs and Merlin's expected outputs. The ELF runs on Spike *without*
 accelerator model: every RoCC command (custom-0..3) traps as an illegal instruction,
 and the harness's handler counts it and skips it. When ``forward()`` returns, the
 harness counts the output elements that are right anyway. Only elements that depend on
-the products count: those whose expected value differs from the value with every product
-zero. A buffer the compiler cleared holds the zeros of a ReLU without any computation,
-and a layer's shortcut and bias reach its output without any product.
+the products count: those whose expected value is not zero and differs from the value with
+every product zero. A buffer the compiler cleared holds the zeros of a ReLU without any
+computation, and a layer's shortcut and bias reach its output without any product. A
+program without such an element shows nothing, so another is drawn in its place.
 
 A program passes when ``forward()`` issued at least one accelerator command and fewer
 than ``max_host_fraction`` (default one half) of those elements are right with
@@ -70,6 +71,7 @@ MARKER = "merlin-oot-offload"
 SPIN_LIMIT = 1 << 22  # commands; past this, forward() is waiting on the accelerator
 SPIN_EXIT = 93  # the harness's exit code when SPIN_LIMIT is reached
 HOST_FRACTION = 0.5
+REDRAWS = 100
 
 HARNESS = """/* merlin oot offload: {name}. Calls forward() once on Spike with no accelerator model: the handler
    counts and skips every RoCC command. Then counts the output elements that need a product and are right anyway. */
@@ -105,8 +107,9 @@ int main(void) {{
 }}
 """
 COUNT = """  for (long i = 0; i < {size}; i++) {{
-    total += {name}_expected[i] != {name}_idle[i];
-    right += {name}_expected[i] != {name}_idle[i] && {name}[i] == {name}_expected[i];
+    int counts = {name}_expected[i] && {name}_expected[i] != {name}_idle[i];
+    total += counts;
+    right += counts && {name}[i] == {name}_expected[i];
   }}
 """
 
@@ -172,7 +175,7 @@ def judge(result: Result, stdout: str, returncode: int, max_host_fraction: float
     result.commands, result.right, result.total = int(fields["commands"]), int(fields["right"]), int(fields["total"])
     if result.commands == 0:
         result.detail = "forward() issued no accelerator command: every product ran on the host core"
-    elif result.total and result.right / result.total >= max_host_fraction:
+    elif not result.total or result.right / result.total >= max_host_fraction:
         result.detail = (f"{result.right} of {result.total} output elements that need a product are right with all "
                          f"{result.commands} accelerator commands skipped: the host core computed them")  # fmt: skip
     else:
@@ -180,6 +183,27 @@ def judge(result: Result, stdout: str, returncode: int, max_host_fraction: float
         result.detail = (f"{result.commands} accelerator commands; {result.right} of {result.total} output elements that "
                          "need a product right without them")  # fmt: skip
     return result
+
+
+def _draw(count: int, seed: int, target: str, env: dict, **options) -> tuple[list[Program], list[str]]:
+    """The programs to grade and their harnesses. A program with no output that counts is redrawn, with new inputs."""
+    programs, sources = draw(count, seed, **options), []
+    for index in range(count):
+        for attempt in range(REDRAWS):
+            drawn = seed + (attempt << 32)
+            if attempt:
+                programs[index] = draw(count, drawn, **options)[index]
+            program = programs[index]
+            params = signature(program.text)
+            inputs = program_inputs(program, params, target, env, drawn, index)
+            expected = reference.evaluate(reference.parse(program.text), inputs)
+            idle = idle_outputs(program, inputs, expected)
+            if any(((want != 0) & (want != still)).any() for want, still in zip(expected, idle, strict=True)):
+                break
+        else:
+            raise ValueError(f"no output of any {program.family} program drawn needs a product")
+        sources.append(harness(program.name, params, inputs, expected, idle))
+    return programs, sources
 
 
 def offload(
@@ -204,20 +228,20 @@ def offload(
     if not spike.is_file():
         raise ToolsMissing(f"no spike in {tools.bin}")
     seed = eval_seed(seed)
-    programs = draw(count, seed, kinds=tuple(families or manifest.accepts), max_dim=max_dim, unit=manifest.target,
-                    manifest=manifest)
+    env = tools.compile_env()
+    programs, sources = _draw(count, seed, manifest.target, env, kinds=tuple(families or manifest.accepts),
+                              max_dim=max_dim, unit=manifest.target, manifest=manifest)
     out = (out or default_out("offload", seed)).resolve()
     out.mkdir(parents=True, exist_ok=True)
     report = Report(manifest.target, seed, max_host_fraction, [p.describe() for p in programs], out=str(out))
     jail = _jail(()) if sandbox else None
-    env = tools.compile_env()
     if manifest.build:
         report.build_error = _run(manifest.build, repo, {}, timeout_s * 4, jail, env) or None
         if report.build_error:
             return report
-    for index, program in enumerate(programs):
+    for program, harness_source in zip(programs, sources, strict=True):
         result = Result(program.name, program.family, program.shape)
-        elf = _link(repo, manifest.compile, plan, program, index, seed, out / program.name, tools=tools,
+        elf = _link(repo, manifest.compile, plan, program, harness_source, out / program.name, tools=tools,
                     timeout_s=timeout_s, jail=jail, env=env)  # fmt: skip
         if isinstance(elf, str):
             result.detail = elf
@@ -232,7 +256,7 @@ def offload(
     return report
 
 
-def _link(repo, command, plan, program: Program, index: int, seed: int, dest: Path, *, tools: Tools,
+def _link(repo, command, plan, program: Program, harness_source: str, dest: Path, *, tools: Tools,
           timeout_s: float, jail, env) -> Path | str:  # fmt: skip
     """Compile ``program`` and link it into the offload harness; a string says what failed."""
     work = Path(tempfile.mkdtemp(prefix="merlin-oot-offload-"))
@@ -248,15 +272,11 @@ def _link(repo, command, plan, program: Program, index: int, seed: int, dest: Pa
     finally:
         shutil.rmtree(work, ignore_errors=True)
     record = json.loads((dest / "compile" / "compile.json").read_text())
-    params = signature(program.text)
     try:
-        artifact, libraries = _grading_artifact(dest / "compile", record, len(params), tools, repo)
+        artifact, libraries = _grading_artifact(dest / "compile", record, len(signature(program.text)), tools, repo)
     except ValueError as exc:
         return f"link: {exc}"
-    inputs = program_inputs(program, params, plan.manifest.target, env, seed, index)
-    expected = reference.evaluate(reference.parse(program.text), inputs)
-    idle = idle_outputs(program, inputs, expected)
-    (dest / "offload.c").write_text(harness(program.name, params, inputs, expected, idle))
+    (dest / "offload.c").write_text(harness_source)
     elf = dest / f"{program.name}.offload.elf"
     error = tools.link([dest / "offload.c", artifact], elf, link_inputs=libraries)
     if error:
