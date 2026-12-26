@@ -287,6 +287,7 @@ def attempt(design, call, narrow, compute, held, *, form="raw", record=None):
         rows = [a.shape[-1] for a in (*arrays, *results) if a.size and a.ndim]
         return record | {"form": form, "past": _past(design, arrays, results),
                          "long": max(rows, default=0) > (longest_transfer(design) or math.inf), "written_as": " ".join(written),
+                         "rows": tuple(slot.shape[-1] > tile_edge(design) for slot in call.slots() if slot.shape),
                          "small": 0 < max((n for a in (*arrays, *results) for n in a.shape), default=0) <= tile_edge(design)}
     except Exception as error:
         return f"{stage}_refused:{type(error).__name__}"

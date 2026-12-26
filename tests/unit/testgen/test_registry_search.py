@@ -241,7 +241,7 @@ def test_the_suite_holds_a_tiny_and_a_huge_scalar_whose_result_saturates():
     for overload in outcomes:
         saturated = {}
         for call, compute, record in _telling(design, outcomes)[0]:
-            if call.overload == overload and "extreme" in record:
+            if call.overload == overload and "extreme" in record and record["form"] == "raw":
                 model, arrays = program(call, torch.int8, compute)
                 (result,), _ = eager(model, tuple(map(torch.from_numpy, arrays)))
                 saturated[call.args[1]] = set(np.unique(result)) == {-128, 0, 127}
@@ -258,6 +258,22 @@ def test_rounded_floats_come_from_each_class_of_scalar_and_from_tensors_beyond_a
             if "scratchpad:input0" in record["past"] and math.frexp(call.args[1])[0] != 0.5}
     assert {scalar for scalar in CLASSES if isinstance(scalar, float)} <= {call.args[1] for call, _ in floats}
     assert past >= {("returned", torch.int8), ("returned", torch.int32), ("boundary", torch.float32)}
+
+
+def test_the_suite_returns_floats_scaled_by_a_tiny_and_a_huge_scalar():
+    design = load_design("examples/designs/gemmini/spec")
+    kept, _ = _telling(design, search(design, ["aten.mul.Scalar", "aten.div.Scalar"], jobs=2))
+    returned = {(call.overload, compute, abs(call.args[1]) > 1) for call, compute, record in kept
+                if "extreme" in record and record["form"] == "returned"}
+    assert returned == {(overload, compute, huge) for overload in ("aten.mul.Scalar", "aten.div.Scalar")
+                        for compute in (torch.int8, torch.int32) for huge in (False, True)}
+
+
+def test_a_convolution_gradient_with_a_kernel_wider_than_the_tile_is_kept():
+    design = load_design("examples/designs/gemmini/spec")
+    kept, _ = _telling(design, search(design, ["aten.conv1d.default", "aten.convolution_backward.default"], jobs=2))
+    kernels = [call.slots()[2].shape[-1] for call, *_ in kept if call.overload == "aten.convolution_backward.default"]
+    assert min(kernels) < tile_edge(design) < max(kernels)
 
 
 def test_a_sum_with_a_wide_input_is_kept_with_an_integer_clamp():
@@ -339,7 +355,7 @@ def test_the_last_step_drops_no_call_that_crosses_a_limit(monkeypatch):
     from merlin.testgen.support import generate
 
     probed, deep, wide = (Call("aten.t.default", (Slot((n, 2)),)) for n in (3, 4, 5))
-    record = {"mapping": "transfer", "exit": "copy", "form": "raw", "inputs": 1, "written_as": "", "past": [], "small": False, "long": False}
+    record = {"mapping": "transfer", "exit": "copy", "form": "raw", "inputs": 1, "written_as": "", "past": [], "rows": (), "small": False, "long": False}
     limited = [(deep, torch.int8, record | {"past": ["a"]}), (wide, torch.int8, record | {"past": ["a", "b"]})]
     monkeypatch.setattr(generate, "limit_witnesses", lambda *_: (limited, []))
     kept, _ = _telling(None, {"aten.t.default": {"witnesses": [(probed, torch.int8, record)]}})

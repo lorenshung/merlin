@@ -440,15 +440,17 @@ def _chain(root, design, item):
 def _proves(call, record):
     """The operator, the kind of computation that the mapping executes, and what a compiler reads it from.
 
-    A call with an extreme scalar shows only that it saturates or vanishes, so it takes the place of no other call.
+    A call with an extreme scalar takes the place of no other call. Its integers only saturate or vanish, and so does a
+    boundary's float, but a returned float is exact in every bit.
     """
     overload = call.overload
-    if "extreme" in record:
-        return {("extreme", overload, *record["extreme"])} if record["form"] == "raw" else set()
     mapped = record["mapping"], record["exit"]
+    returned = record["written_as"] if record["form"] in ("returned", "boundary") else None
+    if "extreme" in record:
+        return {"raw": {("extreme", overload, *record["extreme"])},
+                "returned": {("extreme", *mapped, returned, *record["extreme"])}}.get(record["form"], set())
     scales = record.get("scales", ())
     rounds = rounded(record)
-    returned = record["written_as"] if record["form"] in ("returned", "boundary") else None
     return {("computes", *mapped, record["inputs"], tuple(record.get("ranks", ())),
              tuple(min(n, 2) for n in record.get("terms", ())),
              tuple(max(-2, min(w, 2)) for w in record.get("weights", ())),
@@ -460,6 +462,7 @@ def _proves(call, record):
             *([("option", overload, record["option"])] if "option" in record else ()),
             *([("scalar", overload, *record["scalar"], returned)] if "scalar" in record else ()),
             *([("rank", overload, call.rank(), record["form"] == "wide")] if max(record.get("terms", (2,))) > 1 else ()),
+            *([("rows", overload, record["rows"])] if "terms" not in record else ()),
             *([("small", overload, record["form"] == "wide")] if record["small"] else ()),
             *([("long", overload, record["form"] == "wide")] if record["long"] else ())}
 
