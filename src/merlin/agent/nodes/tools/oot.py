@@ -74,7 +74,8 @@ TOOLS = (
             Action(
                 "oot_offload",
                 "Compile freshly drawn programs and run each on Spike with every accelerator command skipped: "
-                "reports how many commands forward() issued and how many output elements are right without them. "
+                "reports how many commands forward() issued and how many output elements that need a product are right "
+                "without them. "
                 "A program that issues none, or whose outputs are mostly right anyway, computed on the host core.",
                 ("offload",),
                 (
