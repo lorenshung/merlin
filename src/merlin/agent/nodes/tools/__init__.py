@@ -26,8 +26,10 @@ from merlin.common import cache, cpu_pool, paths
 
 BROKER_SERVER = "merlin"
 # Codex can start the stdio server with a reduced parent environment. Preserve
-# the selected build and simulator paths for broker-side compilation.
+# the selected build and simulator paths for broker-side compilation, and the
+# run's CPU allowance.
 _RUNTIME_TOOL_ENV = (
+    "MERLIN_CPUS",
     "RISCV",
     "MERLIN_EXT_CHIPYARD",
     "MERLIN_EXT_SPIKE_TIMING",

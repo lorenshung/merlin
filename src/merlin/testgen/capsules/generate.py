@@ -126,12 +126,11 @@ def _build(design, root, programs, bundles, store, z3, section_bundles, calibrat
     support = {}
     if any(m["grids"] for m in quant["mappings"].values()) or design.software.get("region_mappings"):
         support = generate_support(design, root / "operators", bundles)
-        for case in support["cases"]:
-            if "directory" in case:
-                kind = "region" if case["source"] == "emitted" else "pytorch"
-                fields = ("overload", "form", "mapping", "exit", "expect_match")
-                inputs.append((root / "operators" / case["directory"],
-                               {"kind": kind, **{field: case[field] for field in fields if field in case}}))
+        for directory, case in {case["directory"]: case for case in reversed(support["cases"]) if "directory" in case}.items():
+            kind = "region" if case["source"] == "emitted" else "pytorch"
+            fields = ("overload", "form", "mapping", "exit", "expect_match")
+            inputs.append((root / "operators" / directory,
+                           {"kind": kind, **{field: case[field] for field in fields if field in case}}))
     for mapping, signature in virtual_tile_signatures(design).items():
         if signature.mnk[0] >= 2:
             inputs.append((_tile_case(design, root, mapping, signature), {"kind": "virtual_tile", "mapping": mapping}))

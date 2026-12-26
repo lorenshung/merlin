@@ -848,6 +848,20 @@ def test_the_cli_runs_stages_and_status_shows_them(tmp_path, monkeypatch, capsys
     assert main(["run", str(path), "--run-dir", str(tmp_path / "run")]) == 2  # already holds a staged run
 
 
+def test_the_cli_limits_the_authoring_time(tmp_path, monkeypatch, capsys):
+    from merlin.agent.cli import main
+
+    monkeypatch.setattr(stages, "Architect", Scripted)
+    path = write_config(tmp_path, [FUNCTIONAL])
+    script(tmp_path, {"functional/gen-0/arm-0": [RIGHT]})
+    before = time()
+    assert main(["run", str(path), "--run-dir", str(tmp_path / "run"), "--authoring-seconds", "60"]) == 0
+    saved = json.loads((tmp_path / "run" / stages.STAGES_FILE).read_text())
+    assert before + 60 <= saved["authoring_deadline"] <= time() + 60
+    assert main(["run", str(EXAMPLE), "--authoring-seconds", "60", "--run-dir", str(tmp_path / "x")]) == 2
+    assert "need a config with stages" in capsys.readouterr().err
+
+
 def test_a_config_without_stages_runs_as_before(tmp_path, capsys):
     from merlin.agent.cli import main
 

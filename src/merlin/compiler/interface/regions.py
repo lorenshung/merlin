@@ -2,8 +2,9 @@
 
 ``decode`` runs a body on symbolic inputs. An element is a sum of input elements plus a constant until a scalar
 operation makes it anything else. The scalar operations from there on are a tail over that sum, admitted only when it
-equals a declared readout on every value the sum can reach. Known values, tails and movement are evaluated with the
-semantics of ``verification.reference``. Whatever cannot be shown exact raises ``RegionRefused``.
+equals a declared readout on every value the sum can reach. A sum of terms that were each scaled and rounded is the
+scaled exact sum up to a bound, and nothing within that bound may change the result. Known values, tails and movement are
+evaluated with the semantics of ``verification.reference``. Whatever cannot be shown exact raises ``RegionRefused``.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from xdsl.ir import Block
 from xdsl.ir import Region as Body
 from xdsl.ir.affine import AffineDimExpr, AffineExpr, AffineMap
 
+from merlin.compiler.frontend import ir
 from merlin.compiler.interface import InterfaceError
 from merlin.compiler.interface.structured import _tensor_map
 from merlin.compiler.lower.quant.anchored import Scalar
@@ -63,7 +65,11 @@ class RegionRefused(InterfaceError):
 
 @dataclass(frozen=True)
 class Linear:
-    """``rows`` sums in row-major order. Terms are sorted by row and merged, with no zero weights."""
+    """``rows`` sums in row-major order. Terms are sorted by row and merged, with no zero weights.
+
+    With ``n`` inputs, operand ``n + a * n + b`` multiplies element ``i`` of input ``a`` by element ``j`` of input ``b``,
+    at column ``i * size(b) + j``.
+    """
 
     rows: int
     row: np.ndarray
@@ -71,6 +77,12 @@ class Linear:
     column: np.ndarray
     weight: np.ndarray
     constant: np.ndarray
+
+    def inputs(self, count):
+        """The inputs that some term reads."""
+        operand = np.unique(self.operand)
+        products = np.divmod(operand[operand >= count] - count, count)
+        return {*operand[operand < count].tolist(), *np.concatenate(products).tolist()}
 
 
 @dataclass(frozen=True)
@@ -99,7 +111,10 @@ class Access:
 
 @dataclass(frozen=True)
 class _Step:
-    """A tail operation. Each argument is another step, one constant per row, or None for the sum itself."""
+    """A tail operation. Each argument is another step, one constant per row, or None for the sum itself.
+
+    Without an operation, the program computes some value no further from the first argument than the second.
+    """
 
     op: object
     args: tuple
@@ -185,6 +200,8 @@ def _merge(terms):
     _bounded(terms.shape[1])
     if terms.size:
         row, operand, column, weight = terms
+        if math.prod(float(part.max()) + 1 for part in (row, operand, column)) >= 2.0**63:
+            raise RegionRefused("oversize")
         key = (row * (operand.max() + 1) + operand) * (column.max() + 1) + column
         if (key[1:] <= key[:-1]).any():
             order = np.argsort(key, kind="stable")
@@ -306,10 +323,68 @@ def _evaluate(op, args):
     return value
 
 
-def _run(value, sums):
-    """What a value and each step of its tail are for each of ``sums``, by step identity."""
+def _scalings(value):
+    """``(steps, error)`` of a tail that only multiplies and divides by constants, first step first, or None."""
+    tail, steps, error = value.tail, [], np.zeros(value.constant.size)
+    if isinstance(tail, _Step) and tail.op is None:
+        tail, error = tail.args
+    while isinstance(tail, _Step) and tail.op is not None and tail.op.name in ("arith.mulf", "arith.divf"):
+        rest, factor = tail.args
+        if tail.op.name == "arith.mulf" and isinstance(rest, np.ndarray):
+            rest, factor = factor, rest
+        if not isinstance(factor, np.ndarray):
+            return None
+        steps.insert(0, (tail.op, factor))
+        tail = rest
+    return (steps, error) if tail is None and not value.wraps else None
+
+
+def _with_scalings(value, steps, error):
+    tail = None
+    for op, factor in steps:
+        tail = _Step(op, (tail, factor))
+    return replace(value, tail=_Step(None, (tail, error)) if error.any() else tail)
+
+
+def _stacked(values):
+    """The rows of several values one after another, under one tail that only scales, or None.
+
+    A part that is zero everywhere takes the factors of another, since scaling keeps it zero.
+    """
+    if all(value.tail is None for value in values) or not all(value.constant.size for value in values):
+        return None
+    scalings, parts = [_scalings(value) for value in values], _aligned([replace(value, tail=None) for value in values])
+    if parts is None or None in scalings:
+        return None
+    model = max((steps for steps, _ in scalings), key=len)
+    kinds, factors = [(op.name, _element(op.results[0].type)) for op, _ in model], []
+    for part, (steps, _) in zip(parts, scalings):
+        if not steps and part.known and not part.constant.any():
+            steps = [(op, np.broadcast_to(factor[:1], part.constant.size)) for op, factor in model]
+        if [(op.name, _element(op.results[0].type)) for op, _ in steps] != kinds:
+            return None
+        factors.append([factor for _, factor in steps])
+    starts = np.cumsum([0, *(part.constant.size for part in parts)])
+    placed = [replace(part, terms=part.terms + [[start], [0], [0], [0]]) for part, start in zip(parts, starts)]
+    return _with_scalings(_join(placed, np.concatenate([part.constant for part in parts])),
+                          [(op, np.concatenate(column)) for (op, _), column in zip(model, zip(*factors))],
+                          np.concatenate([error for _, error in scalings]))
+
+
+def _is_near(step):
+    return isinstance(step, _Step) and step.op is None
+
+
+def _run(value, sums, side=0):
+    """What a value and each step of its tail are for each of ``sums``, by step identity.
+
+    ``side`` picks the lower (-1) or upper (1) end of what a step without an operation may be.
+    """
     values = {id(None): np.ldexp(sums, -value.shift) if value.shift else sums}
     for key, node in _steps(value.tail).items():
+        if _is_near(node):
+            values[key] = values[id(node.args[0])].astype(np.float64) + side * node.args[1]
+            continue
         values[key] = _evaluate(node.op, [values[id(arg)] for arg in node.args]) if isinstance(node, _Step) else node
     return values
 
@@ -330,11 +405,11 @@ def _breaks_at_zero(step):
     return clamp and all(side is None or isinstance(side, np.ndarray) and not side.any() for side in sides)
 
 
-def _is_monotone(value, ends):
+def _is_monotone(value, ends, side=0):
     """Whether every step of the tail is monotone in the sum between its two extreme values."""
-    values = _run(value, ends)
+    values = _run(value, ends, side)
     for node in _steps(value.tail).values():
-        if not isinstance(node, _Step) or node.op.name in _ORDERED:
+        if not isinstance(node, _Step) or node.op is None or node.op.name in _ORDERED:
             continue
         name = node.op.name
         varying = [arg for arg in node.args if not isinstance(arg, np.ndarray)]
@@ -370,6 +445,8 @@ def _gain(tail):
     if not isinstance(tail, _Step):
         return 1.0
     gain = _gain(next(arg for arg in reversed(tail.args) if not isinstance(arg, np.ndarray)))
+    if tail.op is None:
+        return gain
     factor = next((float(arg.item()) for arg in tail.args if isinstance(arg, np.ndarray)), 1.0) or 1.0
     return {"arith.mulf": gain * factor, "arith.divf": gain / factor}.get(tail.op.name, gain)
 
@@ -402,8 +479,8 @@ def _wrapping(design):
 
 
 class _Decoder:
-    def __init__(self, design, block):
-        self.design = design
+    def __init__(self, design, block, products):
+        self.design, self.products = design, products
         self.exits = {name: binding for mapping in design.software.get("region_mappings", {})
                       for name, binding in design.software.get("readout_bindings", {}).get(mapping, {}).items()}
         self.sums = set(_wrapping(design))
@@ -419,6 +496,9 @@ class _Decoder:
             rows = np.arange(_size(arg.type))
             terms = np.stack((rows, np.full_like(rows, operand), rows, np.ones_like(rows)))
             self.env[arg] = _Value(terms, np.zeros(rows.size, _storage(self.inputs[operand])))
+        self.sizes = np.array([_size(arg.type) for arg in block.args], np.int64)
+        largest = np.multiply.outer(self.low, self.low).ravel()
+        self.low, self.high = np.append(self.low, -largest), np.append(self.high, largest)
 
     def interval(self, value):
         """Each row's smallest and largest sum over all input values. NaN when an input is not an integer."""
@@ -451,6 +531,9 @@ class _Decoder:
             return summed
         base, *others = (arg for arg in args if not arg.known)
         if not all(_same_sum(arg, base) for arg in others):
+            if op.name in _SUMS and (stacked := _stacked([args[0], _times(args[1], _SUMS[op.name])])) is not None:
+                return self.nearly(stacked, np.tile(np.arange(base.constant.size), 2), base.constant.size,
+                                   _element(op.results[0].type), op)
             raise RegionRefused("not_linear", op)
         if base.wraps and base.wraps not in self.sums:
             raise RegionRefused("may_wrap", op)
@@ -479,7 +562,7 @@ class _Decoder:
             if value.known and name != "arith.divf":
                 value, factor = factor, value
             if not factor.known:
-                raise RegionRefused("product_of_inputs", op)
+                return self.settle(self.product(value, factor, op), element, op)
             if name == "arith.divf":
                 divisor = factor.constant.astype(np.float64)
                 if not (np.abs(np.frexp(divisor)[0]) == 0.5).all():
@@ -494,6 +577,56 @@ class _Decoder:
             return None
         left, right = args
         return self.settle(_add(left, _times(right, _SUMS[name])), element, op)
+
+    def nearly(self, value, to, rows, element, op):
+        """Add scaled rows into the rows ``to``: the scaled exact sum, and a bound on how far the program is from it.
+
+        Let g be the product of a row's factors, k their number, u the unit roundoff, S the exact sum of the n rows that
+        are not always zero, and f(S) that sum scaled in floats. Without underflow |f(s) - g s| <= ku / (1 - ku) |g s| for
+        every s, and adding n floats in any order is off by at most (n-1)u / (1 - (n-1)u) times the sum of their
+        magnitudes. So the program's sum is within ``bound`` of f(S), and one row alone is f(S) itself. ``case`` admits
+        the rest of the tail only if it is monotone and equal at both ends of that interval for every S in the range.
+        """
+        steps, error = _scalings(value)
+        busy = value.constant != 0
+        busy[value.terms[0]] = True
+        extent = np.maximum(*map(np.abs, self.interval(value)))
+        total, gain, shared = np.bincount(to, extent, rows)[to], np.ones(busy.size) / 2.0**value.shift, []
+        for step, factor in steps:
+            of_row = np.full(rows, factor[0])
+            of_row[to[busy]] = factor[busy]
+            if not np.array_equal(of_row[to[busy]], factor[busy]):
+                raise RegionRefused("unequal_scales", op)
+            shared.append((step, of_row))
+            size = np.where(busy, np.abs(factor.astype(np.float64)), 1)
+            gain = gain * size if step.name == "arith.mulf" or not size.all() else gain / size
+            if not ((gain >= 2.0**-100) & (gain * total <= 2.0**100))[busy].all():
+                raise RegionRefused("inexact_float", op)
+        constant = np.zeros(rows, np.int64)
+        np.add.at(constant, to, value.constant)
+        summed = _Value(_merge(np.stack((to[value.terms[0]], *value.terms[1:]))), constant, None, value.shift)
+        if not self.fits(summed, element):
+            raise RegionRefused("inexact_float", op)
+        unit = 2.0**-_MANTISSA[type(element)]
+        scaling, adding = (unit * count / (1 - unit * count) for count in (
+            len(steps), np.maximum(np.bincount(to, busy, rows) - 1, 0)))
+        size, before = np.bincount(to, gain * extent * busy, rows), np.bincount(to, error, rows)
+        bound = before + 2 * scaling * size + adding * ((1 + scaling) * size + before)
+        return _with_scalings(summed, shared, np.where(adding > 0, bound * (1 + 2.0**-20), before))
+
+    def product(self, left, right, op):
+        count, nest = len(self.inputs), op.parent_op()
+        if (not self.products or op.name != "arith.muli" or nest is None or not ir.has_matmul_maps(nest)
+                or any(value.constant.any() or (value.terms[1] >= count).any() or (np.diff(value.terms[0]) == 0).any()
+                       for value in (left, right))):
+            raise RegionRefused("product_of_inputs", op)
+        other = np.zeros((3, right.constant.size), np.int64)
+        other[:, right.terms[0]] = right.terms[1:]
+        scaled = _times(left, other[2])
+        row, operand, column, weight = scaled.terms
+        second, at, _ = other[:, row]
+        return replace(scaled, terms=np.stack(
+            (row, count + operand * count + second, column * self.sizes[second] + at, weight)))
 
     def extract(self, op, source, indices):
         if not all(index.known for index in indices):
@@ -580,6 +713,9 @@ class _Decoder:
 
     def reduced(self, op, value, to, init):
         """Add points into the rows ``to``. Every partial sum has to be exact, whatever the order."""
+        if (stacked := _stacked([value, self.env[init]])) is not None:
+            rows = self.env[init].constant.size
+            return self.nearly(stacked, np.concatenate((to, np.arange(rows))), rows, _element(init.type), op)
         parts = _aligned([value, self.env[init]])
         if parts is None or any(part.tail is not None for part in parts):
             raise RegionRefused("not_linear", op)
@@ -622,6 +758,8 @@ class _Decoder:
         first, last = np.searchsorted(starts, (at.min(), at.max()), side="right") - 1
         if first == last:
             return _take(parts[first], at - starts[first])
+        if (stacked := _stacked(parts)) is not None:
+            return _take(stacked, at)
         parts = _alike(parts)
         if parts is None or any(part.tail is not None for part in parts):
             raise RegionRefused("not_linear", op)
@@ -677,9 +815,13 @@ class _Decoder:
         low, high = low // unit, high // unit
         shared = replace(value, tail=_take_tail(value.tail, rows[:1]))
 
-        def result(sums):
-            return _run(shared, unit * sums)[id(shared.tail)]
+        def result(sums, side=0):
+            return _run(shared, unit * sums, side)[id(shared.tail)]
 
+        near = any(map(_is_near, _steps(shared.tail).values()))
+        if near and not (high - low < budget and all(
+                _is_monotone(shared, unit * np.array([low, high]), side) for side in (-1, 1))):
+            raise RegionRefused("tail_domain", value.tail.op)
         if high - low < budget:
             sums = np.arange(low, high + 1)
         elif value.tail is None:
@@ -690,6 +832,8 @@ class _Decoder:
             sums = _run_ends(result, low, high)
         else:
             raise RegionRefused("tail_domain", value.tail.op)
+        if near and not np.array_equal(result(sums, -1), result(sums, 1)):
+            raise RegionRefused("rounding_decides", value.tail.op)
         return _Case(rows, unit, sums, result(sums), _gain(shared.tail) / 2.0**value.shift)
 
     def region(self, value, result):
@@ -745,15 +889,15 @@ class _Decoder:
         return (value.tail is None and not value.wraps and not value.shift
                 and isinstance(element, FixedBitwidthType) and element.bitwidth % 8 == 0
                 and (isinstance(element, IntegerType) or value.constant.dtype == _storage(element))
-                and all(self.inputs[i] == element for i in np.unique(operand))
+                and all(i < len(self.inputs) and self.inputs[i] == element for i in np.unique(operand))
                 and bool((weight == 1).all()) and bool((row[1:] > row[:-1]).all()) and not value.constant[row].any())
 
 
-def decode(design, block):
+def decode(design, block, *, products=True):
     """The regions a pure tensor body computes, one per result. Raises ``RegionRefused``."""
     op = None
     try:
-        decoder = _Decoder(design, block)
+        decoder = _Decoder(design, block, products)
         for op in block.ops:
             if op is not block.last_op:
                 decoder.env.update(zip(op.results, decoder.run(op), strict=True))
@@ -779,8 +923,10 @@ def check(design, name, regions, input_types):
         linear, binding = region.linear, design.software["readout_bindings"][name].get(region.exit)
         if binding is None or region.relu and "relu_after_narrow" not in binding:
             raise RegionRefused("undeclared_exit", detail=f"{name} {region.exit}")
+        if "products" not in row and (linear.operand >= len(input_types)).any():
+            raise RegionRefused("product_of_inputs", detail=name)
         formats = {IntegerType(_bits(design, fmt)) for fmt in row["inputs"]}
-        if any(_element(input_types[operand]) not in formats for operand in np.unique(linear.operand)):
+        if any(_element(input_types[operand]) not in formats for operand in linear.inputs(len(input_types))):
             raise RegionRefused("input_format", detail=name)
         low, high = row["weights"]
         if not _within(linear.weight, (low, high)):

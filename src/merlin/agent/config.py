@@ -267,6 +267,9 @@ class RunConfig:
     private_inputs: tuple[Path, ...] = ()
     public_tests: Path | None = None
     operator_programs: Path | None = None
+    # The variable that names a second, seeded draw of the operator programs, which only the final grade uses.
+    operator_draw_env: str | None = None
+    operator_draw: Path | None = None
     compiler_profile: str | None = None
     native_target: str | None = None
     authoring_deadline: float | None = None
@@ -307,6 +310,19 @@ class RunConfig:
     def bound(self, tool: str) -> dict[str, Path]:
         """The parameters of ``tool`` the run supplies, by name (resolved ones only)."""
         return {b.param: b.path for b in self.tool_inputs if b.tool == tool and b.path is not None}
+
+    @property
+    def operator_gate(self) -> tuple[str, ...] | None:
+        """The ``merlin oot`` arguments of the gate that grades all of ``operator_programs``, which they name by path."""
+        for tier in self.tiers:
+            argv = tier.argv
+            if (tier.final or tier.advisory or tier.measure or "--max-macs" in argv
+                    or not {"merlin.oot", "--bundle-env"} <= set(argv)):
+                continue
+            programs = config_env(argv[argv.index("--bundle-env") + 1])
+            if programs and self.operator_programs and Path(programs).resolve() == self.operator_programs:
+                return (*argv[argv.index("merlin.oot") + 1:], "--bundle", str(self.operator_programs))
+        return None
 
     def validate(self) -> None:
         c = self.codex
@@ -695,6 +711,10 @@ def load_config(path: Path, *, run_dir: Path | None = None, latest: bool = False
                 binding = argv[argv.index(option) + 1]
                 if value := config_env(binding):
                     private_inputs.append(rel(value))
+    draw_env = grader.get("operator_draw_env")
+    draw = rel(config_env(draw_env) or None) if draw_env else None
+    if draw is not None:
+        private_inputs.append(draw)
     config = RunConfig(
         name=name,
         task=text(task, "prompt"),
@@ -717,6 +737,8 @@ def load_config(path: Path, *, run_dir: Path | None = None, latest: bool = False
         public_tests=rel(config_env(task["public_tests_env"])) if task.get("public_tests_env") else None,
         operator_programs=(rel(config_env(task["operator_programs_env"]))
                            if task.get("operator_programs_env") else None),
+        operator_draw_env=draw_env,
+        operator_draw=draw,
         compiler_profile=raw.get("compiler_profile"),
         native_target=raw.get("design") if raw.get("compiler_profile") == "native" else None,
         oot=oot,

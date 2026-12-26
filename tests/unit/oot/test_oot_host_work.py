@@ -67,11 +67,22 @@ def test_data_stays_data_through_a_compressed_operation_and_the_stack():
     ) == HostWork(1, 0, 4)
 
 
+def test_a_pointer_that_the_caller_passes_on_its_stack_is_not_data():
+    ranges = [(INPUT + 16 * i, INPUT + 16 * i + 16) for i in range(10)]  # two more arguments than registers
+
+    def passed(slot):
+        steps = load("a5", STACK + slot, "ld"), ("addi    a5, a5, 64", "x15 0x1"), ("custom3 a5, a0", "")
+        return count(log(*steps), ENTRY, [], ranges)
+
+    assert passed(0) == passed(8) == HostWork()
+    assert passed(16) == HostWork(1, 0, 8)  # above the arguments lies the caller's own data
+
+
 def test_values_the_accelerator_wrote_are_data():
     assert work(load("a5", OUTPUT), ("mulw    a5, a5, a4", "x15 0x2")).arithmetic == 1
 
 
-def test_the_global_pointer_does_not_make_writable_memory_constant():
+def test_the_global_pointer_ends_no_tensor_and_makes_no_memory_constant():
     symbols = """0000000080002000 T forward
 0000000080003000 R merlin_arg0
 0000000080003040 R merlin_arg1_expected
@@ -86,7 +97,7 @@ def test_the_global_pointer_does_not_make_writable_memory_constant():
 """
     assert layout(symbols, sections) == (
         ENTRY, [(0x80002000, 0x80002800), (0x80003000, 0x80003080)],
-        [(0x80003000, 0x80003040), (0x80004000, 0x80004800)],
+        [(0x80003000, 0x80003040), (0x80004000, 0x80006000)],
     )
 
 
@@ -183,3 +194,4 @@ def test_the_task_states_the_limits_that_the_design_sets():
     assert (f"at most {stated.arithmetic_per_element} arithmetic operation, of which at most "
             f"{stated.float_per_element} floating-point") in task
     assert f"at most {stated.data_bytes_per_output_byte} bytes of data per output byte" in task
+    assert "no part of a program has a mapping" in task

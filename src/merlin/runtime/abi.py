@@ -28,6 +28,11 @@ class Param:
         return CTYPES[self.element]
 
     @property
+    def sized_by_program(self) -> bool:
+        """Whether only the running program knows this result's shape."""
+        return any(extent < 0 for extent in self.shape)
+
+    @property
     def size(self) -> int:
         return math.prod(self.shape)
 
@@ -54,6 +59,11 @@ def signature(text: str, *, dialects=()) -> list[Param]:
         name = "out" if len(outputs) == 1 else f"out{i}"
         params.append(Param(name, str(t.element_type), tuple(int(d) for d in t.get_shape()), output=True))
     return params
+
+
+def returns_descriptors(params: list[Param]) -> bool:
+    """Whether the program returns memref descriptors through ``_mlir_ciface_forward`` instead of filling its outputs."""
+    return any(p.output and p.sized_by_program for p in params)
 
 
 def prototype(params: list[Param], *, named: bool = True) -> str:

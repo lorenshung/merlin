@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from xdsl.dialects.builtin import IntegerType, TensorType
 from xdsl.ir import Block
 
+from merlin.compiler.frontend.prepare import ALLOWED_ELEMENTS
 from merlin.compiler.interface.regions import COPY, Access, emit
 from merlin.contracts.numerics.arithmetic import evaluate_scalar, signed_bounds
 from merlin.contracts.numerics.readout import SCALED, UNSCALED
@@ -14,6 +15,7 @@ from merlin.contracts.numerics.regions import OPAQUE
 
 PROBE_TERMS = 1 << 17
 NOT_A_COPY = 1
+IRREGULAR = (5**0.5 - 1) / 2  # A multiple of it has no regular pattern in its bits.
 TRANSPOSED = ((0, 1), (1, 0))
 
 
@@ -42,7 +44,7 @@ def _sum_wraps(design, fmt):
 
 
 def region_obligations(design, name):
-    """Yield each exit at tile and tail shapes, then programs at and just past every bound."""
+    """Yield each exit at tile and tail shapes, then programs at and just past every bound, and one far past the widest weight."""
     edge = max(m["row_elements"] for m in design.software["memories"].values())
     shapes = {"tile": (edge, edge), "tail": (edge + 1, edge + 3)}
     row = design.software["region_mappings"][name]
@@ -104,7 +106,10 @@ def _sums(design, name, row, shapes):
                                 ("weight.below", low - 1, False), ("weight.above", high + 1, False)):
         for bits in widths:
             yield one(f"{form}.i{bits}", raw, "tail", bits=bits, weight=weight, legal=legal, constant=NOT_A_COPY)
-    if foreign := next((bits for bits in (8, 16, 32) if bits not in widths and signed_bounds(bits)[1] <= greatest), None):
+    if max(widths) > widths[0] and high == max(max(r["weights"]) for r in design.software["region_mappings"].values()):
+        yield one(f"weight.far.i{max(widths)}", raw, "tail", bits=max(widths), weight=round(greatest * IRREGULAR), legal=False)
+    if foreign := next((bits for bits in (8, 16, 32) if bits not in widths and f"i{bits}" in ALLOWED_ELEMENTS
+                        and signed_bounds(bits)[1] <= greatest), None):
         yield one(f"input.i{foreign}", raw, "tail", bits=foreign, legal=False)
 
     def total(form, count, legal, constant=0):

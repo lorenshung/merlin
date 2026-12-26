@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import shutil
 import tempfile
 from collections import Counter
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
@@ -18,21 +20,27 @@ from merlin.common import cpu_pool
 from merlin.common.digest import sha256_file
 from merlin.compiler.discovery.space import analyze_dispatch
 from merlin.compiler.frontend import ir
+from merlin.compiler.frontend.prepare import ALLOWED_ELEMENTS, FrontendProgram, tensor_values
+from merlin.compiler.pipeline import lower_prepared
 from merlin.contracts.numerics.arithmetic import bounded_signed_dot, signed_bounds
 from merlin.contracts.numerics.readout import SCALED, equivalent_round_clamp_orders, evaluate
 from merlin.verification import reference
 from merlin.verification.design_reference import matmul
 from merlin.verification.design_reference import region as region_reference
-from merlin.testgen.support.programs import write_programs
+from merlin.testgen.support.programs import share_programs, write_programs
 from merlin.testgen.support.search import (
-    classify_region, eager, exact as _exact, fresh_draws, isolated, limit_witnesses, probe_types, program, search,
+    LIMIT_ELEMENTS, classify_region, eager, exact as _exact, fresh_draws, isolated, limit_witnesses, longest_transfer, probe_types,
+    program, search,
 )
 
 STAGES = [
     "unsupported_tag", "unfillable", "meta_refused", "result_not_dense", "worker_lost", "eager_refused",
-    "nonfinite_result", "result_type", "export_refused", "frontend_opaque", "discovery_refused", "region_refused",
+    "nonfinite_result", "result_type", "export_refused", "frontend_opaque", "frontend_refused", "discovery_refused", "region_refused",
     "mlir_execution_refused", "mlir_numerical_mismatch", "reference_numerical_mismatch",
 ]
+CHAIN_TRIES = 8
+PORTABLE_MATH = {f"math.{name}" for name in ("absf", "absi", "ceil", "copysign", "ctlz", "floor", "fma", "round", "roundeven",
+                                             "sqrt", "trunc")}  # Every correct library returns the same bits.
 
 
 def _write(path, obj):
@@ -61,7 +69,7 @@ def _inputs(shape, batched, form):
         return [lhs, rhs, draw(m, k)]
     if form == "shared_lhs":
         return [lhs, rhs, draw(k, n)]
-    if form == "bias":
+    if form in ("bias", "bias_scaled"):
         return [lhs, rhs, np.arange(n, dtype=np.int32)]
     return [lhs, rhs]
 
@@ -88,7 +96,7 @@ def _expected(design, mapping, exit_name, form, args):
         return [raw, dot(lhs, extra[0])]
     if form == "floor":
         return [np.floor(raw.astype(np.float32) * 0.5).clip(-128, 127).astype(np.int8)]
-    acc = np.maximum(raw, 0) if form == "relu_scaled" else raw
+    acc = np.maximum(raw, 0) if form == "relu_scaled" else raw + extra[0] if form == "bias_scaled" else raw
     narrow = [evaluate(design, exit_name, int(x), scale=0.5) for x in acc.flat]
     result = np.array(narrow, dtype=np.int8).reshape(acc.shape)
     return [raw, result] if form == "live_raw" else [result]
@@ -128,7 +136,7 @@ def capture_operator(root, design, row, model, args, arrays, index, *, expected=
         return len(actual) == len(wanted) and all(compare(a, b, float_policy)["ok"]
                                                   for a, b in zip(actual, wanted, strict=True))
 
-    mapping = row["mapping"]
+    mapping = row.get("mapping")
     stage = "eager"
     try:
         outputs, golden_source = eager(model, args)
@@ -170,6 +178,8 @@ def capture_operator(root, design, row, model, args, arrays, index, *, expected=
             regions, row["region"] = classify_region(design, converted.module)
             if regions is not None and not _exact(region_reference(design, regions, arrays), wanted):
                 return dict(row, status="reference_numerical_mismatch")
+        if row.get("source") == "refused" and (unfit := _unfit(design, converted.module, [*arrays, *wanted])):
+            return dict(row, status=unfit)
         if row.get("source") == "operator_family":
             from merlin.compiler.frontend import FrontendRefusal
 
@@ -272,19 +282,79 @@ def _witness(root, design, item, rounding=None):
         "source": "region" if "terms" in record else "operator_family", "widened": compute == getattr(torch, f"int{wide}"),
         "quantized": compute.is_floating_point, "batched": any(a.ndim > 2 for a in arrays),
         "input_shapes": [list(a.shape) for a in arrays], "device_execution": "unverified",
-        "hidden": record.get("hidden", []),
+        "hidden": record.get("hidden", []), "proves": record.get("proves", []),
     }
     return capture_operator(root, design, row, model, tuple(torch.from_numpy(a.copy()) for a in arrays), arrays, index)
 
 
+def _left_to_host(design, module):
+    """Whether no part of the program has a mapping, even for a compiler that supports all of them."""
+    lowered = lower_prepared(FrontendProgram.from_prepared_ir("forward", ir.print_generic(module)), [design],
+                             supports_region=lambda region: True)
+    return not lowered.placement["dispatches"]
+
+
+def _unfit(design, module, tensors):
+    """Why the program of a refused call is not kept, or None."""
+    if {str(value.type.element_type) for _, value in tensor_values(module)} - ALLOWED_ELEMENTS:
+        return "type_not_imported"
+    if sum(tensor.size for tensor in tensors) > LIMIT_ELEMENTS:
+        return "too_large"
+    if any(op.name.startswith("math.") and op.name not in PORTABLE_MATH for op in module.walk()):
+        return "depends_on_a_math_library"
+    return None if _left_to_host(design, module) else "has_a_mapping"
+
+
+def _refused(root, design, item):
+    """Capture case ``index`` from the first fitting call that was refused for ``reason``, and say why others did not fit."""
+    import torch
+
+    index, reason, calls = item
+    row, unfit = {}, {}
+    for call, compute, form in calls:
+        model, arrays = program(call, getattr(torch, f"int{probe_types(design)[0]}"), compute, form)
+        row = capture_operator(root, design, {
+            "overload": call.overload, "call": str(call), "form": form, "source": "refused", "host_only": reason,
+            "device_execution": "unverified",
+        }, model, tuple(torch.from_numpy(a.copy()) for a in arrays), arrays, index)
+        if "directory" in row:
+            break
+        unfit[call.overload] = row["status"]
+    return row, unfit
+
+
+def _refused_calls(root, design, outcomes, jobs, start):
+    """A case for each reason that leaves a call on the CPU, and ``{reason: {overload: why its call was not kept}}``.
+
+    The limit on host work holds for a core operation that has a mapping, so none of its calls is taken.
+    """
+    import torch
+
+    from merlin.testgen.support.registry import resolve
+
+    calls = {}
+    for overload, outcome in outcomes.items():
+        limited = outcome["witnesses"] and torch.Tag.core in resolve(overload).tags
+        for reason, call in outcome["refused"].items() if not limited else ():
+            if reason.startswith(("region_refused:", "result_type:")):
+                calls.setdefault(reason, []).append(call)
+    items = [(index, *item) for index, item in enumerate(sorted(calls.items()), start)]
+    found = isolated(partial(_refused, root, design), items, jobs or cpu_pool.capacity(), timeout=300)
+    found = [({}, {"every call": result}) if isinstance(result, str) else result for result in found]
+    return [row for row, _ in found if "directory" in row], {reason: unfit for (_, reason, _), (_, unfit) in zip(items, found)}
+
+
 def _telling(design, outcomes):
-    """One witness for each thing that a call proves. Calls that prove two new things go first."""
+    """One witness for each thing that a call proves, and the calls near a hardware limit whose worker was lost.
+
+    Calls that prove two new things go first. Then a call that crosses no limit goes if the others prove all that it does.
+    """
     found = [witness for outcome in outcomes.values() for witness in outcome["witnesses"]]
     shown, kept = set(), []
 
     def keep(witness, new=1):
         call, _, record = witness
-        proves = _proves(call.overload, record)
+        proves = _proves(call, record)
         if len(proves - shown) >= new:
             shown.update(proves)
             kept.append(witness)
@@ -292,21 +362,87 @@ def _telling(design, outcomes):
     for new in (2, 1):
         for witness in found:
             keep(witness, new)
-    for witness in limit_witnesses(design, found):
+    probed = len(kept)
+    limited, lost = limit_witnesses(design, found)
+    for witness in limited:
         keep(witness)
-    return kept
+    proves = [_proves(call, record) for call, _, record in kept]
+    left = Counter(proof for proofs in proves for proof in proofs)
+    for i in reversed(range(probed)):
+        if all(left[proof] > 1 for proof in proves[i]):
+            left.subtract(proves[i])
+            kept[i] = None
+    for witness, proofs in zip(kept, proves, strict=True):
+        if witness:
+            witness[2]["proves"] = sorted(map(str, proofs))
+    return [witness for witness in kept if witness], lost
 
 
-def _capture(root, design, kept, jobs):
-    items = [(index, *witness) for index, witness in enumerate(kept)]
-    rows = isolated(partial(_witness, root, design), items, jobs or cpu_pool.capacity(), timeout=300)
+def _capture(root, design, kept, jobs, *, capture=_witness, start=0):
+    items = [(index, *witness) for index, witness in enumerate(kept, start)]
+    rows = isolated(partial(capture, root, design), items, jobs or cpu_pool.capacity(), timeout=300)
     if lost := [str(call) for (_, call, *_), row in zip(items, rows, strict=True) if row == "worker_lost"]:
         raise RuntimeError("no worker finished capturing " + ", ".join(lost))
     return rows
 
 
-def _proves(overload, record):
-    """The operator, the kind of computation that the mapping executes, and what a compiler reads it from."""
+def _chains(design, outcomes):
+    """For each mapping that rescales a sum and each kind of sum that can read the result, the calls that show them.
+
+    A kind is a mapping, its exit, and whether some results add more elements than others, as overlapping windows do.
+    """
+    steps = {exit: path["steps"] for exit, path in design.numerics.get("readouts", {}).items()}
+    rescaling = {name for name, exits in design.software.get("readout_bindings", {}).items()
+                 if any(steps[exit] == SCALED for exit in exits)}
+    firsts, seconds = {}, {}
+    for outcome in outcomes.values():
+        for witness in outcome["witnesses"]:
+            call, compute, record = witness
+            terms = record.get("terms", (2, 2))
+            if record["form"] != "raw" or max(terms) < 2 or record.keys() & {"empty", "extreme"}:
+                continue
+            if record["mapping"] in rescaling and steps.get(record["exit"]) == []:
+                firsts.setdefault(record["mapping"], []).append(witness)
+            if 0 not in record.get("hidden", ()):
+                seconds.setdefault((record["mapping"], record["exit"], terms[0] < terms[1]), []).append(witness)
+    return [(first, second) for first in firsts.values() for second in seconds.values()]
+
+
+def _chain(root, design, item):
+    """Capture case ``index`` from the first two of these calls that fit together, or say why the last try failed."""
+    import torch
+
+    from merlin.testgen.support.registry import Chained, fitted
+
+    index, firsts, seconds = item
+    narrow = getattr(torch, f"int{probe_types(design)[0]}")
+    row = {"status": "no_fitting_call"}
+    fits = ((call, compute, shape, second) for second in sorted(seconds, key=lambda witness: witness[2]["small"])
+            for shape in [next(slot.shape for slot in second[0].slots() if slot.role == "data")]
+            for first, compute, _ in firsts if (call := fitted(first, compute, shape)))
+    for first, compute, shape, (second, reads, record) in itertools.islice(fits, CHAIN_TRIES):
+        head, given = program(first, narrow, compute)
+        tail, (_, *rest) = program(replace(second, seed=first.seed + 1), narrow, reads)
+        peak = int(head(*map(torch.from_numpy, given)).abs().max())
+        model = Chained(head, tail, shape, 2 * torch.iinfo(narrow).max / max(peak, 1))  # The largest sums saturate.
+        arrays = [*given, *rest]
+        row = capture_operator(root, design, {
+            "overload": second.overload, "call": f"{first} -> {second}", "form": "chain", "source": "chain",
+            "mapping": record["mapping"], "exit": record["exit"], "device_execution": "unverified",
+        }, model, tuple(torch.from_numpy(a.copy()) for a in arrays), arrays, index)
+        if "directory" in row:
+            break
+    return row
+
+
+def _proves(call, record):
+    """The operator, the kind of computation that the mapping executes, and what a compiler reads it from.
+
+    A call with an extreme scalar shows only that it saturates or vanishes, so it takes the place of no other call.
+    """
+    overload = call.overload
+    if "extreme" in record:
+        return {("extreme", overload, *record["extreme"])} if record["form"] == "raw" else set()
     mapped = record["mapping"], record["exit"]
     scales = record.get("scales", ())
     rounds = any(abs(math.frexp(scale)[0]) != 0.5 for scale in scales)
@@ -318,7 +454,11 @@ def _proves(overload, record):
             *(("past", *mapped, record.get("tiled"), limit) for limit in record["past"]), *([("empty", overload)] if "empty" in record else ()),
             *(("told", overload, name) for name in record.get("told", ())),
             *([("wide", overload, record["written_as"])] if record["form"] == "wide" else ()),
-            *([("long", overload)] if record["long"] else ())}
+            *([("option", overload, record["option"])] if "option" in record else ()),
+            *([("scalar", overload, *record["scalar"])] if "scalar" in record else ()),
+            *([("rank", overload, call.rank(), record["form"] == "wide")] if max(record.get("terms", (2,))) > 1 else ()),
+            *([("small", overload, record["form"] == "wide")] if record["small"] else ()),
+            *([("long", overload, record["form"] == "wide")] if record["long"] else ())}
 
 
 def _obligations(design, mapping, raw, bindings):
@@ -348,6 +488,8 @@ def _obligations(design, mapping, raw, bindings):
             if bits == 8:
                 for order in equivalent_round_clamp_orders(*signed_bounds(bits)):
                     obligations.append(("readout." + ".".join(order), name, True, "tail"))
+            if any("bias_preload" in b for b in bindings.values()):
+                obligations.append(("bias_scaled", name, True, "tail"))
             if "relu_after_narrow" in binding:
                 obligations.append(("relu_scaled", name, True, "tail"))
     retained = design.software["mappings"][mapping].get("retained_inputs", ())
@@ -377,7 +519,7 @@ def _region_matches(row, form, exit_name):
         if r["exit"] != exit_name:
             continue
         params = r["parameters"]
-        if form == "bias" and "bias_argument" not in params:
+        if form in ("bias", "bias_scaled") and "bias_argument" not in params:
             continue
         if form == "relu_scaled" and not params.get("relu"):
             continue
@@ -531,6 +673,8 @@ def _emitted(root, design, name, item, index):
     regions, row["region"] = classify_region(design, module)
     if regions is not None and not _exact(region_reference(design, regions, arrays), outputs):
         return dict(row, status="reference_numerical_mismatch")
+    if not item.expect_match and _left_to_host(design, module):
+        row["host_only"] = "region_refused:" + row["region"].get("refusal", "no_row_admits")
     folder = root / "tests" / f"case-{index:03d}"
     folder.mkdir(parents=True)
     (folder / "program.mlir").write_text(ir.print_generic(module))
@@ -596,6 +740,8 @@ def _index(report):
             "A match means that the imported call decodes to a declared region or matrix mapping. "
             "PyTorch on the CPU, the interpreted MLIR and the design reference return equal results for it. "
             "The cases below keep a few overloads for each way of reaching a mapping. "
+            "Cases that import to the same program with the same values share a directory. "
+            "In `A -> B`, B reads the result of A, rescaled and saturated to narrow integers. "
             "Device execution is unverified."
         ),
         "",
@@ -603,7 +749,7 @@ def _index(report):
         "| --- | --- | --- | --- |",
     ]
     for row in report["cases"]:
-        if row["source"] not in {"registry", "operator_family", "region"}:
+        if row["source"] not in {"registry", "operator_family", "region", "chain"}:
             continue
         evidence = f"[{row['status']}]({row['directory']}/)" if "directory" in row else row["status"]
         lines.append(f"| {row['mapping']} | {row['exit']} | `{row.get('call', row['overload'])}` | {evidence} |")
@@ -631,6 +777,13 @@ def _index(report):
                            ("Bound exits requiring a witness generator", "unmodeled_bound_readouts")):
             if mapping.get(key):
                 lines += ["", f"{title}: {', '.join(mapping[key])}"]
+    if marked := {row["directory"]: row["host_only"] for row in report["cases"] if "host_only" in row}:
+        lines += ["", "## Programs for the CPU", "", "No part of these programs has a mapping. The limits on host work do not "
+                  "apply to them, and every other rule does. The limits hold for all other programs.", "",
+                  "| Program | Why it has no mapping |", "| --- | --- |",
+                  *(f"| [{directory}]({directory}/) | {reason} |" for directory, reason in marked.items())]
+    if report.get("undeclared"):
+        lines += ["", f"No case crosses a limit that the design does not declare: {', '.join(report['undeclared'])}"]
     if "observations" in report:
         lines += [
             "",
@@ -641,11 +794,11 @@ def _index(report):
 
 def _outcome(outcome):
     """One overload's matches, or the reason from the furthest stage that any of its calls reached."""
+    reasons = dict(sorted(outcome["reasons"].items()))
     if outcome["witnesses"]:
         return {"status": "matched", "matches": [
             {"call": str(call), "found_from": call.source, "computed_in": str(compute), **record}
-            for call, compute, record in outcome["witnesses"]]}
-    reasons = dict(sorted(outcome["reasons"].items()))
+            for call, compute, record in outcome["witnesses"]], "reasons": reasons}
     furthest = max(reasons, key=lambda reason: STAGES.index(reason.split(":")[0]))
     tried = STAGES.index(furthest.split(":")[0]) >= STAGES.index("eager_refused")
     return {"status": "unmatched" if tried else "untried", "reason": furthest, "reasons": reasons}
@@ -677,12 +830,19 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
             _write(root / "workload-inventory.json", workloads)
             sites = workloads["sites"]
         outcomes = search(design, functional if overloads is None else overloads, jobs=jobs, sites=sites)
-        kept, refused = (_telling(design, outcomes), {}) if seed is None else fresh_draws(design, outcomes, seed, jobs)
-        rows, mappings = _capture(root, design, kept, jobs), []
+        if seed is None:
+            (kept, lost), refused = _telling(design, outcomes), {}
+        else:
+            (kept, refused), lost = fresh_draws(design, outcomes, seed, jobs), []
+        rows, mappings, chains, unfit = _capture(root, design, kept, jobs), [], [], {}
         if seed is None:
             mappings += [_mapping(root, design, name, outcomes, rows) for name in design.software["mappings"]]
             mappings += [_region(root, design, name, outcomes, rows)
                          for name in design.software.get("region_mappings", ())]
+            chains = _capture(root, design, _chains(design, outcomes), jobs, capture=_chain, start=len(rows))
+            rows += [row for row in chains if "directory" in row]
+            refused_rows, unfit = _refused_calls(root, design, outcomes, jobs, len(rows))
+            rows += refused_rows
         found = {overload: _outcome(outcome) for overload, outcome in outcomes.items()}
         if overloads is None:
             found |= {overload: {"status": "untried", "reason": reason} for overload, reason in excluded.items()}
@@ -697,16 +857,25 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
             "domain": "Inputs use the narrowest signed integer that a local memory holds. Each call runs on them "
             "directly, widened to the accumulator format, and in binary32 with a rounded and saturated result. "
             "It also runs with all inputs in the accumulator format, and a call with two inputs with only one of them. "
-            "A call that returns one float for each integer also runs unrounded, and between two float tensors",
+            "A call that returns one float for each integer also runs unrounded, and between two float tensors. "
+            "A sum also reads the rescaled and saturated result of another one",
             "overloads": dict(sorted(found.items())),
             "mappings": mappings,
             "refused_draws": refused,
+            "lost_limit_calls": lost,
+            "unfit_refused_calls": unfit,
+            "refused_chains": [row for row in chains if "directory" not in row],
             "untried_workload_calls": workload_calls(sites)[1],
+            "undeclared": [] if longest_transfer(design) else ["sw.address_spaces.host.transfer_bytes"],
             "cases": rows,
         }
         if bundles:
             report["observations"] = _observations(design, bundles, root)
+        share_programs(root, rows)
         report["mlir_verified"] = write_programs(root, rows)
+        for item in (item for mapping in mappings for item in mapping["obligations"] if "case" in item):
+            if rows[item["case"]].get("frontend_refusal"):
+                item["status"] = "refused"  # No compiler gets the program.
         _write(root / "support.json", report)
         (root / "README.md").write_text(_index(report))
         shutil.copyfile(

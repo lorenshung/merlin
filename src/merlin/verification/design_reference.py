@@ -41,6 +41,14 @@ def region(design, regions, inputs):
     from merlin.verification.reference import storage_dtype
 
     columns = [value.ravel().tolist() for value in inputs]
+
+    def read(operand, column):
+        if operand < len(columns):
+            return columns[operand][column]
+        first, second = divmod(operand - len(columns), len(columns))
+        at, other = divmod(column, len(columns[second]))
+        return columns[first][at] * columns[second][other]
+
     results = []
     for item in regions:
         linear, shape = item.linear, item.result.get_shape()
@@ -53,7 +61,7 @@ def region(design, regions, inputs):
             results.append(np.array(values, dtype=source.dtype).reshape(shape))
             continue
         for row, operand, column, weight in terms:
-            values[row] += weight * columns[operand][column]
+            values[row] += weight * read(operand, column)
         readout = design.numerics["readouts"][item.exit]
         bits = design.numerics["formats"][readout["input"]]["bits"]
         scales = [None] * linear.rows if item.scale is None else item.scale.tolist()

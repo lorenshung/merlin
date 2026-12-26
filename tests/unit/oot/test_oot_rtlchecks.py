@@ -146,7 +146,43 @@ def test_host_reads_before_the_fence_are_found(facts):
     fence = next(i for i, e in enumerate(trace.events) if e["op"] == "fence")
     trace.events.append(trace.events.pop(fence))  # the bias is added before the fence
     message = failing(trace, facts)["fence_before_return"].message
-    assert "host access(es) to an output while MVOUT" in message and "no fence follows" not in message
+    assert "host access(es) to memory that MVOUT" in message and "no fence follows" not in message
+
+
+def test_only_the_bytes_that_a_command_uses_need_a_fence(facts):
+    trace = recorded("matmul_bias_0_2x5x5")
+    store = commands(trace, facts, "MVOUT")[0]
+    at = trace.events.index(store)
+    load = commands(trace, facts, "MVIN")[0]
+
+    def verdict(*events):
+        changed = copy.deepcopy(trace)
+        changed.events[at + 1:at + 1] = events
+        return statuses(changed, facts)["fence_before_return"]
+
+    row = (store["rs2"] >> 32 & 0xFFFF) * 4  # an int32 row
+    host = {"op": "store", "pc": 0, "size": 4}
+    assert verdict({**host, "addr": store["rs1"] + row - 4}) == "fail"
+    assert verdict({**host, "addr": store["rs1"] - 4}) == "pass"
+    assert verdict({**host, "op": "load", "addr": load["rs1"]}) == "pass"
+    assert verdict({**host, "addr": load["rs1"]}) == "fail"
+    assert verdict({"op": "fence", "pc": 0}, {**host, "addr": store["rs1"]}) == "pass"
+    reload = {**load, "rs1": store["rs1"]}
+    assert verdict(reload) == "fail"
+    assert verdict({"op": "fence", "pc": 0}, reload) == "pass"
+
+
+@pytest.mark.parametrize("narrow,status", [(0, "fail"), (1, "pass")])
+def test_a_load_into_the_accumulator_reads_wide_elements_unless_it_narrows_them(facts, narrow, status):
+    trace = recorded("matmul_bias_0_2x5x5")
+    load = commands(trace, facts, "MVIN")[0]
+    commands(trace, facts, "CONFIG_LD#0")[0]["rs1"] |= narrow << 2
+    load["rs2"] |= 1 << 31
+    last = {"op": "store", "pc": 0, "addr": load["rs1"] + (load["rs2"] >> 32 & 0xFFFF) * 4 - 4, "size": 4}
+    stride = commands(trace, facts, "CONFIG_LD#0")[0]
+    stride["rs2"] = 4096  # so that no other row reads these bytes
+    trace.events.insert(trace.events.index(load) + 1, last)
+    assert statuses(trace, facts)["fence_before_return"] == status
 
 
 def test_a_missing_store_configuration_is_found(facts):

@@ -17,17 +17,16 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
-from merlin.infra.spike_log import commit_body, record_body, register_writes
+from merlin.infra.spike_log import ACCESS, SIZES, commit_body, record_body, register_writes
 from merlin.oot.engines import watchdog
 from merlin.oot.grading.rtlchecks import NM
 
 READELF = NM.removesuffix("nm") + "readelf"
 
-SIZES = {"b": 1, "h": 2, "w": 4, "d": 8}
-ACCESS = re.compile(r"(?:c\.)?(f?[ls])([bhwd])u?(?:sp)?")
 REGISTER = re.compile(r"\b(?:zero|ra|sp|gp|tp|f?[ast]\d+)\b")
 # Moves, comparisons and control flow carry data without computing a new value.
 UNCOUNTED = re.compile(r"(?:c\.)?(?:mv|sext\.w|slt.*|s(?:eqz|nez|ltz|gtz)|b.*|j.*|ret|f(?:mv|abs|sgnj|eq|lt|le)\..*)")
+REGISTERS = 8  # The arguments that the RISC-V calling convention passes in registers.
 FRESH = {"c.mv", "c.li", "c.lui", "c.addi4spn"}
 # An atomic access and a write to a control register move data that the counts below would miss.
 ATOMIC = re.compile(r"(?:amo|lr\.|sc\.).*")
@@ -54,12 +53,16 @@ def limits(design) -> Limits:
 
 
 def count(lines, entry, constants, data) -> HostWork:
-    """Count one call of the function at ``entry``. ``constants`` and ``data`` are lists of address ranges."""
+    """Count one call of the function at ``entry``. ``constants`` and ``data`` are lists of address ranges.
+
+    ``data`` has the range of each argument in turn. The caller passes the pointers after the first ``REGISTERS`` on
+    its stack, where reading one is not reading data.
+    """
 
     def within(address, ranges):
         return any(low <= address < high for low, high in ranges)
 
-    tainted, spilled = set(), {}
+    tainted, spilled, pointers = set(), {}, 8 * max(len(data) - REGISTERS, 0)
     arithmetic = floating = data_bytes = 0
     ra = sp = top = back = None
     name, operands = "", []
@@ -86,7 +89,7 @@ def count(lines, entry, constants, data) -> HostWork:
             raise ValueError(f"host work cannot be counted for data moved by {name}")
         if (access := ACCESS.fullmatch(name)) and "mem" in record.effects:
             address = int(record.effects[record.effects.index("mem") + 1], 16)
-            on_stack = sp <= address < top
+            on_stack = sp <= address < top + pointers
             constant = within(address, constants) and not within(address, data)
             if not on_stack and not constant:
                 data_bytes += SIZES[access[2]]
@@ -94,7 +97,7 @@ def count(lines, entry, constants, data) -> HostWork:
                 if on_stack:
                     spilled[address] = operands[0] in tainted
                 continue
-            carries = spilled.get(address, True) if on_stack else not constant
+            carries = spilled.get(address, address < top) if on_stack else not constant
         elif not operands or not any(effect[0] in "xf" for effect in record.effects):
             continue
         else:
@@ -128,7 +131,8 @@ def layout(symbols: str, sections: str):
     """
     rows = [(int(row[0], 16), row[2]) for row in map(str.split, symbols.splitlines()) if len(row) == 3]
     entry = next(address for address, name in rows if name == "forward")
-    data = [(low, high) for (low, name), (high, _) in zip(rows, rows[1:]) if re.fullmatch(r"merlin_arg\d+", name)]
+    own = [row for row in rows if row[1] != "__global_pointer$"]  # which the linker may place inside a tensor
+    data = [(low, high) for (low, name), (high, _) in zip(own, own[1:]) if re.fullmatch(r"merlin_arg\d+", name)]
     constants = []
     row = r"\] \S+ +[A-Z_]+ +([0-9a-f]+) [0-9a-f]+ ([0-9a-f]+) [0-9a-f]+ +([A-Zop]*) "
     for address, size, flags in re.findall(row, sections):
@@ -138,27 +142,32 @@ def layout(symbols: str, sections: str):
 
 
 def measure(engine, tools, elf: Path, *, timeout: float, isa=None) -> HostWork:
-    """Rerun a linked whole-phase ELF on functional Spike and count what ``forward`` does on the host.
-
-    A process of its own reads the log: threads of one Python process would count one program at a time.
-    """
-    command = engine.command(tools, elf, isa=isa)
+    """Rerun a linked whole-phase ELF on functional Spike and count what ``forward`` does on the host."""
     symbols, sections = (
         subprocess.run([tools.bin / tool, option, elf], capture_output=True, text=True, check=True).stdout
         for tool, option in ((NM, "-n"), (READELF, "-SW"))
     )
-    with engine.hold(label="host work"), subprocess.Popen(
+    reply = replay(engine, tools, elf, __name__, layout(symbols, sections), timeout=timeout, isa=isa)
+    if "problem" in reply:
+        raise ValueError(reply["problem"])
+    return HostWork(**reply)
+
+
+def replay(engine, tools, elf: Path, reader: str, request, *, timeout: float, isa=None):
+    """Rerun ``elf`` on functional Spike with its commit log, and return what the module ``reader`` prints about it.
+
+    A process of its own reads the log: threads of one Python process would read one program at a time.
+    """
+    command = engine.command(tools, elf, isa=isa)
+    with engine.hold(label=reader.rsplit(".", 1)[-1]), subprocess.Popen(
         [command[0], "-l", "--log-commits", *command[1:]], cwd=elf.parent, stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     ) as process, watchdog(process, timeout, engine.name):
-        counted = subprocess.run([sys.executable, "-m", __name__, json.dumps(layout(symbols, sections))],
-                                 stdin=process.stderr, capture_output=True, text=True)
-        if counted.returncode:
-            raise RuntimeError(f"the host work counter failed: {counted.stderr[-2000:]}")
-        reply = json.loads(counted.stdout)
-        if "problem" in reply:
-            raise ValueError(reply["problem"])
-        return HostWork(**reply)
+        read = subprocess.run([sys.executable, "-m", reader, json.dumps(request)],
+                              stdin=process.stderr, capture_output=True, text=True)
+        if read.returncode:
+            raise RuntimeError(f"{reader} failed on the simulator's log: {read.stderr[-2000:]}")
+        return json.loads(read.stdout)
 
 
 def _main() -> None:

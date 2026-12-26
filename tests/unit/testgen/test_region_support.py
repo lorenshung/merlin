@@ -5,7 +5,9 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from xdsl.dialects.builtin import TensorType, i8, i32
+from xdsl.dialects.builtin import ModuleOp, TensorType, i8, i32
+from xdsl.dialects.func import FuncOp
+from xdsl.ir import Region
 
 from merlin.compiler.interface.regions import RegionRefused, decode, matches
 from merlin.contracts import load_design
@@ -49,10 +51,11 @@ def test_every_declared_bound_has_a_legal_and_an_illegal_program():
     assert {"tile", "tail"} <= {geometry for *_, geometry in weighted}
     assert weighted["weight.least.i8", "raw", "tail"] and not weighted["weight.below.i8", "raw", "tail"]
     assert weighted["weight.greatest.i8", "raw", "tail"] and not weighted["weight.above.i8", "raw", "tail"]
-    assert not weighted["input.i16", "raw", "tail"]
+    assert not weighted["input.i32", "raw", "tail"]
     wide = forms(GEMMINI, "weighted_wide")
     assert {exit for _, exit, _ in wide} == {"raw", "wrapped", "rectified"}
     assert wide["weight.least.i32", "raw", "tail"] and not wide["weight.below.i32", "raw", "tail"]
+    assert not wide["weight.far.i32", "raw", "tail"] and not any("far" in form for form, *_ in weighted)
     transfer = forms(GEMMINI, "transfer")
     assert transfer["constant", "copy", "tile"] and not transfer["terms.above", "copy", "tail"]
 
@@ -67,6 +70,20 @@ def test_the_decoder_agrees_with_every_program_of_a_row(name):
             assert not item.expect_match, item
             continue
         assert (decoded[0].exit == item.exit and name in matches(GEMMINI, decoded, types)) == item.expect_match, item
+
+
+def test_only_a_program_that_no_mapping_admits_is_left_to_the_host():
+    pytest.importorskip("torch")
+    from merlin.testgen.support.generate import _left_to_host
+
+    def module(block):
+        signature = list(block.arg_types), [value.type for value in block.last_op.operands]
+        return ModuleOp([FuncOp("forward", signature, Region(block))])
+
+    left = {(name, o.form) for name in GEMMINI.software["region_mappings"] for o in region_obligations(GEMMINI, name)
+            if _left_to_host(GEMMINI, module(o.block))}
+    assert left == {("weighted", "weight.below.i8"), ("weighted", "weight.above.i8"), ("weighted_wide", "weight.far.i32"),
+                    *(("weighted_wide", f"weight.{side}.i{bits}") for side in ("below", "above") for bits in (8, 32))}
 
 
 def test_a_tighter_row_moves_its_own_illegal_programs():

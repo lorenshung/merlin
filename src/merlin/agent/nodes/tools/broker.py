@@ -162,7 +162,7 @@ class Broker:
         record["argv"] = argv
         if bound:
             record["bound"] = sorted(bound)
-        if wait is not None and not wait:
+        if action.detached or wait is not None and not wait:
             return self._submit(record, start, tool, action, checked, bound)
         evidence: dict[str, Any] = {}
         if action.records_evidence:

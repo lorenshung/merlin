@@ -7,7 +7,8 @@ from pathlib import Path
 
 from xdsl.dialects.arith import ConstantOp
 from xdsl.dialects.builtin import (
-    ArrayAttr, BoolAttr, CompileTimeFixedBitwidthType, DictionaryAttr, IndexType, ModuleOp, NoneAttr, i8,
+    ArrayAttr, BoolAttr, CompileTimeFixedBitwidthType, DictionaryAttr, IndexType, ModuleOp, NoneAttr,
+    TensorType, i8,
 )
 from xdsl.dialects.func import FuncOp, ReturnOp
 from xdsl.dialects.memref import AllocOp, MemRefType, ViewOp
@@ -138,13 +139,22 @@ def phase_placement(program, contract, forms):
 
 def compile_host(source, directory, count, timeout, *, profile=HostProfile(), stack_limit=None,
                  entry="forward", destination=None):
-    """Compile standard MLIR, with the bare-pointer buffer ABI when count is given."""
+    """Compile standard MLIR, with the bare-pointer buffer ABI when count is given.
+
+    A program with a result whose size is known only at run time exports MLIR's C wrapper instead. The wrapper takes
+    one pointer to the result descriptors, then one pointer to each argument descriptor.
+    """
     from merlin.compiler.global_opt.host_contraction import block_host_contractions
     from merlin.compiler.ir.certificates import ir_text
     from merlin.runtime.host_recurrence import lower_tensor_recurrences
 
     module = parse_stage(source.read_text(), timeout=timeout)
+    signature = next((op.function_type for op in module.ops if isinstance(op, FuncOp) and op.sym_name.data == entry), None)
+    sized = count is not None and signature is not None and any(
+        extent < 0 for kind in signature.outputs if isinstance(kind, TensorType) for extent in kind.get_shape())
     recurrences = lower_tensor_recurrences(module, entry_symbol=entry) if count is not None else 0
+    if sized:
+        entry, count = f"_mlir_ciface_{entry}", 1 + len(signature.inputs)
     widened = widen_strict_exp(module)
     blocked = sum(block_host_contractions(func, lanes=profile.contraction_lanes)
                   for func in module.ops if isinstance(func, FuncOp) and len(func.body.blocks) == 1)
@@ -157,7 +167,8 @@ def compile_host(source, directory, count, timeout, *, profile=HostProfile(), st
         rewritten.write_text(ir_text(module))
         source = rewritten
     llvm = directory / "host.llvm.mlir"
-    pipeline = tensor_to_llvm(bare_pointers=True, expand_bf16=profile.expand_bf16, stack_limit=stack_limit)
+    pipeline = tensor_to_llvm(bare_pointers=True, expand_bf16=profile.expand_bf16, stack_limit=stack_limit,
+                              sized_results=sized)
     run([llvm_tool("mlir-opt"), source, f"--pass-pipeline={pipeline}", "-o", llvm], timeout=timeout,
         log=directory / "mlir-opt.log")
     destination = destination or directory.parent / (directory.name + ".merlin.o")
@@ -165,7 +176,8 @@ def compile_host(source, directory, count, timeout, *, profile=HostProfile(), st
                              target_triple=profile.target_triple, object_flags=profile.object_flags,
                              compatible_triples=profile.compatible_triples, timeout=timeout,
                              optimize_host_ir=profile.optimize_host_ir)
-    record = {"schema": "merlin.runtime.host-phase.v1", "abi": "merlin.c" if count is not None else "target.c",
+    abi = "target.c" if count is None else "mlir.ciface" if sized else "merlin.c"
+    record = {"schema": "merlin.runtime.host-phase.v1", "abi": abi,
               "entry": entry,
               "pipeline": pipeline, "stages": [{"level": "llvm", "ir": llvm.name}]}
     if profile.optimize_host_ir:

@@ -71,8 +71,9 @@ def imported(function, *shapes):
     (lambda t, x, y: ((x.int() + y.int()).float() * 0.5).round().clamp(-128, 127).to(t.int8), [(6, 5), (6, 5)],
      "accumulate", "scaled"),
     (lambda t, x: x.view(3, 10), [(6, 5)], "transfer", "copy"),
+    (lambda t, x, y: x @ y, [(6, 5), (5, 4)], "weighted_wide", "wrapped"),
     (lambda t, x: t.full((2, 3), 7, dtype=t.int8), [(1,)], "transfer", "copy"),
-], ids=["sum", "cumsum", "slice", "permute", "cat", "scaled_add", "view", "full"])
+], ids=["sum", "cumsum", "slice", "permute", "cat", "scaled_add", "view", "product", "full"])
 def test_an_imported_linear_program_becomes_one_verified_dispatch(function, shapes, row, exit):
     source = imported(function, *shapes)
     result = place(source)
@@ -82,6 +83,21 @@ def test_an_imported_linear_program_becomes_one_verified_dispatch(function, shap
     assert (site["kind"], site["alternatives"][1]["exit"]) == ("region", exit)
     assert verify(ir.parse(result.text), [GEMMINI]) == {"dispatches": {"gemmini": 1}, "contractions": {"gemmini": 0},
                                                        "host_ops": 0}
+    assert_same_values(result, source, random_inputs(source))
+
+
+def test_a_sum_of_saturated_sums_is_a_region_of_its_own():
+    def program(torch, x, y):
+        def narrow(value):
+            return value.round().clamp(-128, 127).to(torch.int8)
+
+        total = narrow((x.int() + y.int()).float() * 0.5)
+        return narrow(torch.nn.functional.adaptive_avg_pool2d(total.float(), (5, 5)))
+
+    source = imported(program, (1, 3, 8, 8), (1, 3, 8, 8))
+    result = place(source)
+    assert [row.mapping for row in regions(result)] == ["accumulate", "accumulate"]
+    assert result.record["interface"]["host_ops"] == 0
     assert_same_values(result, source, random_inputs(source))
 
 

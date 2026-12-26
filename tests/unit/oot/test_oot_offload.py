@@ -1,6 +1,7 @@
 """``merlin oot offload``: the judgement from one Spike run, the harness, the CLI and the experiment wiring."""
 
 import json
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +13,10 @@ from merlin.agent.codex.settings import ConfigError
 from merlin.agent.config import load_config
 from merlin.oot import cli
 from merlin.oot.grading import offload
-from merlin.oot.grading.run import Param
+from merlin.oot.grading.families import FAMILIES
+from merlin.oot.grading.probe import Program
+from merlin.oot.grading.run import Param, inputs_for, signature
+from merlin.verification import reference
 
 EXPERIMENT = Path(__file__).resolve().parents[3] / "examples" / "designs" / "gemmini" / "experiments" / "compiler"
 
@@ -37,6 +41,39 @@ def test_outputs_that_need_the_accelerator_pass():
     assert result.passed and result.right == 1
 
 
+@pytest.mark.parametrize(("produced", "passed"), [([0, 5, 0, 7], True), ([0, 5, 0, 3], False)])
+def test_only_outputs_that_need_a_product_count(tmp_path, produced, passed):
+    def array(name, values):
+        return f"int {name}[] = {{{', '.join(map(str, values))}}};\n"
+
+    (tmp_path / "count.c").write_text(
+        "#include <stdio.h>\n" + array("out", produced) + array("out_expected", [0, 5, 0, 3])
+        + array("out_idle", [0, 5, 0, 0]) + "int main(void) { long right = 0, total = 0;\n"
+        + offload.COUNT.format(size=4, name="out")
+        + f'printf("{offload.MARKER} commands=12 right=%ld total=%ld\\n", right, total); }}')
+    subprocess.run(["cc", str(tmp_path / "count.c"), "-o", str(tmp_path / "count")], check=True)
+    result = _judge(subprocess.run([tmp_path / "count"], capture_output=True, text=True, check=True).stdout)
+    assert (result.passed, result.total) == (passed, 1)
+
+
+def _idle(family: str, shape: dict) -> tuple[list, list]:
+    program = Program(family, FAMILIES[family].program(shape), shape, family)
+    params = signature(program.text)
+    inputs = inputs_for(params, 5, 0)
+    return inputs, offload.idle_outputs(program, inputs, reference.evaluate(reference.parse(program.text), inputs))
+
+
+def test_a_shortcut_and_a_bias_reach_the_output_when_every_product_is_zero():
+    inputs, (idle,) = _idle("block", {"cin": 4, "cm": 1, "f": 4, "h": 2, "w": 2, "stride": 1, "shortcut": "identity"})
+    np.testing.assert_array_equal(idle, np.maximum(inputs[0] + inputs[-1].reshape(1, 4, 1, 1), 0))
+    assert idle.any()
+
+
+def test_a_pool_has_no_weights_so_all_its_nonzero_outputs_count():
+    _, (idle,) = _idle("pool", {"pool": "avg", "c": 3, "h": 2, "w": 2})
+    assert not idle.any()
+
+
 def test_the_threshold_is_configurable():
     assert not _judge("merlin-oot-offload commands=5 right=1 total=4\n", fraction=0.25).passed
 
@@ -52,7 +89,8 @@ def test_a_program_that_traps_fails():
 def test_the_harness_counts_skipped_commands_and_right_outputs():
     params = [Param("lhs", "i8", (2, 3)), Param("rhs", "i8", (3, 2)), Param("out", "i32", (2, 2), output=True)]
     inputs = [np.ones((2, 3), np.int8), np.ones((3, 2), np.int8)]
-    source = offload.harness("p", params, inputs, [np.full((2, 2), 3, np.int32)])
+    source = offload.harness("p", params, inputs, [np.full((2, 2), 3, np.int32)],
+                             [np.zeros((2, 2), np.int32)])
     assert "++merlin_commands" in source and "out_expected" in source and "0x5a5a5a5a" in source
     assert f"tohost_exit({offload.SPIN_EXIT})" in source
 

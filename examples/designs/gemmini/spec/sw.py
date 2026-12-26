@@ -61,7 +61,7 @@ class GemminiTarget:
             },
             "weighted_wide": {
                 "inputs": ["operand", "accumulator"], "terms": None, "weights": [-limit, limit - 1],
-                "result": "accumulator",
+                "result": "accumulator", "products": "matmul",
                 "stages": [_stage("load", "MVIN", "move_in", destination_is_accumulator=0), *self.stages()[:-1],
                            _stage("reload", "MVIN", "move_in", destination_accumulate="accumulate_destination",
                                   destination_is_accumulator=1),
@@ -81,7 +81,10 @@ class GemminiTarget:
         }
 
     def wide_readouts(self):
-        """The exits of sums that may read accumulator values."""
+        """The exits of sums that may read accumulator values.
+
+        One accumulator read writes the 32-bit value unchanged, or the value after the configured activation and scale,
+        saturated to 8 bits, so no single read wraps a value or returns a rectified one that is wider than 8 bits."""
         narrow = {"control": ["MVOUT", "mvout", "rs2", "source_read_full", 0]}
         return {"raw": self.readouts()["raw"], "wrapped": narrow, "rectified": narrow}
 
@@ -97,7 +100,7 @@ class GemminiTarget:
                                 "row_elements": cfg.mesh_dim, "format": "accumulator",
                                 "address_unit": {"kind": "local_row", "bytes": self.accumulator_row_bytes}},
             },
-            "address_spaces": {"host": {"unit": "byte", "bytes_per_unit": 1},
+            "address_spaces": {"host": {"unit": "byte", "bytes_per_unit": 1, "transfer_bytes": cfg.dma_max_bytes},
                                "scratchpad": {"unit": "local_row", "bytes_per_unit": self.scratchpad_row_bytes},
                                "accumulator": {"unit": "local_row", "bytes_per_unit": self.accumulator_row_bytes}},
             "mappings": {"matmul": {

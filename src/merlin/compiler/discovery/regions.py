@@ -94,6 +94,13 @@ def _grow(root, position, excluded):
     return sorted(members, key=position.__getitem__)
 
 
+def _narrows(op):
+    """Whether ``op`` turns its elements into integers of fewer bits."""
+    return op.name == "linalg.generic" and any(
+        inner.name in ("arith.fptosi", "arith.trunci") and inner.results[0].type.bitwidth < inner.operands[0].type.bitwidth
+        for inner in op.body.block.ops)
+
+
 def _admitted(design, names, root, position, taken):
     excluded = set(taken)
     while True:
@@ -110,7 +117,9 @@ def _admitted(design, names, root, position, taken):
                 refused = sources.get(_top(op, block))
         if len(members) == 1:
             return None
-        excluded.add(refused if refused in members[:-1] else members[0])
+        # A region has one readout, at its root. A value narrowed before it is the result of another region.
+        narrowed = next((op for op in reversed(members[:-1]) if _narrows(op)), None)
+        excluded.add(narrowed or (refused if refused in members[:-1] else members[0]))
 
 
 def _is_copy(design, op):

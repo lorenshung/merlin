@@ -25,6 +25,7 @@ MATCHED = {
 REFUSED = {
     "aten.exp.default": ("unmatched", "region_refused"),
     "aten.dot.default": ("unmatched", "region_refused:product_of_inputs"),
+    "aten.any.default": ("unmatched", "result_type:bool"),
     "aten.rand_like.default": ("untried", "unsupported_tag:nondeterministic_seeded"),
     "aten.einsum.default": ("untried", "unfillable:str"),
     "aten.empty_like.default": ("unmatched", None),
@@ -109,6 +110,28 @@ def test_the_kept_calls_include_int64_float_and_empty_values(searched):
             seen |= {(row["overload"], "empty") for a in arrays if not a.size}
     assert ("aten.sum.default", "raw", "int64") in seen and ("aten.sum.default", "empty") in seen
     assert {("aten.div.Scalar", form, "float32") for form in ("returned", "boundary")} <= seen
+
+
+def test_each_kind_of_sum_reads_the_saturated_result_of_each_mapping_that_rescales(searched):
+    out, report = searched
+    chains = [row for row in report["cases"] if row["source"] == "chain"]
+    kinds = {(row["mapping"], row["exit"]) for row in chains}
+    assert {("matmul", "raw"), ("accumulate", "raw"), ("accumulate", "scaled")} <= kinds and not report["refused_chains"]
+    products = {(row["mapping"], row["exit"]) for row in chains if row["call"].startswith("aten._int_mm.default")}
+    assert products == kinds and len({row["call"].partition(" -> ")[0].partition("(")[0] for row in chains}) > 1
+    packed = {program["name"] for program in json.loads((out / "programs/bundle.json").read_text())["programs"]}
+    assert {row["directory"].rpartition("/")[2].replace("-", "_") for row in chains} <= packed
+
+
+def test_no_program_of_a_mapped_call_is_marked_for_the_host(searched):
+    out, report = searched
+    marked = {row["directory"] for row in report["cases"] if "host_only" in row}
+    assert marked and all(f"[{directory}]" in (out / "README.md").read_text() for directory in marked)
+    assert {row["source"] for row in report["cases"] if row.get("directory") in marked} == {"refused", "emitted"}
+    programs = json.loads((out / "programs/bundle.json").read_text())["programs"]
+    packed = {row["directory"].rpartition("/")[2].replace("-", "_") for row in report["cases"] if row.get("frontend_refusal", "") is None}
+    assert {program["name"] for program in programs if "host_only" in program} == packed & {
+        directory.rpartition("/")[2].replace("-", "_") for directory in marked}
 
 
 def test_every_derived_obligation_is_satisfied(design, searched):

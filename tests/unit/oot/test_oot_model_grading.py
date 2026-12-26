@@ -5,6 +5,7 @@ import json
 import math
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -349,11 +350,12 @@ def test_the_cli_takes_sites_all(tmp_path, fake, capsys):
 
 
 @pytest.mark.parametrize("exact", [False, True])
-def test_the_cli_compares_whole_phases_exactly_on_request(tmp_path, fake, phases, exact):
+def test_the_cli_compares_whole_phases_exactly_on_request(tmp_path, fake, phases, exact, capsys):
     argv = ["qualify", str(fake["repos"]["fast"]), "--bundle", str(BUNDLE), "--fidelity", "functional",
             "--sims", str(fake["sims"]), "--verdict", *["--exact-float"] * exact]  # fmt: skip
     assert cli.main([*argv, "--whole-phase", "--out", str(tmp_path / "o")]) == 0
     assert fake["exact"] == [exact] * len(phases)
+    assert ("float policy" in json.loads(capsys.readouterr().out)["oracle"]) is not exact
 
 
 # ---- a baseline -----------------------------------------------------------------------------------------
@@ -432,22 +434,32 @@ def test_phases_run_at_once_in_their_order_up_to_the_engine_concurrency(tmp_path
         phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / "o", sims=fake["sims"], tools=_tools())
 
 
-def test_a_sample_of_phases_follows_the_seed_and_fits_the_bundle(tmp_path, fake, phases, monkeypatch, capsys):
-    def sampled(out, seed, count):
+def test_one_phase_or_a_set_of_phases_is_chosen_by_name(tmp_path, fake, phases):
+    for out, program, names in (("one", phases[1], phases[1:2]), ("two", {phases[0], phases[2]}, [phases[0], phases[2]])):
         report = phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / out, sims=fake["sims"],
-                                     tools=_tools(), count=count, seed=seed)
-        return [check["name"] for check in report["checks"]]
+                                     tools=_tools(), program=program)
+        assert [check["name"] for check in report["checks"]] == names
 
-    chosen = [sampled(f"s{seed}", seed, 1) for seed in range(8)]
-    assert sampled("again", 3, 1) == chosen[3] and {name for names in chosen for name in names} == set(phases)
-    assert sampled("all", 3, len(phases) + 5) == list(phases)
+
+def test_only_the_chosen_phases_are_prepared(tmp_path, fake, phases, monkeypatch):
+    prepared, prepare = [], phase.prepare
+    monkeypatch.setattr(phase, "prepare", lambda bundle: prepared.append(len(bundle.programs)) or prepare(bundle))
+    for name in ("forward", "forward_b"):  # the bundle itself holds only the first
+        phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / name, sims=fake["sims"], tools=_tools(),
+                            program=name)
+    assert prepared == [1, 0]
+
+
+def test_a_work_limit_runs_every_smaller_phase_and_names_the_others(tmp_path, fake, phases, monkeypatch):
+    work = dict(zip(phases, (10, 30, 20), strict=True))
+    monkeypatch.setattr(phase, "_cost", lambda p: work[p.name])
+    limited = phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / "o", sims=fake["sims"], tools=_tools(),
+                                  max_work=20)
+    assert [check["name"] for check in limited["checks"]] == [phases[0], phases[2]] and limited["passed"]
+    assert limited["metrics"]["larger_phases"] == [phases[1]] and "; 1 larger phases not run" in limited["summary"]
     with raises(ValueError, contains="no phase takes at most 1 "):
         phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / "none", sims=fake["sims"], tools=_tools(),
-                            count=1, max_work=1)
-    monkeypatch.setenv("MERLIN_EVAL_SEED", "3")
-    assert sampled("eval", None, 1) == chosen[3]
-    assert cli.main(["qualify", str(fake["repos"]["fast"]), "--bundle", str(BUNDLE), "--phases", "1", "--verdict"]) == 2
-    assert "--phases requires --whole-phase" in capsys.readouterr().err
+                            max_work=1)
 
 
 def test_a_whole_phase_baseline_measures_and_never_fails(tmp_path, fake, phases):
@@ -494,6 +506,19 @@ def test_a_designs_own_host_work_limits_decide_the_grade(atlas, monkeypatch):
     assert atlas("looser", "{'arithmetic_per_element': 4}")["passed"]
     tighter = atlas("tighter", "{'arithmetic_per_element': 2}")
     assert not tighter["passed"] and "(limit 2)" in tighter["checks"][0]["detail"]
+
+
+def test_only_a_program_that_the_graded_bundle_marks_has_no_limit(atlas, phases, monkeypatch):
+    prepared = phase.prepare(None)
+    mapped, marked = prepared[0], prepared[1]
+    marked.program = replace(marked.program, record=marked.program.record | {"host_only": "region_refused:not_linear"})
+    monkeypatch.setattr(phase, "prepare", lambda admitted: [mapped, marked])
+    monkeypatch.setattr(host_work, "measure", lambda *_, **__: host_work.HostWork(arithmetic=6))
+    result = atlas("marked")
+    assert [check["passed"] for check in result["checks"]] == [False, True] and not result["passed"]
+    assert "the host does the work" in result["checks"][0]["detail"]
+    assert result["metrics"]["host_only"] == {"programs": 1, "reasons": {"region_refused:not_linear": 1}}
+    assert "no limit on host work for 1 programs" in result["summary"]
 
 
 def test_malformed_host_work_limits_are_refused_before_a_program_is_built(atlas, fake):

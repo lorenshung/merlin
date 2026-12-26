@@ -75,6 +75,26 @@ def test_as_authored_bf16_bundle_can_be_prepared_and_replayed(authored_bundle):
     np.testing.assert_array_equal(actual.view(np.uint16), words)
 
 
+@pytest.mark.parametrize("element,admitted", [("f32", True), ("i32", False)])
+def test_a_float_remainder_is_admitted_as_an_arith_operation(authored_bundle, element, admitted):
+    import numpy as np
+
+    values = np.array([5.5, -5.5], np.float32 if element == "f32" else np.int32)
+    bundle = open_bundle(authored_bundle(f"""
+    builtin.module {{
+      func.func @forward(%x: tensor<2x{element}>) -> tensor<2x{element}> {{
+        %y = "arith.remf"(%x, %x) : (tensor<2x{element}>, tensor<2x{element}>) -> tensor<2x{element}>
+        func.return %y : tensor<2x{element}>
+      }}
+    }}""", {"x": values}, [values]))
+    if not admitted:
+        with raises(FrontendRefusal, contains="module does not verify"):
+            prepare(bundle)
+        return
+    (program,) = prepare(bundle)
+    assert '"arith.remf"' in program.prepared_text and "builtin.unregistered" not in program.census["prepared"]["op_counts"]
+
+
 def test_int8_program_lowers_every_quantize_and_keeps_contractions():
     bundle = open_bundle(FIXTURES / "int8")
     (program,) = prepare(bundle)
@@ -141,6 +161,35 @@ def test_rule_violations_are_refused(bundle_copy, rule, mutate):
     with pytest.raises(FrontendRefusal) as error:
         prepare(open_bundle(root))
     assert (rule, "received") in _errors(error.value)
+
+
+def test_a_size_known_only_at_run_time_is_refused_unless_the_caller_admits_it(bundle_copy):
+    root, rewrite = bundle_copy("fp32")
+
+    def change(text):
+        """Return a tensor of the declared rank whose first size the program decides."""
+        from xdsl.dialects.arith import ConstantOp
+        from xdsl.dialects.builtin import DYNAMIC_INDEX, FunctionType, IndexType, IntegerAttr, TensorType
+        from xdsl.dialects.tensor import EmptyOp
+
+        module = ir.parse(text)
+        function = ir.entry_function(module)
+        block = function.body.block
+        kinds = [TensorType(kind.element_type, [DYNAMIC_INDEX, *kind.get_shape()[1:]])
+                 for kind in function.function_type.outputs]
+        size = ConstantOp(IntegerAttr(1, IndexType()))
+        empty = [EmptyOp([size.result], kind) for kind in kinds]
+        block.insert_ops_before([size, *empty], block.last_op)
+        block.last_op.operands = [op.tensor for op in empty]
+        function.function_type = FunctionType.from_lists(list(function.function_type.inputs), kinds)
+        return ir.print_generic(module)
+
+    rewrite("model.mlir", change)
+    with pytest.raises(FrontendRefusal) as error:
+        prepare(open_bundle(root))
+    assert _errors(error.value) == {("C05", "received")}
+    (program,) = prepare(open_bundle(root), dynamic_sizes=True)
+    assert "tensor<?x" in program.prepared_text
 
 
 def test_quantize_outside_admitted_bounds_is_refused(bundle_copy):

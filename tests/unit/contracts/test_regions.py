@@ -31,6 +31,7 @@ def test_gemmini_declares_paths_that_use_its_memories_and_mesh():
     ("accumulate", {"result": "operand"}, "missing arithmetic"),
     ("weighted", {"stages": []}, "hardware stages"),
     ("weighted", {"operator": "add"}, "fields or name"),
+    ("weighted", {"products": "missing"}, "matrix mapping"),
 ])
 def test_an_inconsistent_region_is_refused(name, fields, message):
     with pytest.raises(ValueError, match=message):

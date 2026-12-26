@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -52,8 +53,30 @@ def test_hidden_paths_network_and_tools_follow_the_settings(tmp_path, monkeypatc
     assert argv[argv.index("--allowedTools") + 1] == "mcp__merlin__oot_run"
 
 
+def test_the_task_inputs_can_be_read_and_not_changed(tmp_path):
+    spec, workspace = tmp_path / "spec", tmp_path / "workspace"
+    spec.mkdir()
+    runner = ClaudeRunner(CodexSettings(runner="claude", read=(spec, tmp_path / "missing")), workspace, "be careful")
+    argv = runner.build_argv(TurnRequest("p", None, tmp_path, 1), tmp_path / "s", tmp_path / "m")
+    assert argv[-2:] == ["--add-dir", str(spec)]
+    config = runner.sandbox()
+    assert config["sandbox"]["filesystem"]["denyWrite"] == [str(spec)]
+    assert config["permissions"]["deny"] == ["Agent(model:*)", f"Edit(/{spec}/**)"]
+    assert "in full" in argv[argv.index("--append-system-prompt") + 1]
+
+
 def test_a_read_only_role_cannot_edit(tmp_path):
     runner = ClaudeRunner(CodexSettings(runner="claude", sandbox="read-only"), tmp_path, "")
     assert runner.sandbox()["sandbox"]["filesystem"]["denyWrite"] == [str(tmp_path)]
     argv = runner.build_argv(TurnRequest("p", None, tmp_path, 1), tmp_path / "s", tmp_path / "m")
     assert argv[argv.index("--tools") + 1] == "Bash,Read,Agent"
+
+
+def test_a_turn_starts_no_more_helpers_than_its_limit(tmp_path):
+    for limit in (0, 2):
+        turn = tmp_path / f"it's turn {limit}"
+        turn.mkdir()
+        rule, = ClaudeRunner(CodexSettings(runner="claude", helpers=limit), tmp_path, "").helper_limit(turn)["hooks"]["PreToolUse"]
+        calls = [subprocess.run(["sh", "-c", rule["hooks"][0]["command"]], capture_output=True, text=True) for _ in range(4)]
+        assert rule["matcher"] == "Agent" and [call.returncode for call in calls] == [0] * limit + [2] * (4 - limit)
+        assert str(limit) in calls[-1].stderr

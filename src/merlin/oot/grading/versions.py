@@ -536,7 +536,6 @@ def execute(lanes: list[Lane], grading: Grading, runner, materials: Callable, *,
         grading.jobs = max(1, min(grading.jobs, cap))
     for lane in lanes:
         lane.report.jobs = grading.jobs
-    tally = threading.Lock()
 
     def compile_and_link(item: tuple[int, int]) -> tuple[Outcome, object]:
         lane, i = lanes[item[0]], item[1]
@@ -553,8 +552,7 @@ def execute(lanes: list[Lane], grading: Grading, runner, materials: Callable, *,
 
     def settle(item: tuple[int, int], outcome: Outcome) -> Outcome:
         lane, i = lanes[item[0]], item[1]
-        with tally:
-            lane.done[i] = outcome
+        lane.done[i] = outcome
         execution._remember(lane.keys[i], outcome)  # the engine's decision, before the lane adds its own
         if lane.finish:
             lane.finish(i, outcome)
@@ -566,17 +564,15 @@ def execute(lanes: list[Lane], grading: Grading, runner, materials: Callable, *,
     if runner.batch == 1:
         simulations = _Simulations()
 
-        def one(item: tuple[int, int]) -> Outcome:
+        def one(item: tuple[int, int]) -> tuple[Outcome, bool, str | None]:
+            """The outcome, whether the engine ran for it, and else the version whose run it took."""
             outcome, job = compile_and_link(item)
             if job is None:
-                return settle(item, outcome)
+                return settle(item, outcome), False, None
             claimed, mine = simulations.claim(outcome.sha256 if share_execution else item)
             if not mine:
                 label, first = claimed.result()
-                outcome = settle(item, _take(outcome, first))
-                with tally:  # by the name the lane reports (a whole phase's, not its compiler-facing "forward")
-                    grading.same_elf.setdefault(lanes[item[0]].version.label, {})[outcome.program] = label
-                return outcome
+                return settle(item, _take(outcome, first)), False, label
             try:
                 if lanes[item[0]].progress:
                     lanes[item[0]].progress(item[1], "queued")
@@ -591,11 +587,16 @@ def execute(lanes: list[Lane], grading: Grading, runner, materials: Callable, *,
                 raise
             # A copy: a lane's finish may change its own outcome (a forbidden instruction), never the engine's.
             claimed.set_result((lanes[item[0]].version.label, replace(outcome, profile=dict(outcome.profile))))
-            with tally:
-                grading.simulations += 1
-            return settle(item, outcome)
+            return settle(item, outcome), True, None
 
-        execution.ordered(one, items, grading.jobs, cost=cost)
+        # Several versions share runs, and a session follows its progress, so those stay in this process.
+        alone = len(lanes) == 1 and lanes[0].progress is None
+        for (n, i), (outcome, ran, label) in zip(
+                items, execution.ordered(one, items, grading.jobs, cost=cost, processes=alone), strict=True):  # fmt: skip
+            lanes[n].done[i] = outcome
+            grading.simulations += ran
+            if label is not None:  # by the name the lane reports (a whole phase's, not its compiler-facing "forward")
+                grading.same_elf.setdefault(lanes[n].version.label, {})[outcome.program] = label
     else:  # a batching engine (a remote one): every program built first, then each distinct ELF in groups
         firsts: dict[str | tuple[int, int], tuple[str, Outcome]] = {}
         queued, copies, built = [], [], []

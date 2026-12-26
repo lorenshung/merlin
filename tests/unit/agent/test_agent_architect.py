@@ -4,6 +4,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,11 +14,14 @@ import pytest
 from tests.assertions import raises
 from scripted import EXAMPLE, RIGHT, TRUNCATES, WRONG, ScriptedRunner, report, review
 
-from merlin.agent import Architect, ConfigError, Experiment, RunError, StopReason, load_config
+from merlin.agent import Architect, ConfigError, Experiment, RunError, StopReason, doctor, load_config
+from merlin.agent.architect import bindings, hidden_paths, resolve_grant, tool_input_problems
 from merlin.agent.codex import TurnStatus, Usage
 from merlin.agent.codex.tools import SKILLS_DIR
 from merlin.agent.config import Objective
 from merlin.agent.nodes.steps.grade import Grade
+from merlin.agent.nodes.tools import TOOLS
+from merlin.agent.nodes.tools.broker import Broker, _run as run_tool
 from merlin.agent.prices import Price
 from merlin.agent.state import RoundRecord, RunState
 from merlin.agent.subagents import REPORT_SCHEMA, REVIEW_SCHEMA
@@ -230,6 +234,16 @@ def test_reading_the_grader_fails_the_audit(tmp_path):
     assert result.state.rounds[0].verdict["passed"] is True  # the grade alone would have passed
 
 
+def test_an_ordinary_path_outside_the_allow_list_is_hidden_and_not_a_breach(tmp_path, monkeypatch):
+    for name in ("tools", "tmp"):
+        (tmp_path / name).mkdir()
+    monkeypatch.setenv("MERLIN_AGENT_ALLOW", str(tmp_path / "tools"))
+    build = f"cc -c a.c -o {tmp_path}/tmp/a.o && size {tmp_path}/tmp/a.o"
+    arch, _ = make(tmp_path, [(RIGHT, TurnStatus.COMPLETED, report(), build)])
+    assert tmp_path / "tmp" in arch.deny
+    assert arch.run().reason is StopReason.SOLVED
+
+
 def test_budget_stops_before_paying_for_another_round(tmp_path):
     steps = [(WRONG, TurnStatus.COMPLETED, report())] * 3
     result = make(tmp_path, steps, max_total_tokens=150, plateau_rounds=0)[0].run()
@@ -280,7 +294,7 @@ def test_task_paths_fill_the_task_text(tmp_path, monkeypatch):
 
 
 def test_an_allow_list_hides_everything_else_on_the_machine(tmp_path, monkeypatch):
-    from merlin.agent.architect import hidden_paths, unlisted
+    from merlin.agent.architect import unlisted
 
     for name in ("usr/lib", "data/me/tools/llvm", "data/me/answers", "data/you", "scratch"):
         (tmp_path / name).mkdir(parents=True)
@@ -291,15 +305,14 @@ def test_an_allow_list_hides_everything_else_on_the_machine(tmp_path, monkeypatc
 
     config = load_config(EXAMPLE, run_dir=tmp_path / "scratch/run")
     monkeypatch.setenv("MERLIN_AGENT_ALLOW", str(tmp_path / "data/me/tools"))
+    monkeypatch.setenv("MERLIN_CACHE", str(tmp_path / "scratch/not-made-yet"))
     paths = hidden_paths(config)
-    assert {tmp_path / "data/me/answers", tmp_path / "scratch/run/rounds"} <= set(paths)
+    assert {tmp_path / "data/me/answers", tmp_path / "scratch/run/rounds", tmp_path / "scratch/not-made-yet"} <= set(paths)
     readable = (tmp_path / "data/me/tools/llvm", config.workspace, Path(sys.prefix), Path("/usr"))
     assert not any(p == q or p in q.parents for p in paths for q in readable)
 
 
 def test_hidden_paths_cover_records_other_runs_and_the_machine_list(tmp_path, monkeypatch):
-    from merlin.agent.architect import hidden_paths
-
     sibling = tmp_path / "other-run"
     sibling.mkdir()
     (sibling / "state.json").write_text("{}")
@@ -458,12 +471,14 @@ def test_the_spend_cap_stops_before_paying_for_another_round(tmp_path):
 
 @pytest.fixture
 def functional(tmp_path, monkeypatch):
-    """The functional experiment with a small derived suite, a held-out bundle and a fresh draw."""
+    """The functional experiment with a small derived suite, a held-out bundle and a seeded draw."""
     support = tmp_path / "support"
-    for name in ("support/programs/bundle.json", "support/tests/case-000/program.mlir", "held-out/bundle.json"):
+    for name in ("support/programs/bundle.json", "support/tests/case-000/program.mlir", "held-out/bundle.json",
+                 "draw/programs/bundle.json"):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text(name.removeprefix("support/"))
     (support / "support.json").write_text("{}")
+    (tmp_path / "draw/support.json").write_text('{"seed": 90210}')
     monkeypatch.setenv("MERLIN_OPERATOR_PROGRAMS", str(support / "programs"))
     monkeypatch.setenv("MERLIN_FRESH_OPERATOR_PROGRAMS", str(tmp_path / "draw/programs"))
     monkeypatch.setenv("MERLIN_GEMMINI_FACTS", str(support))
@@ -488,7 +503,132 @@ def test_the_functional_experiment_starts_with_the_derived_operator_tests(tmp_pa
     started = config.workspace / "tests/capsules/operators"
     assert (started / "tests/case-000/program.mlir").read_text() == "tests/case-000/program.mlir"
     assert not (started / "programs").exists()
-    assert (tmp_path / "draw/programs").resolve() in arch.deny
+    assert (tmp_path / "draw").resolve() in arch.deny
+
+
+@pytest.mark.parametrize("mistake", ["unset", "empty", "a seeded public suite", "no seed", "absent"])
+def test_a_run_without_a_seeded_draw_is_refused(tmp_path, functional, monkeypatch, mistake):
+    config, support = functional
+    draw = tmp_path / "draw"
+    if mistake in ("unset", "empty"):
+        monkeypatch.delenv(config.operator_draw_env)
+        if mistake == "empty":
+            monkeypatch.setenv(config.operator_draw_env, "")
+    elif mistake == "a seeded public suite":
+        (support / "support.json").write_text('{"seed": 90210}')
+        shutil.copytree(support, draw, dirs_exist_ok=True)
+    elif mistake == "no seed":
+        (draw / "support.json").write_text('{"seed": null}')
+    else:
+        shutil.rmtree(draw)
+    config = load_config(config.source, run_dir=config.run_dir)
+    (problem,) = tool_input_problems(config, resolve_grant(config))
+    assert problem.startswith(f"${config.operator_draw_env}: ") and "90210" not in problem
+    with raises(RunError, contains=problem):
+        Architect(config, runners={"author": ScriptedRunner(config.workspace, [])})
+
+
+def test_the_doctor_refuses_a_host_without_the_simulators_of_the_tiers(tmp_path, functional, monkeypatch):
+    config, _ = functional
+    monkeypatch.setenv("MERLIN_EXT_CHIPYARD", str(tmp_path / "missing"))
+    failed = {check.name for check in doctor._config_checks(config, [], 1) if check.status == "fail"}
+    assert {"functional engine", "cycle-accurate engine"} <= failed
+
+
+@pytest.fixture
+def operator_check(tmp_path, functional, monkeypatch):
+    """The author's operator check in a run whose ``b`` and ``c`` fail; ``graded`` lists what reached the grader."""
+    config, support = functional
+    bundle = support / "programs"
+    for directory, names in ((bundle, "abc"), (tmp_path / "draw/programs", "xyz")):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "bundle.json").write_text(json.dumps({"programs": [{"name": name} for name in names]}))
+    arch = Architect(config, runners={"author": ScriptedRunner(config.workspace, [])})
+    arch.run_dir.mkdir()
+    server, = arch._sessions(RunState("functional"))["author"].toolset.mcp
+    config.workspace.mkdir()
+    broker = Broker([TOOLS["oot"]], config.workspace, arch.deny, None, arch.bindings, scratch=tmp_path / "scratch")
+    graded, wrong = [], {"b": "2 wrong elements", "c": "9.00 bytes of data (limit 0.5)"}
+
+    def qualify_phase(repo, bundle, *, program=None, out=None, **options):
+        names = [p["name"] for p in json.loads((bundle / "bundle.json").read_text())["programs"]]
+        names = [name for name in names if program is None or name in program]
+        graded.append((repo, bundle, names, options))
+        checks = [{"name": name, "passed": name not in wrong, "detail": wrong.get(name, "")} for name in names]
+        return {"passed": all(c["passed"] for c in checks), "summary": "", "checks": checks}
+
+    monkeypatch.setattr("merlin.oot.grading.phase.qualify_phase", qualify_phase)
+
+    def check(cases):
+        argv = ["operators", str(config.workspace), "--cases", cases, "--gate", str(arch.bindings["oot"]["gate"])]
+        code, text = run_tool(TOOLS["oot"], argv)
+        return code, json.loads(text) if text.startswith("{") else text
+
+    return SimpleNamespace(arch=arch, server=server, broker=broker, check=check, graded=graded, wrong=wrong,
+                           bundle=bundle)
+
+
+def test_the_authors_operator_check_is_the_operator_gate(operator_check, capsys):
+    from merlin.oot.cli import main
+
+    code, reply = operator_check.check("all")
+    assert code == 1 and reply["failing"] == operator_check.wrong
+    (tier,) = [t for t in operator_check.arch.config.tiers if t.name == "operators"]
+    assert main([*tier.argv[3:], str(operator_check.arch.config.workspace)]) == 0
+    assert operator_check.graded[0] == operator_check.graded[1]
+    assert operator_check.graded[0][3]["limit_host_work"] and operator_check.graded[0][3]["exact_float"]
+
+
+def test_the_operator_check_confines_the_compiler_whatever_the_gate_says(operator_check):
+    gate = operator_check.arch.bindings["oot"]["gate"]
+    gate.write_text(json.dumps([word for word in json.loads(gate.read_text()) if word != "--sandbox"]))
+    operator_check.check("a")
+    assert operator_check.graded[0][3]["sandbox"]
+
+
+def test_the_operator_check_repeats_what_failed(operator_check):
+    assert "no case failed" in operator_check.check("failed")[1]
+    operator_check.check("all")
+    del operator_check.wrong["b"]
+    assert operator_check.check("a,b")[0] == 0
+    code, reply = operator_check.check("failed")
+    assert code == 1 and list(reply["failing"]) == ["c"]
+    assert [names for *_, names, _ in operator_check.graded] == [["a", "b", "c"], ["a", "b"], ["c"]]
+
+
+def test_the_operator_check_cannot_reach_the_fresh_draw(tmp_path, operator_check):
+    draw = tmp_path / "draw/programs"
+    assert draw.parent in operator_check.arch.deny
+    assert str(draw) not in operator_check.arch.bindings["oot"]["gate"].read_text()
+    assert not any(str(draw) in value for value in operator_check.server.env.values())
+    for name in ("x", str(draw), f"a,{draw / 'x'}"):
+        code, text = operator_check.check(name)
+        assert code == 2 and "no operator program" in text
+    for argument in ({"gate": str(draw)}, {"bundle": str(draw)}, {"repo": str(draw)}):
+        text, error = operator_check.broker.call("oot_operators", {"cases": "all", **argument})
+        assert error and text.startswith("refused")
+    assert not operator_check.graded
+    config = operator_check.arch.config
+    final_first = dataclasses.replace(config, tiers=config.tiers[::-1])
+    assert final_first.operator_gate == config.operator_gate
+    only_final = dataclasses.replace(config, tiers=tuple(t for t in config.tiers if t.final))
+    assert only_final.operator_gate is None
+
+
+def test_the_operator_check_is_served_as_a_job_when_the_run_has_the_programs(operator_check):
+    assert "oot_operators" in operator_check.server.tools
+    broker = operator_check.broker
+    tools = {t["name"]: t for t in broker.handle({"id": 1, "method": "tools/list"})["result"]["tools"]}
+    assert set(tools["oot_operators"]["inputSchema"]["properties"]) == {"repo", "cases"}
+    broker.jobs.command = lambda tool, argv: [sys.executable, "-c", "print('graded')"]
+    try:
+        text, error = broker.call("oot_operators", {"cases": "a"})
+        assert not error and json.loads(text)["state"] in ("queued", "running")
+        assert "graded" in broker.call("oot_result", {"job": json.loads(text)["job"], "wait_s": 20})[0]
+    finally:
+        broker.close()
+    config = dataclasses.replace(operator_check.arch.config, operator_programs=None)
+    assert "gate" not in bindings(config, operator_check.arch.grant).get("oot", {})
 
 
 def test_an_operator_notice_is_delivered_once_and_kept_with_its_round(tmp_path):

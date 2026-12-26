@@ -5,7 +5,9 @@ accelerator command stream that computed them and report breaks of hardware rule
 each bound taken from the RTL facts (CIRCT-extracted, ``MERLIN_RTL_FACTS`` or
 ``--facts``). They are advisory: a grade never passes or fails on them, and a clean
 result means the stream is hardware-legal, not that its numbers are right; ``--gate RULE,...``
-(:func:`gated`) makes the named rules fail the tier and leaves the others advisory. This is the
+(:func:`gated`) makes the named rules fail the tier and leaves the others advisory. Whole-phase
+qualification on functional Spike fails a program that breaks an order, fence or address rule
+(:mod:`merlin.oot.grading.command_rules`). This is the
 historical EL4 ``rtlchecks`` feedback treatment, moved from command buffers to what an
 out-of-tree compiler emits (an object file under ``merlin.c``).
 
@@ -42,8 +44,9 @@ The checks, per program:
 ``preload_before_compute`` a compute that flips in preloaded weights comes after a preload
 ``config_before_use``     each command comes after the configuration it reads (a load after the load
                           configuration of its own state, a store after the store configuration, ...)
-``fence_before_return``   a fence follows the last command before ``forward()`` returns, and the host
-                          touches no output while an accelerator store may still be in flight
+``fence_before_return``   a fence follows the last command before ``forward()`` returns, and also separates an
+                          accelerator access to host memory from a host access to the same bytes, and a store
+                          from a load of what it wrote (``loads``)
 ``output_store_coverage`` accelerator and host stores write every byte of every output, and no store
                           that touches an output runs past it
 ``forbidden_instructions`` no command is one the design forbids a compiler to emit
@@ -216,6 +219,7 @@ class Protocol:
     uses: dict[str, tuple[str, ...]]  # class -> configuration classes its first use must follow
     strides: dict[str, str]  # block transfer class -> the configuration in its ``uses`` that sets its row stride
     stores: frozenset[str]  # classes that write host memory
+    loads: frozenset[str]  # classes that read host memory, which only a fence orders after a store
     unmodelled_stores: frozenset[str]  # classes that write host memory through state these checks do not model
     preloads: dict[str, str]  # compute class that takes preloaded weights -> the class that preloads them
     acc_bit: int = 31
@@ -252,6 +256,7 @@ class Protocol:
                 target=raw["target"], opcode=int(raw["opcode"]), classes=dict(raw["classes"]),
                 config_class=raw["config_class"], config_types={int(k): v for k, v in raw["config_types"].items()},
                 transfers=transfers, uses=uses, strides=strides, stores=frozenset(raw["stores"]),
+                loads=frozenset(raw.get("loads") or ()),
                 unmodelled_stores=frozenset(raw.get("unmodelled_stores") or ()),
                 preloads=dict(raw.get("preloads") or {}), **optional,
             )  # fmt: skip
@@ -687,39 +692,99 @@ def check_config_before_use(commands: list[Command], protocol: Protocol) -> Chec
     return Check(cid, "error", "pass", "every configuration is written before a command reads it")
 
 
-def check_fence_before_return(trace: Trace, commands: list[Command], protocol: Protocol) -> Check:
+class _HostMemory:
+    """The host memory that commands may still be using: every row they access, until a fence."""
+
+    LINE = 64
+
+    def __init__(self, facts: RtlFacts, protocol: Protocol):
+        self.facts, self.protocol = facts, protocol
+        self.config: dict[str, Command] = {}
+        self.writing: dict[int, list] = {}
+        self.reading: dict[int, list] = {}
+
+    def fence(self) -> None:
+        self.writing, self.reading = {}, {}
+
+    def rows(self, c: Command) -> list[tuple[int, int]]:
+        """The bytes ``c`` certainly accesses. Native pooling changes a store's shape, so there these are the first
+        element. A load into the accumulator reads wide elements unless its configuration says that they are narrow."""
+        config = self.config.get(self.protocol.strides.get(c.cls))
+        local, cols, rows = c.rs2 & 0xFFFFFFFF, c.rs2 >> 32 & 0xFFFF, c.rs2 >> 48 & 0xFFFF
+        store = c.cls in self.protocol.stores
+        if store and config is not None and config.rs1 >> 4 & 3:
+            cols, rows = 1, 1
+        wide = local >> self.protocol.full_row_bit & 1 if store else config is not None and not config.rs1 >> 2 & 1
+        full = local >> self.protocol.acc_bit & 1 and wide
+        width = cols * ((self.facts.accumulator_bytes if full else self.facts.input_bytes) or 1)
+        stride = config.rs2 & 0xFFFFFFFF if config is not None else 0
+        return [(c.rs1 + row * stride, c.rs1 + row * stride + width) for row in range(rows)] if width else []
+
+    @classmethod
+    def user(cls, pending: dict, rows) -> Command | None:
+        """The command in ``pending`` that uses a byte of ``rows``."""
+        return next((c for start, end in rows for line in range(start // cls.LINE, (end - 1) // cls.LINE + 1)
+                     for low, high, c in pending.get(line, ()) if low < end and start < high), None)
+
+    def issue(self, c: Command) -> Command | None:
+        """Track ``c``, and return the unfinished store whose bytes it loads."""
+        if c.cls in self.protocol.strides.values():
+            self.config[c.cls] = c
+        stores = c.cls in self.protocol.stores - self.protocol.unmodelled_stores
+        if not stores and c.cls not in self.protocol.loads:
+            return None
+        rows = self.rows(c)
+        found = None if stores else self.user(self.writing, rows)
+        for start, end in rows:
+            for line in range(start // self.LINE, (end - 1) // self.LINE + 1):
+                (self.writing if stores else self.reading).setdefault(line, []).append((start, end, c))
+        return found
+
+
+def check_fence_before_return(trace: Trace, commands: list[Command], facts: RtlFacts, protocol: Protocol) -> Check:
     cid = "fence_before_return"
     if not trace.returned:
         return Check(cid, "error", "not_run", "forward() did not return in the trace")
     if not commands:
         return Check(cid, "error", "pass", "no accelerator command to fence")
     by_event = {c.event: c for c in commands}
-    pending, hazards = None, []
+    memory = _HostMemory(facts, protocol)
+    hazards, reloads = [], []
     for e, event in enumerate(trace.events):
         if event["op"] == "fence":
-            pending = None
-        elif e in by_event and by_event[e].cls in protocol.stores:
-            pending = by_event[e]
-        elif event["op"] in ("load", "store") and pending is not None:
-            hazards.append((event, pending))
+            memory.fence()
+        elif e in by_event:
+            if store := memory.issue(by_event[e]):
+                reloads.append((by_event[e], store))
+        else:
+            rows = [(event["addr"], event["addr"] + event.get("size", 1))]
+            if store := memory.user(memory.writing, rows):
+                hazards.append((event, f"{store.cls} #{store.index} may still be storing"))
+            elif event["op"] == "store" and (load := memory.user(memory.reading, rows)):
+                hazards.append((event, f"{load.cls} #{load.index} may still be loading"))
     last = commands[-1]
     fenced = any(ev["op"] == "fence" for ev in trace.events[last.event + 1 :])
     problems = []
     if not fenced:
         problems.append(f"no fence follows the last command (#{last.index} {last.cls}) before forward() returns")
     if hazards:
-        event, store = hazards[0]
-        problems.append(f"{len(hazards)} host access(es) to an output while {store.cls} #{store.index} may still be "
-                        f"storing (first at pc 0x{event['pc']:x}), with no fence between")  # fmt: skip
+        event, use = hazards[0]
+        problems.append(f"{len(hazards)} host access(es) to memory that {use} (first at pc 0x{event['pc']:x}), "
+                        "with no fence between")  # fmt: skip
+    if reloads:
+        load, store = reloads[0]
+        problems.append(f"{len(reloads)} command(s) load host memory that an earlier command may still be storing "
+                        f"(first {load.cls} #{load.index} after {store.cls} #{store.index}), with no fence between")  # fmt: skip
     if problems:
         return Check(cid, "error", "fail", "; ".join(problems),
-                     expected="a fence after the last command, and between an accelerator store and host accesses "
-                              "to its output",
-                     got={"fence_after_last_command": fenced, "host_accesses_during_stores": len(hazards)},
-                     fix_hint="RoCC commands complete asynchronously: issue a RISC-V fence after the last command "
-                              "(and before the host reads results), so the outputs are in memory, and their cycles "
-                              "counted, when forward() returns")  # fmt: skip
-    return Check(cid, "error", "pass", "a fence follows the last command and precedes every host access to results")
+                     expected="a fence after the last command, and between two accesses to the same host memory when "
+                              "a command makes the first one",
+                     got={"fence_after_last_command": fenced, "host_accesses_during_commands": len(hazards),
+                          "loads_during_stores": len(reloads)},
+                     fix_hint="RoCC commands complete asynchronously: issue a RISC-V fence after the last command, "
+                              "before the host uses memory that a command accesses, and before a command loads what "
+                              "another one stored")  # fmt: skip
+    return Check(cid, "error", "pass", "a fence follows the last command and every access that must wait for one")
 
 
 def check_output_store_coverage(trace: Trace, commands: list[Command], facts: RtlFacts, protocol: Protocol) -> Check:
@@ -809,7 +874,7 @@ def screen(trace: Trace, facts: RtlFacts, protocol: Protocol, policy=None) -> li
         check_local_address_bounds(commands, facts, protocol),
         check_preload_before_compute(commands, protocol),
         check_config_before_use(commands, protocol),
-        check_fence_before_return(trace, commands, protocol),
+        check_fence_before_return(trace, commands, facts, protocol),
         check_output_store_coverage(trace, commands, facts, protocol),
     ]
     if policy is not None:

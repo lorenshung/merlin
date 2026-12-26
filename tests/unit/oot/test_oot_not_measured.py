@@ -95,6 +95,18 @@ def test_only_the_clock_leaves_a_program_not_measured(shell):
     assert (saved["counts"], saved["not_measured"], saved["passed"]) == (verdict["counts"], [names[2]], False)
 
 
+def test_a_program_that_prints_bytes_that_are_no_text_fails_alone(shell):
+    shell["functional"] = [RIGHT, r"printf '\321'; exit 57", RIGHT]
+    assert [r.passed for r in shell["grade"](3).results] == [True, False, True]
+
+
+def test_waiting_for_the_simulator_does_not_use_up_a_programs_time_limit(shell, monkeypatch):
+    monkeypatch.setenv(execution.JOBS_ENV, "4")
+    shell["option"] = {"concurrency": 1}
+    shell["functional"] = [f"sleep {LIMIT_S * 0.4}; {RIGHT}"] * 4  # the last one waits longer than the limit
+    assert [r.passed for r in shell["grade"](4).results] == [True] * 4
+
+
 def test_a_run_with_an_unmeasured_program_does_not_pass(shell):
     shell["functional"] = [RIGHT, HANG]
     report = shell["grade"](2)
@@ -188,6 +200,13 @@ def test_the_host_work_limit_tells_a_stopped_count_from_a_program_that_ended(tmp
     (captured,) = phase.prepare(phase.load_bundle(BUNDLE))
     phase._limit_host_work(outcome, captured, host_work.Limits(), _engine(toolchain.script("spike", body)), toolchain, 0.5, None)
     assert outcome.passed is passed and detail in outcome.detail
+
+
+def test_a_program_that_ends_early_in_the_command_check_fails_alone(tmp_path, toolchain):
+    outcome = execution.Outcome("p", "whole_phase", {}, True, elf=str(tmp_path / "p.elf"))
+    rules = None, SimpleNamespace(opcode=0x7B)
+    phase._check_commands(outcome, rules, _engine(toolchain.script("spike", "exit 0")), toolchain, 5, None)
+    assert outcome.passed is False and "did not return" in outcome.detail
 
 
 @pytest.mark.parametrize("body,measured", [(HANG, False), ("exit 0", True)])

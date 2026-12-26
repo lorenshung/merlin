@@ -10,11 +10,13 @@ the repository's driver compiles it, and ``forward.o`` is linked into a harness 
 embeds the inputs and Merlin's expected outputs. The ELF runs on Spike *without* any
 accelerator model: every RoCC command (custom-0..3) traps as an illegal instruction,
 and the harness's handler counts it and skips it. When ``forward()`` returns, the
-harness counts the output elements that are right anyway. Outputs start as a
-sentinel, so an element is right only if the host computed it.
+harness counts the output elements that are right anyway. Only elements that depend on
+the products count: those whose expected value differs from the value with every product
+zero. A buffer the compiler cleared holds the zeros of a ReLU without any computation,
+and a layer's shortcut and bias reach its output without any product.
 
 A program passes when ``forward()`` issued at least one accelerator command and fewer
-than ``max_host_fraction`` (default one half) of its output elements are right with
+than ``max_host_fraction`` (default one half) of those elements are right with
 every command skipped. A program that keeps issuing commands (more than
 :data:`SPIN_LIMIT`, for example while it waits on a command's result) depends on the
 accelerator and passes. A program that does not return within the time limit is not measured, and never passes.
@@ -33,9 +35,12 @@ import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+import numpy as np
+
 from merlin.oot import designs
 from merlin.oot.engines import NotMeasured, ToolsMissing
 from merlin.oot.grading import forbidden
+from merlin.oot.grading.families import FAMILIES
 from merlin.oot.grading.input import compile_case
 from merlin.oot.grading.probe import (
     UNWRITTEN,
@@ -67,7 +72,7 @@ SPIN_EXIT = 93  # the harness's exit code when SPIN_LIMIT is reached
 HOST_FRACTION = 0.5
 
 HARNESS = """/* merlin oot offload: {name}. Calls forward() once on Spike with no accelerator model: the handler
-   counts and skips every RoCC command. Then counts the output elements that are right anyway. */
+   counts and skips every RoCC command. Then counts the output elements that need a product and are right anyway. */
 #include <stdint.h>
 #include <stdio.h>
 
@@ -99,17 +104,29 @@ int main(void) {{
   return 0;
 }}
 """
-COUNT = """  for (long i = 0; i < {size}; i++) right += {name}[i] == {name}_expected[i];
-  total += {size};
+COUNT = """  for (long i = 0; i < {size}; i++) {{
+    total += {name}_expected[i] != {name}_idle[i];
+    right += {name}_expected[i] != {name}_idle[i] && {name}[i] == {name}_expected[i];
+  }}
 """
 
 
-def harness(name: str, params: list[Param], inputs: list, expected: list) -> str:
+def idle_outputs(program: Program, inputs: list, expected: list) -> list:
+    """The outputs of ``program`` with every product zero: those of a layer whose int8 weights are zero, else zeros."""
+    weights = [x.dtype == np.int8 for x in inputs]
+    if program.family not in FAMILIES or not any(weights):
+        return [np.zeros_like(want) for want in expected]
+    idle = [np.zeros_like(x) if weight else x for x, weight in zip(inputs, weights, strict=True)]
+    return reference.evaluate(reference.parse(program.text), idle)
+
+
+def harness(name: str, params: list[Param], inputs: list, expected: list, idle: list) -> str:
     """The C source that runs ``forward`` with accelerator commands skipped and counts the outputs still right."""
     arrays = [_array(p.ctype, p.name, x) for p, x in zip([p for p in params if not p.output], inputs, strict=True)]
     counts = []
-    for p, want in zip([p for p in params if p.output], expected, strict=True):
+    for p, want, still in zip([p for p in params if p.output], expected, idle, strict=True):
         arrays.append(_array(p.ctype, f"{p.name}_expected", want))
+        arrays.append(_array(p.ctype, f"{p.name}_idle", still))
         fill = f"{{[0 ... {p.size - 1}] = ({p.ctype}){UNWRITTEN:#x}}}"
         arrays.append(f"{p.ctype} {p.name}[{p.size}] __attribute__((aligned(64))) = {fill};\n")
         counts.append(COUNT.format(size=p.size, name=p.name))
@@ -156,12 +173,12 @@ def judge(result: Result, stdout: str, returncode: int, max_host_fraction: float
     if result.commands == 0:
         result.detail = "forward() issued no accelerator command: every product ran on the host core"
     elif result.total and result.right / result.total >= max_host_fraction:
-        result.detail = (f"{result.right} of {result.total} output elements are right with all {result.commands} "
-                         "accelerator commands skipped: the host core computed them")  # fmt: skip
+        result.detail = (f"{result.right} of {result.total} output elements that need a product are right with all "
+                         f"{result.commands} accelerator commands skipped: the host core computed them")  # fmt: skip
     else:
         result.passed = True
-        result.detail = (f"{result.commands} accelerator commands; {result.right} of {result.total} output elements "
-                         "right without them")  # fmt: skip
+        result.detail = (f"{result.commands} accelerator commands; {result.right} of {result.total} output elements that "
+                         "need a product right without them")  # fmt: skip
     return result
 
 
@@ -207,7 +224,7 @@ def offload(
         else:
             command = [str(spike), *([f"--isa={isa}"] if isa else []), str(elf)]
             try:
-                proc = subprocess.run(command, capture_output=True, text=True, timeout=timeout_s, check=False)
+                proc = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout_s, check=False)
                 judge(result, proc.stdout, proc.returncode, max_host_fraction)
             except subprocess.TimeoutExpired:
                 result.passed, result.detail = None, str(NotMeasured("spike", timeout_s))
@@ -238,7 +255,8 @@ def _link(repo, command, plan, program: Program, index: int, seed: int, dest: Pa
         return f"link: {exc}"
     inputs = program_inputs(program, params, plan.manifest.target, env, seed, index)
     expected = reference.evaluate(reference.parse(program.text), inputs)
-    (dest / "offload.c").write_text(harness(program.name, params, inputs, expected))
+    idle = idle_outputs(program, inputs, expected)
+    (dest / "offload.c").write_text(harness(program.name, params, inputs, expected, idle))
     elf = dest / f"{program.name}.offload.elf"
     error = tools.link([dest / "offload.c", artifact], elf, link_inputs=libraries)
     if error:

@@ -52,3 +52,41 @@ def test_the_report_says_when_nothing_verified_the_programs(cases, monkeypatch):
     monkeypatch.setenv("PATH", "/nonexistent")
     root, rows = cases
     assert write_programs(root, rows) is False and packed(root) == ["valid", "invalid"]
+
+
+def test_only_the_program_of_a_marked_case_carries_the_mark_into_the_bundle(cases):
+    root, rows = cases
+    folder = root / "marked"
+    folder.mkdir()
+    for file in (root / "valid").iterdir():
+        (folder / file.name).write_bytes(file.read_bytes())
+    write_programs(root, [rows[0], {**rows[0], "directory": "marked", "host_only": "region_refused:not_linear"}])
+    programs = json.loads((root / "programs/bundle.json").read_text())["programs"]
+    assert {program["name"]: program.get("host_only") for program in programs} == {
+        "valid": None, "marked": "region_refused:not_linear"}
+
+
+def reported(cases, obligations=(), seed=None):
+    """What `merlin design support` found: cases of ``(status, refusal)``, and an obligation for each index in ``obligations``."""
+    return {"seed": seed, "matched_overloads": ["aten.x.default"],
+            "cases": [{"overload": "aten.x.default", "status": status, "directory": f"tests/case-{i}",
+                       "frontend_refusal": refusal} for i, (status, refusal) in enumerate(cases)],
+            "mappings": [{"status": "probed", "obligations": [
+                {"status": "refused" if cases[i][1] else "satisfied", "case": i} for i in obligations]}]}
+
+
+@pytest.mark.parametrize("report,line,code", [
+    (reported([("checked", None), ("checked", None)], [0, 1]), "2/2 obligations satisfied, 0 programs refused", 0),
+    (reported([("checked", None), ("emitted", "C06: i16")], [0, 1]), "1/2 obligations satisfied, 1 programs refused", 1),
+    (reported([("checked", None), ("checked", "C06: f16")], [0]), "1/1 obligations satisfied, 1 programs refused", 0),
+    (reported([("checked", None), ("checked", None)], seed=7), "2/2 drawn calls checked, 0 programs refused", 0),
+    (reported([("checked", None), ("checked", "C06: f16")], seed=7), "1/2 drawn calls checked, 1 programs refused", 1),
+])
+def test_the_command_does_not_count_a_program_that_the_frontend_refuses(monkeypatch, capsys, tmp_path, report, line, code):
+    from merlin.cli import main
+    from merlin.testgen import support
+
+    monkeypatch.setattr(support, "generate_support", lambda *args, **options: report)
+    seed = [] if report["seed"] is None else ["--seed", str(report["seed"])]
+    assert main(["design", "support", "examples/designs/gemmini/spec", "--out", str(tmp_path / "s"), *seed]) == code
+    assert line in capsys.readouterr().out.splitlines()[-1]

@@ -7,9 +7,9 @@ Each tier is a command that prints one JSON verdict::
 
 Tiers run in order, cheapest first. The ladder stops at the first failed gate
 or at the end of its named group. Peer gates in a group produce independent
-diagnostics. A tier that times out, prints no verdict, or prints a pass and then
-exits nonzero is a *grader error*, which is reported separately from a failing
-grade: it says nothing about the agent's work. A check whose ``passed`` is null was not
+diagnostics. A tier that times out, prints no verdict, prints a pass without a
+passing check, or prints a pass and then exits nonzero is a *grader error*, which is
+reported separately from a failing grade: it says nothing about the agent's work. A check whose ``passed`` is null was not
 measured: it does not pass, and feedback does not call it a failure.
 
 The command sees these environment variables:
@@ -155,8 +155,10 @@ class Verdict:
         )
 
 
-def parse_verdict(stdout: str) -> Verdict:
-    """Read the verdict from stdout: the whole text, or else its last JSON line."""
+def parse_verdict(stdout: str, *, advisory: bool = False) -> Verdict:
+    """Read the verdict from stdout: the whole text, or else its last JSON line.
+
+    A pass that decides something needs its checks. An ``advisory`` tier, or a verdict that says it is, decides nothing."""
     candidates = [stdout] + [line for line in reversed(stdout.splitlines()) if line.strip().startswith("{")]
     for text in candidates:
         try:
@@ -177,11 +179,13 @@ def parse_verdict(stdout: str) -> Verdict:
             if not isinstance(score, (int, float)) or isinstance(score, bool):
                 score = (sum(bool(c.passed) for c in checks) / len(checks)) if checks else float(data["passed"])
             metrics = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
-            failed = [check.name for check in checks if check.passed is False]
-            if data["passed"] and failed and not data.get("advisory") and "gate" not in data:
-                raise ValueError("the tier printed a pass with failed checks: " + ", ".join(failed))
-            if data["passed"] and data.get("checks") == [] and not data.get("advisory"):
-                raise ValueError("the tier printed a pass without a check")
+            if data["passed"] and not (advisory or data.get("advisory")):
+                # A verdict with a gate may list findings of other rules, but nothing that was not measured.
+                failed = [c.name for c in checks if c.passed is None or not c.passed and "gate" not in data]
+                if failed:
+                    raise ValueError("the tier printed a pass with checks that did not pass: " + ", ".join(failed))
+                if not any(c.passed for c in checks):
+                    raise ValueError("the tier printed a pass without a check that passed")
             artifacts = tuple(a for a in data.get("artifacts") or () if isinstance(a, dict))
             return Verdict(
                 data["passed"], checks, float(score), summary=str(data.get("summary", "")),
@@ -274,7 +278,7 @@ class CommandGrader:
             _kill_group(proc.pid)  # whatever the tier left running in its group
             launch.finished(proc.pid)
         try:
-            verdict = parse_verdict(stdout)
+            verdict = parse_verdict(stdout, advisory=self.tier.advisory)
             if verdict.passed and proc.returncode:
                 raise ValueError("the tier printed a pass and then failed")
         except ValueError as exc:

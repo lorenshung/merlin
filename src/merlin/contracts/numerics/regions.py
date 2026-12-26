@@ -7,7 +7,8 @@ FIELDS = {"inputs", "terms", "weights", "result", "stages"}
 def validate_regions(design):
     """``opaque`` moves whole-byte elements unchanged; any other result is an integer sum.
 
-    ``terms`` bounds the inputs summed into one output, or is None when only the result format bounds them.
+    ``terms`` bounds the inputs summed into one output, or is None when only the result format bounds them. A row with
+    ``products`` names a matrix mapping, and may also sum matrix products of two inputs.
     """
     regions = design.software.get("region_mappings", {})
     formats = design.numerics["formats"]
@@ -16,7 +17,7 @@ def validate_regions(design):
     taken = design.software["mappings"].keys() | design.software.get("elementwise_mappings", {}).keys()
     for name, row in regions.items():
         if (not isinstance(name, str) or not name.isidentifier() or name in taken
-                or not isinstance(row, dict) or set(row) != FIELDS):
+                or not isinstance(row, dict) or set(row) - {"products"} != FIELDS):
             raise ValueError(f"{name}: invalid region mapping fields or name")
         terms, weights = row["terms"], row["weights"]
         if terms is not None and (type(terms) is not int or terms < 1):
@@ -26,6 +27,10 @@ def validate_regions(design):
             raise ValueError(f"{name}: weights is an ordered integer interval")
         if not isinstance(row["stages"], list) or not row["stages"]:
             raise ValueError(f"{name}: a region mapping requires its hardware stages")
+        product = design.software["mappings"].get(row.get("products"))
+        if "products" in row and not (
+                product and design.numerics["reductions"][product["reduction"]]["accumulator"] == row["result"]):
+            raise ValueError(f"{name}: products require a matrix mapping that accumulates in the result format")
         if row["result"] == OPAQUE:
             if (row["inputs"], terms, weights) != (OPAQUE, 1, [1, 1]):
                 raise ValueError(f"{name}: an opaque result copies at most one opaque input")

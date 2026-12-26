@@ -1,8 +1,9 @@
 """Run a turn with Claude Code: ``claude -p`` with the same sandbox rules as the Codex runners.
 
-Claude Code confines its file tools to the workspace (``--restricted``) and runs shell commands in its own
-sandbox, which hides ``deny_read`` and has no network. The broker is an MCP server outside that sandbox, as with
-Codex. The author never sees the user's settings, memories or skills.
+Claude Code confines its file tools to the workspace and the task's input directories (``--restricted``,
+``--add-dir``) and runs shell commands in its own sandbox, which hides ``deny_read`` and has no network. No tool can
+change an input directory. The broker is an MCP server outside that sandbox, as with Codex. The author never sees the
+user's settings, memories or skills.
 
 Checked against Claude Code 2.1.357.
 """
@@ -11,21 +12,27 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
+import tempfile
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from merlin.agent.codex.confined import TIMEOUT_S
 from merlin.agent.codex.events import AgentEvent, EventKind, Item, ItemKind, Usage, completed_items, count_tool_calls
 from merlin.agent.codex.runners.exec import KILL_GRACE_S, terminate
+from merlin.agent.codex.runners.one_command import model_asking_for
 from merlin.agent.codex.sandbox import codex_home, private_codex_files
 from merlin.agent.codex.settings import CodexSettings
 from merlin.agent.codex.transcript import TurnRecorder, clip
 from merlin.agent.codex.turn import TurnOutcome, TurnRequest, TurnStatus, classify
 from merlin.agent.codex.version import binary
 
+# Claude Code asks for approval of a path it cannot resolve before the command runs, and nobody can approve here.
+PATHS = "Write each path outside the workspace in full in a shell command. One held in a variable is refused."
 # What an agent command may see of the launcher's environment, as Codex's "core" policy.
 CORE_ENV = ("HOME", "LANG", "LC_ALL", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "USER")
 
@@ -44,15 +51,22 @@ class ClaudeRunner:
     def sandbox(self) -> dict[str, Any]:
         s = self.settings
         denied = [*s.deny_read, claude_home(), *private_codex_files(codex_home())]
-        return {"sandbox": {
+        return {"permissions": {"deny": ["Agent(model:*)", *(f"Edit(/{p}/**)" for p in self._inputs)]}, "sandbox": {
             "enabled": True,
             "failIfUnavailable": True,
             "autoAllowBashIfSandboxed": True,
             "allowUnsandboxedCommands": False,
             "filesystem": {"denyRead": [str(p.resolve()) for p in denied],
-                           "denyWrite": [] if self._writes else [str(self.workspace)]},
+                           "denyWrite": [str(p) for p in ([] if self._writes else [self.workspace]) + self._inputs]},
             "network": {"allowedDomains": ["*"] if s.network else []},
         }}  # fmt: skip
+
+    def helper_limit(self, turn_dir: Path) -> dict[str, Any]:
+        """A hook that lets the turn start ``helpers`` agents in all. Each start takes one directory of ``turn_dir``."""
+        limit, taken = self.settings.helpers, shlex.quote(str(turn_dir.resolve() / "helper-"))
+        command = (f"for i in $(seq {limit}); do mkdir {taken}$i 2>/dev/null && exit 0; done; "
+                   f"echo 'This turn has started all of its {limit} helpers. Do the work yourself.' >&2; exit 2")
+        return {"hooks": {"PreToolUse": [{"matcher": "Agent", "hooks": [{"type": "command", "command": command}]}]}}
 
     def mcp_config(self) -> dict[str, Any]:
         servers = {}
@@ -62,6 +76,10 @@ class ClaudeRunner:
                 command, args = "env", ["-C", str(server.cwd), command, *args]
             servers[server.name] = {"command": command, "args": args, "env": dict(server.env)}
         return {"mcpServers": servers}
+
+    @property
+    def _inputs(self) -> list[Path]:
+        return [p.resolve() for p in self.settings.read if p.is_dir()]
 
     @property
     def _writes(self) -> bool:
@@ -77,8 +95,10 @@ class ClaudeRunner:
             "--restricted", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
             "--permission-mode", "acceptEdits", "--permission-prompts", "none",
             "--settings", str(settings_path), "--mcp-config", str(mcp_path),
-            "--tools", ",".join(tools), "--append-system-prompt", self.instructions,
+            "--tools", ",".join(tools), "--append-system-prompt", f"{self.instructions}\n\n{PATHS}".strip(),
         ]  # fmt: skip
+        if self._inputs:
+            argv += ["--add-dir", *map(str, self._inputs)]
         if allowed:
             argv += ["--allowedTools", ",".join(allowed)]
         if s.model:
@@ -103,7 +123,7 @@ class ClaudeRunner:
         turn_dir = request.turn_dir
         turn_dir.mkdir(parents=True, exist_ok=True)
         settings_path, mcp_path = turn_dir / "settings.json", turn_dir / "mcp.json"
-        settings_path.write_text(json.dumps(self.sandbox(), indent=2))
+        settings_path.write_text(json.dumps(self.sandbox() | self.helper_limit(turn_dir), indent=2))
         mcp_path.write_text(json.dumps(self.mcp_config(), indent=2))
         (turn_dir / "prompt.md").write_text(request.prompt)
         argv = self.build_argv(request, settings_path, mcp_path)
@@ -173,6 +193,21 @@ class ClaudeRunner:
             helper_threads=(result.get("subagent_stats") or {}).get("spawned", 0),
             usage_complete=usage is not None,
         )
+
+    def confined(self, argv: Sequence[str]) -> str:
+        with tempfile.TemporaryDirectory() as home, model_asking_for(shlex.join(argv)) as url:
+            settings_path, mcp_path = Path(home) / "settings.json", Path(home) / "mcp.json"
+            settings = self.sandbox()
+            settings["permissions"]["allow"] = ["Bash"]  # The sandbox still holds it.
+            settings_path.write_text(json.dumps(settings))
+            mcp_path.write_text(json.dumps({"mcpServers": {}}))
+            env = self._env() | {"CLAUDE_CONFIG_DIR": home, "ANTHROPIC_BASE_URL": url, "ANTHROPIC_API_KEY": "local"}
+            request = TurnRequest("Run the command.", None, Path(home), TIMEOUT_S)
+            proc = subprocess.run(self.build_argv(request, settings_path, mcp_path), cwd=self.workspace, env=env,
+                                  input=request.prompt, capture_output=True, text=True, timeout=TIMEOUT_S, check=True)  # fmt: skip
+        reader = _Events()
+        events = [e for line in proc.stdout.splitlines() if line.startswith("{") for e in reader.read(json.loads(line))]
+        return "\n".join(item.output for item in completed_items(events) if item.kind is ItemKind.COMMAND)
 
     def close(self) -> None:
         pass
