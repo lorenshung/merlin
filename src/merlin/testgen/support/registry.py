@@ -408,10 +408,13 @@ def changed(call, other):
 
 
 def longer(call):
-    """The call with each axis of its first tensor one longer, one at a time, last axis first."""
-    first, *rest = [slot.shape for slot in call.slots()] or [()]
-    for axis in reversed(range(len(first))):
-        yield _reshaped(call, [(*first[:axis], first[axis] + 1, *first[axis+1:]), *rest])
+    """A call that reads one tensor, with each axis one longer in turn, last axis first.
+
+    PyTorch aborts on some calls whose tensors do not fit together, which the meta device accepts.
+    """
+    if len(shapes := [slot.shape for slot in call.slots()]) == 1:
+        for axis in reversed(range(len(shapes[0]))):
+            yield _reshaped(call, [(*shapes[0][:axis], shapes[0][axis] + 1, *shapes[0][axis+1:])])
 
 
 def _reshaped(call, shapes):

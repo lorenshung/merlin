@@ -260,13 +260,15 @@ def test_a_limit_whose_worker_is_lost_is_named(monkeypatch):
 @pytest.fixture(scope="module")
 def pool_suite():
     design = load_design("examples/designs/gemmini/spec")
-    outcomes = search(design, ["aten.avg_pool2d.default", "aten.fill.Scalar", "aten.split_with_sizes.default"], jobs=3)
+    outcomes = search(design, [
+        "aten.avg_pool2d.default", "aten.avg_pool2d_backward.default", "aten.fill.Scalar", "aten.split_with_sizes.default"], jobs=4)
     return outcomes, _telling(design, outcomes)[0]
 
 
 def test_an_option_is_kept_only_where_it_changes_the_result(pool_suite):
     outcomes, kept = pool_suite
-    options = {record["option"]: call for call, _, record in kept if "option" in record}
+    options = {record["option"]: call for call, _, record in kept
+               if "option" in record and call.overload == "aten.avg_pool2d.default"}
     assert options.keys() == {"ceil_mode", "count_include_pad", "divisor_override"}
     for name, call in options.items():
         source = torch.randint(-128, 128, call.slots()[0].shape).float()
@@ -280,6 +282,12 @@ def test_each_class_of_scalar_and_uneven_split_sizes_reach_the_suite(pool_suite)
     _, kept = pool_suite
     assert set(CLASSES) <= {call.args[1] for call, *_ in kept if call.overload == "aten.fill.Scalar"}
     assert any(len(set(call.args[1])) > 1 for call, *_ in kept if call.overload == "aten.split_with_sizes.default")
+
+
+def test_no_trial_of_a_call_with_two_tensors_that_must_fit_kills_its_worker(pool_suite):
+    outcomes, kept = pool_suite
+    assert not outcomes["aten.avg_pool2d_backward.default"]["reasons"]["worker_lost"]
+    assert any(call.args[2] == (2, 4) for call, *_ in kept if call.overload == "aten.avg_pool2d_backward.default")
 
 
 def test_no_kept_call_proves_only_what_the_others_do(pool_suite):
