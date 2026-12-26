@@ -54,6 +54,18 @@ def test_the_report_says_when_nothing_verified_the_programs(cases, monkeypatch):
     assert write_programs(root, rows) is False and packed(root) == ["valid", "invalid"]
 
 
+def test_only_the_program_of_a_marked_case_carries_the_mark_into_the_bundle(cases):
+    root, rows = cases
+    folder = root / "marked"
+    folder.mkdir()
+    for file in (root / "valid").iterdir():
+        (folder / file.name).write_bytes(file.read_bytes())
+    write_programs(root, [rows[0], {**rows[0], "directory": "marked", "host_only": "region_refused:not_linear"}])
+    programs = json.loads((root / "programs/bundle.json").read_text())["programs"]
+    assert {program["name"]: program.get("host_only") for program in programs} == {
+        "valid": None, "marked": "region_refused:not_linear"}
+
+
 def reported(cases, obligations=(), seed=None):
     """What `merlin design support` found: cases of ``(status, refusal)``, and an obligation for each index in ``obligations``."""
     return {"seed": seed, "matched_overloads": ["aten.x.default"],

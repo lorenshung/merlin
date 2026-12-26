@@ -122,6 +122,17 @@ def test_each_kind_of_sum_reads_the_saturated_result_of_each_mapping_that_rescal
     assert {row["directory"].rpartition("/")[2].replace("-", "_") for row in chains} <= packed
 
 
+def test_no_program_of_a_mapped_call_is_marked_for_the_host(searched):
+    out, report = searched
+    marked = {row["directory"] for row in report["cases"] if "host_only" in row}
+    assert marked and all(f"[{directory}]" in (out / "README.md").read_text() for directory in marked)
+    assert {row["source"] for row in report["cases"] if row.get("directory") in marked} == {"refused", "emitted"}
+    programs = json.loads((out / "programs/bundle.json").read_text())["programs"]
+    packed = {row["directory"].rpartition("/")[2].replace("-", "_") for row in report["cases"] if row.get("frontend_refusal", "") is None}
+    assert {program["name"] for program in programs if "host_only" in program} == packed & {
+        directory.rpartition("/")[2].replace("-", "_") for directory in marked}
+
+
 def test_every_derived_obligation_is_satisfied(design, searched):
     out, report = searched
     assert [m["mapping"] for m in report["mappings"]] == ["matmul", "transfer", "accumulate", "weighted", "weighted_wide"]

@@ -325,11 +325,12 @@ def _probe(design, types, item):
 
     _, calls = item
     narrow, wide, _ = types
-    found, reasons, refused, tried = [], Counter(), Counter(), 0
+    found, reasons, refused, tried, left = [], Counter(), Counter(), 0, {}
 
     def tried_as(call, compute, form, why):
         result = attempt(design, call, narrow, compute, (narrow, wide), form=form)
         if isinstance(result, str):
+            left.setdefault(result, (call, compute, form))
             reasons[f"{result}:{why}"] += 1
             return []
         return [(call, compute, result)]
@@ -348,6 +349,7 @@ def _probe(design, types, item):
                 continue
             result = attempt(design, call, narrow, compute, (narrow, wide))
             if isinstance(result, str):
+                left.setdefault(result, (call, compute, "raw"))
                 reasons[result] += 1
                 refused[compute, roles] += not (call.source.startswith("aten.")
                                                 or result.startswith(("eager", "nonfinite", "result_type")))
@@ -379,7 +381,7 @@ def _probe(design, types, item):
     options = _options(design, types, [call for call, _, _ in [*told, *found]], reasons)
     found = [*told, *found, *options, *typed, *small, *_lengthened(design, types, [*told, *found], reasons),
              *_lengthened(design, types, typed, reasons)]
-    return [*found, *_float_forms(design, narrow, wide, found)], reasons
+    return [*found, *_float_forms(design, narrow, wide, found)], reasons, left
 
 
 def _tell_apart(design, types, call, reasons):
@@ -557,7 +559,8 @@ def _serve(function, pipe):
 def search(design, overloads=None, *, jobs=None, sites=()):
     """Find witnesses for each overload, by default for the whole registry, and for the calls at workload ``sites``.
 
-    Returns ``{overload: {"witnesses": [(call, compute, record)], "reasons": {reason: count}}}``.
+    Returns ``{overload: {"witnesses": [(call, compute, record)], "reasons": {reason: count}, "refused": {reason: (call,
+    compute, form)}}}``. The last has the first plain, rescaled, wide or small call refused for each reason.
     A search of some overloads can miss arguments that only the gradient of an omitted one supplies.
     """
     import torch
@@ -573,7 +576,7 @@ def search(design, overloads=None, *, jobs=None, sites=()):
     narrow, wide = (getattr(torch, f"int{b}") for b in bits)
     types = (narrow, wide, torch.float32)
     screened = isolated(partial(_screen, (tile_edge(design), types, (wide,))), overloads, jobs)
-    outcomes = {o: {"witnesses": [], "reasons": Counter({s: 1} if isinstance(s, str) else s.refusals)}
+    outcomes = {o: {"witnesses": [], "reasons": Counter({s: 1} if isinstance(s, str) else s.refusals), "refused": {}}
                 for o, s in zip(overloads, screened, strict=True)}
     calls = join_traced({o: s for o, s in zip(overloads, screened, strict=True) if not isinstance(s, str)})
     probe = partial(_probe, design, types)
@@ -586,7 +589,7 @@ def search(design, overloads=None, *, jobs=None, sites=()):
         else:
             _merge(outcomes[overload], result)
     for (overload, _), result in zip(retry, isolated(probe, retry, jobs), strict=True):
-        _merge(outcomes[overload], ([], Counter({result: 1})) if isinstance(result, str) else result)
+        _merge(outcomes[overload], ([], Counter({result: 1}), {}) if isinstance(result, str) else result)
     matched = [(o, next(call for call, _, record in found["witnesses"] if "told" not in record))
                for o, found in outcomes.items() if found["witnesses"]]
     emptied = isolated(partial(_probe_empty, design, types), [call for _, call in matched], jobs)
@@ -697,6 +700,7 @@ def _draw(design, seed, item):
 
 
 def _merge(outcome, result):
-    found, reasons = result
+    found, reasons, refused = result
     outcome["witnesses"] += found
     outcome["reasons"] += reasons
+    outcome["refused"] = refused | outcome["refused"]

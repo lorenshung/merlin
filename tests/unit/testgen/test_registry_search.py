@@ -12,7 +12,7 @@ from merlin.testgen.support.registry import (  # noqa: E402
     optioned, probe_shapes, rescaled, resized, runs, screen, told_apart, widened, workload_calls,
 )
 from merlin.contracts import load_design  # noqa: E402
-from merlin.testgen.support.generate import _outcome, _telling  # noqa: E402
+from merlin.testgen.support.generate import _outcome, _refused_calls, _telling  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
     LIMIT_ELEMENTS, _draw, _limit_calls, _options, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
     search, tile_edge,
@@ -443,6 +443,19 @@ def test_a_matched_overload_also_reports_why_its_other_calls_were_refused():
     call = Call("aten.neg.default", (Slot((3,)),))
     row = _outcome({"witnesses": [(call, torch.int8, {})], "reasons": Counter({"region_refused:rounding_decides": 2})})
     assert row["status"] == "matched" and row["reasons"] == {"region_refused:rounding_decides": 2}
+
+
+def test_one_call_is_kept_for_each_reason_and_none_of_a_core_operation_with_a_mapping(tmp_path):
+    design = load_design("examples/designs/gemmini/spec")
+    outcomes = search(design, ["aten.div.Scalar", "aten.dot.default", "aten.exp.default", "aten.ger.default"], jobs=4)
+    assert outcomes["aten.div.Scalar"]["witnesses"] and "region_refused:tail_domain" in outcomes["aten.div.Scalar"]["refused"]
+    rows, unfit = _refused_calls(tmp_path, design, outcomes, 4, 0)
+    kept = {row["host_only"]: row["overload"] for row in rows}
+    assert len(kept) == len(rows) and kept["region_refused:product_of_inputs"] == "aten.ger.default"
+    assert "aten.div.Scalar" not in kept.values() and "region_refused:tail_domain" not in unfit
+    assert unfit["region_refused:product_of_inputs"] == {"aten.dot.default": "has_a_mapping"}
+    assert unfit["region_refused:undefined_value"] == {"aten.exp.default": "depends_on_a_math_library"}
+    assert all(row["mlir_exact"] and (tmp_path / row["directory"]).is_dir() for row in rows)
 
 
 def test_every_factor_of_a_told_call_is_different_and_its_second_operand_repeats():

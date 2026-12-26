@@ -20,6 +20,8 @@ from merlin.common import cpu_pool
 from merlin.common.digest import sha256_file
 from merlin.compiler.discovery.space import analyze_dispatch
 from merlin.compiler.frontend import ir
+from merlin.compiler.frontend.prepare import ALLOWED_ELEMENTS, FrontendProgram, tensor_values
+from merlin.compiler.pipeline import lower_prepared
 from merlin.contracts.numerics.arithmetic import bounded_signed_dot, signed_bounds
 from merlin.contracts.numerics.readout import SCALED, equivalent_round_clamp_orders, evaluate
 from merlin.verification import reference
@@ -27,7 +29,8 @@ from merlin.verification.design_reference import matmul
 from merlin.verification.design_reference import region as region_reference
 from merlin.testgen.support.programs import share_programs, write_programs
 from merlin.testgen.support.search import (
-    classify_region, eager, exact as _exact, fresh_draws, isolated, limit_witnesses, longest_transfer, probe_types, program, search,
+    LIMIT_ELEMENTS, classify_region, eager, exact as _exact, fresh_draws, isolated, limit_witnesses, longest_transfer, probe_types,
+    program, search,
 )
 
 STAGES = [
@@ -36,6 +39,8 @@ STAGES = [
     "mlir_execution_refused", "mlir_numerical_mismatch", "reference_numerical_mismatch",
 ]
 CHAIN_TRIES = 8
+PORTABLE_MATH = {f"math.{name}" for name in ("absf", "absi", "ceil", "copysign", "ctlz", "floor", "fma", "round", "roundeven",
+                                             "sqrt", "trunc")}  # Every correct library returns the same bits.
 
 
 def _write(path, obj):
@@ -131,7 +136,7 @@ def capture_operator(root, design, row, model, args, arrays, index, *, expected=
         return len(actual) == len(wanted) and all(compare(a, b, float_policy)["ok"]
                                                   for a, b in zip(actual, wanted, strict=True))
 
-    mapping = row["mapping"]
+    mapping = row.get("mapping")
     stage = "eager"
     try:
         outputs, golden_source = eager(model, args)
@@ -173,6 +178,8 @@ def capture_operator(root, design, row, model, args, arrays, index, *, expected=
             regions, row["region"] = classify_region(design, converted.module)
             if regions is not None and not _exact(region_reference(design, regions, arrays), wanted):
                 return dict(row, status="reference_numerical_mismatch")
+        if row.get("source") == "refused" and (unfit := _unfit(design, converted.module, [*arrays, *wanted])):
+            return dict(row, status=unfit)
         if row.get("source") == "operator_family":
             from merlin.compiler.frontend import FrontendRefusal
 
@@ -278,6 +285,63 @@ def _witness(root, design, item, rounding=None):
         "hidden": record.get("hidden", []), "proves": record.get("proves", []),
     }
     return capture_operator(root, design, row, model, tuple(torch.from_numpy(a.copy()) for a in arrays), arrays, index)
+
+
+def _left_to_host(design, module):
+    """Whether no part of the program has a mapping, even for a compiler that supports all of them."""
+    lowered = lower_prepared(FrontendProgram.from_prepared_ir("forward", ir.print_generic(module)), [design],
+                             supports_region=lambda region: True)
+    return not lowered.placement["dispatches"]
+
+
+def _unfit(design, module, tensors):
+    """Why the program of a refused call is not kept, or None."""
+    if {str(value.type.element_type) for _, value in tensor_values(module)} - ALLOWED_ELEMENTS:
+        return "type_not_imported"
+    if sum(tensor.size for tensor in tensors) > LIMIT_ELEMENTS:
+        return "too_large"
+    if any(op.name.startswith("math.") and op.name not in PORTABLE_MATH for op in module.walk()):
+        return "depends_on_a_math_library"
+    return None if _left_to_host(design, module) else "has_a_mapping"
+
+
+def _refused(root, design, item):
+    """Capture case ``index`` from the first fitting call that was refused for ``reason``, and say why others did not fit."""
+    import torch
+
+    index, reason, calls = item
+    row, unfit = {}, {}
+    for call, compute, form in calls:
+        model, arrays = program(call, getattr(torch, f"int{probe_types(design)[0]}"), compute, form)
+        row = capture_operator(root, design, {
+            "overload": call.overload, "call": str(call), "form": form, "source": "refused", "host_only": reason,
+            "device_execution": "unverified",
+        }, model, tuple(torch.from_numpy(a.copy()) for a in arrays), arrays, index)
+        if "directory" in row:
+            break
+        unfit[call.overload] = row["status"]
+    return row, unfit
+
+
+def _refused_calls(root, design, outcomes, jobs, start):
+    """A case for each reason that leaves a call on the CPU, and ``{reason: {overload: why its call was not kept}}``.
+
+    The limit on host work holds for a core operation that has a mapping, so none of its calls is taken.
+    """
+    import torch
+
+    from merlin.testgen.support.registry import resolve
+
+    calls = {}
+    for overload, outcome in outcomes.items():
+        limited = outcome["witnesses"] and torch.Tag.core in resolve(overload).tags
+        for reason, call in outcome["refused"].items() if not limited else ():
+            if reason.startswith(("region_refused:", "result_type:")):
+                calls.setdefault(reason, []).append(call)
+    items = [(index, *item) for index, item in enumerate(sorted(calls.items()), start)]
+    found = isolated(partial(_refused, root, design), items, jobs or cpu_pool.capacity(), timeout=300)
+    found = [({}, {"every call": result}) if isinstance(result, str) else result for result in found]
+    return [row for row, _ in found if "directory" in row], {reason: unfit for (_, reason, _), (_, unfit) in zip(items, found)}
 
 
 def _telling(design, outcomes):
@@ -609,6 +673,8 @@ def _emitted(root, design, name, item, index):
     regions, row["region"] = classify_region(design, module)
     if regions is not None and not _exact(region_reference(design, regions, arrays), outputs):
         return dict(row, status="reference_numerical_mismatch")
+    if not item.expect_match and _left_to_host(design, module):
+        row["host_only"] = "region_refused:" + row["region"].get("refusal", "no_row_admits")
     folder = root / "tests" / f"case-{index:03d}"
     folder.mkdir(parents=True)
     (folder / "program.mlir").write_text(ir.print_generic(module))
@@ -711,6 +777,11 @@ def _index(report):
                            ("Bound exits requiring a witness generator", "unmodeled_bound_readouts")):
             if mapping.get(key):
                 lines += ["", f"{title}: {', '.join(mapping[key])}"]
+    if marked := {row["directory"]: row["host_only"] for row in report["cases"] if "host_only" in row}:
+        lines += ["", "## Programs for the CPU", "", "No part of these programs has a mapping. The limits on host work do not "
+                  "apply to them, and every other rule does. The limits hold for all other programs.", "",
+                  "| Program | Why it has no mapping |", "| --- | --- |",
+                  *(f"| [{directory}]({directory}/) | {reason} |" for directory, reason in marked.items())]
     if report.get("undeclared"):
         lines += ["", f"No case crosses a limit that the design does not declare: {', '.join(report['undeclared'])}"]
     if "observations" in report:
@@ -763,13 +834,15 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
             (kept, lost), refused = _telling(design, outcomes), {}
         else:
             (kept, refused), lost = fresh_draws(design, outcomes, seed, jobs), []
-        rows, mappings, chains = _capture(root, design, kept, jobs), [], []
+        rows, mappings, chains, unfit = _capture(root, design, kept, jobs), [], [], {}
         if seed is None:
             mappings += [_mapping(root, design, name, outcomes, rows) for name in design.software["mappings"]]
             mappings += [_region(root, design, name, outcomes, rows)
                          for name in design.software.get("region_mappings", ())]
             chains = _capture(root, design, _chains(design, outcomes), jobs, capture=_chain, start=len(rows))
             rows += [row for row in chains if "directory" in row]
+            refused_rows, unfit = _refused_calls(root, design, outcomes, jobs, len(rows))
+            rows += refused_rows
         found = {overload: _outcome(outcome) for overload, outcome in outcomes.items()}
         if overloads is None:
             found |= {overload: {"status": "untried", "reason": reason} for overload, reason in excluded.items()}
@@ -790,6 +863,7 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
             "mappings": mappings,
             "refused_draws": refused,
             "lost_limit_calls": lost,
+            "unfit_refused_calls": unfit,
             "refused_chains": [row for row in chains if "directory" not in row],
             "untried_workload_calls": workload_calls(sites)[1],
             "undeclared": [] if longest_transfer(design) else ["sw.address_spaces.host.transfer_bytes"],

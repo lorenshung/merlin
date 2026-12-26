@@ -95,6 +95,8 @@ def write_programs(root, cases):
             outputs = [tensors[f"out{i}"] for i in range(row["outputs"])]
         entry = write_program(out / name, mlir_text=text, arguments=arguments, outputs=outputs)
         programs[name] = {"name": name, "dir": name, "census": census(module), **entry}
+        if "host_only" in row:
+            programs[name]["host_only"] = row["host_only"]
     verifier = mlir_verifier()
     if not programs:
         return verifier is not None
