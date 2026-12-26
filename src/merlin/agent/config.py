@@ -267,6 +267,9 @@ class RunConfig:
     private_inputs: tuple[Path, ...] = ()
     public_tests: Path | None = None
     operator_programs: Path | None = None
+    # The variable that names a second, seeded draw of the operator programs, which only the final grade uses.
+    operator_draw_env: str | None = None
+    operator_draw: Path | None = None
     compiler_profile: str | None = None
     native_target: str | None = None
     authoring_deadline: float | None = None
@@ -708,6 +711,10 @@ def load_config(path: Path, *, run_dir: Path | None = None, latest: bool = False
                 binding = argv[argv.index(option) + 1]
                 if value := config_env(binding):
                     private_inputs.append(rel(value))
+    draw_env = grader.get("operator_draw_env")
+    draw = rel(config_env(draw_env) or None) if draw_env else None
+    if draw is not None:
+        private_inputs.append(draw)
     config = RunConfig(
         name=name,
         task=text(task, "prompt"),
@@ -730,6 +737,8 @@ def load_config(path: Path, *, run_dir: Path | None = None, latest: bool = False
         public_tests=rel(config_env(task["public_tests_env"])) if task.get("public_tests_env") else None,
         operator_programs=(rel(config_env(task["operator_programs_env"]))
                            if task.get("operator_programs_env") else None),
+        operator_draw_env=draw_env,
+        operator_draw=draw,
         compiler_profile=raw.get("compiler_profile"),
         native_target=raw.get("design") if raw.get("compiler_profile") == "native" else None,
         oot=oot,

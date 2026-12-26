@@ -259,6 +259,21 @@ def resolve_grant(config: RunConfig) -> Grant:
         raise RunError(str(exc)) from exc
 
 
+def _draw_problems(config: RunConfig) -> Iterator[str]:
+    """Why the private operator programs are not a second, seeded draw. No message names the seed."""
+    draw, public = config.operator_draw, config.operator_programs
+    if draw is None:
+        yield "not set, so the final grade would have no programs that the author never saw"
+        return
+    support, bundle = draw.parent / "support.json", draw / "bundle.json"
+    if not (support.is_file() and bundle.is_file()):
+        yield f"{draw}: not the programs directory of `merlin design support --seed`"
+    elif json.loads(support.read_text()).get("seed") is None:
+        yield f"{support}: has no seed, so these are the public programs and not a fresh draw"
+    elif public and (public / "bundle.json").is_file() and sha256_file(public / "bundle.json") == sha256_file(bundle):
+        yield f"{draw}: holds the public programs of {public}"
+
+
 def tool_input_problems(config: RunConfig, grant: Grant) -> list[str]:
     """Why the run's bound tool inputs cannot be hidden from this arm or supplied to it.
 
@@ -284,6 +299,8 @@ def tool_input_problems(config: RunConfig, grant: Grant) -> list[str]:
             problems += [f"{support}: made from the calls of {path}, which the author may not read"
                          for path in config.private_inputs
                          if (path / "bundle.json").is_file() and sha256_file(path / "bundle.json") in read]
+    if config.operator_draw_env:
+        problems += [f"${config.operator_draw_env}: {problem}" for problem in _draw_problems(config)]
     granted = set(grant.names)
     for bound in config.tool_inputs:
         problem = unbindable(bound.tool, bound.param) or bound.problem

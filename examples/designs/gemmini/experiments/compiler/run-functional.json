@@ -6,7 +6,8 @@
   "codex": {"cli_version": "0.179.0", "helpers": 0},
   "budget": {"max_rounds": 10, "min_rounds": 1, "round_timeout_s": 3600},
   "grader": {
-    "private_inputs": ["$MERLIN_FRESH_OPERATOR_PROGRAMS"],
+    "private_inputs": [],
+    "operator_draw_env": "MERLIN_FRESH_OPERATOR_PROGRAMS",
     "tiers": [
       {"name": "format", "cwd": "grader", "timeout_s": 120,
        "argv": ["{python}", "-m", "merlin.oot", "check", "--input", "merlin.placed", "--verdict", "--forbid", "three_panels", "--forbid", "partial_tiles", "--forbid", "declared_workload"]},

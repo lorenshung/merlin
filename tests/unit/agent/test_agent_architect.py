@@ -4,6 +4,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from tests.assertions import raises
 from scripted import EXAMPLE, RIGHT, TRUNCATES, WRONG, ScriptedRunner, report, review
 
 from merlin.agent import Architect, ConfigError, Experiment, RunError, StopReason, load_config
-from merlin.agent.architect import bindings, hidden_paths
+from merlin.agent.architect import bindings, hidden_paths, resolve_grant, tool_input_problems
 from merlin.agent.codex import TurnStatus, Usage
 from merlin.agent.codex.tools import SKILLS_DIR
 from merlin.agent.config import Objective
@@ -469,12 +470,14 @@ def test_the_spend_cap_stops_before_paying_for_another_round(tmp_path):
 
 @pytest.fixture
 def functional(tmp_path, monkeypatch):
-    """The functional experiment with a small derived suite, a held-out bundle and a fresh draw."""
+    """The functional experiment with a small derived suite, a held-out bundle and a seeded draw."""
     support = tmp_path / "support"
-    for name in ("support/programs/bundle.json", "support/tests/case-000/program.mlir", "held-out/bundle.json"):
+    for name in ("support/programs/bundle.json", "support/tests/case-000/program.mlir", "held-out/bundle.json",
+                 "draw/programs/bundle.json"):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text(name.removeprefix("support/"))
     (support / "support.json").write_text("{}")
+    (tmp_path / "draw/support.json").write_text('{"seed": 90210}')
     monkeypatch.setenv("MERLIN_OPERATOR_PROGRAMS", str(support / "programs"))
     monkeypatch.setenv("MERLIN_FRESH_OPERATOR_PROGRAMS", str(tmp_path / "draw/programs"))
     monkeypatch.setenv("MERLIN_GEMMINI_FACTS", str(support))
@@ -499,13 +502,35 @@ def test_the_functional_experiment_starts_with_the_derived_operator_tests(tmp_pa
     started = config.workspace / "tests/capsules/operators"
     assert (started / "tests/case-000/program.mlir").read_text() == "tests/case-000/program.mlir"
     assert not (started / "programs").exists()
-    assert (tmp_path / "draw/programs").resolve() in arch.deny
+    assert (tmp_path / "draw").resolve() in arch.deny
+
+
+@pytest.mark.parametrize("mistake", ["unset", "empty", "the public suite", "a seeded public suite", "no seed", "absent"])
+def test_a_run_without_a_seeded_draw_is_refused(tmp_path, functional, monkeypatch, mistake):
+    config, support = functional
+    draw = tmp_path / "draw"
+    if mistake in ("unset", "empty"):
+        monkeypatch.delenv(config.operator_draw_env)
+        if mistake == "empty":
+            monkeypatch.setenv(config.operator_draw_env, "")
+    elif mistake == "the public suite":
+        monkeypatch.setenv(config.operator_draw_env, str(support / "programs"))
+    elif mistake == "a seeded public suite":
+        (support / "support.json").write_text('{"seed": 90210}')
+        shutil.copytree(support, draw, dirs_exist_ok=True)
+    elif mistake == "no seed":
+        (draw / "support.json").write_text('{"seed": null}')
+    else:
+        shutil.rmtree(draw)
+    config = load_config(config.source, run_dir=config.run_dir)
+    (problem,) = tool_input_problems(config, resolve_grant(config))
+    assert problem.startswith(f"${config.operator_draw_env}: ") and "90210" not in problem
+    with raises(RunError, contains=problem):
+        Architect(config, runners={"author": ScriptedRunner(config.workspace, [])})
 
 
 def test_a_fresh_draw_is_hidden_with_its_seed_and_its_second_copy(tmp_path, functional):
     config, _ = functional
-    (tmp_path / "draw").mkdir()
-    (tmp_path / "draw/support.json").write_text('{"seed": 7}')
     assert (tmp_path / "draw").resolve() in hidden_paths(config)
 
 
@@ -572,7 +597,7 @@ def test_the_operator_check_repeats_what_failed(operator_check):
 
 def test_the_operator_check_cannot_reach_the_fresh_draw(tmp_path, operator_check):
     draw = tmp_path / "draw/programs"
-    assert draw in operator_check.arch.deny
+    assert draw.parent in operator_check.arch.deny
     assert str(draw) not in operator_check.arch.bindings["oot"]["gate"].read_text()
     assert not any(str(draw) in value for value in operator_check.server.env.values())
     for name in ("x", str(draw), f"a,{draw / 'x'}"):
