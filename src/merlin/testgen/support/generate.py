@@ -29,8 +29,8 @@ from merlin.verification.design_reference import matmul
 from merlin.verification.design_reference import region as region_reference
 from merlin.testgen.support.programs import share_programs, write_programs
 from merlin.testgen.support.search import (
-    LIMIT_ELEMENTS, classify_region, eager, exact as _exact, fresh_draws, isolated, limit_witnesses, longest_transfer, probe_types, rounded,
-    program, search,
+    LIMIT_ELEMENTS, classify_region, eager, exact as _exact, fresh_draws, isolated, limit_witnesses, longest_transfer, probe_types,
+    program, rounded, search,
 )
 
 STAGES = [
@@ -283,6 +283,8 @@ def _witness(root, design, item, rounding=None):
         "quantized": compute.is_floating_point, "batched": any(a.ndim > 2 for a in arrays),
         "input_shapes": [list(a.shape) for a in arrays], "device_execution": "unverified",
         "hidden": record.get("hidden", []), "proves": record.get("proves", []),
+        # Each result has every bit of a float, which takes too long on a cycle-accurate simulator.
+        "slow": bool(record["past"]) and record["form"] in ("returned", "boundary"),
     }
     return capture_operator(root, design, row, model, tuple(torch.from_numpy(a.copy()) for a in arrays), arrays, index)
 

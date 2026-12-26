@@ -246,8 +246,8 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
     fails never fails the candidate. Phases go to ``<out>/phase-<i>``, or ``<out>/candidate/phase-<i>``
     and ``<out>/baseline/phase-<i>`` with a baseline; ``out`` must be empty or new. ``compile_only``
     compiles and links every phase (forbidden instructions included) and executes none (:class:`CompileOnly`).
-    ``max_work`` leaves out the phases that take more multiply-accumulates and tensor elements, and the verdict
-    names them. ``program`` names one phase, or is a set of names.
+    ``max_work`` leaves out the phases that take more multiply-accumulates and tensor elements or that ``bundle`` marks
+    ``slow``, and the verdict names them. ``program`` names one phase, or is a set of names.
     ``limit_host_work`` applies the limits of :mod:`merlin.oot.grading.host_work` to each program that ``bundle`` does not
     mark ``host_only``, and the verdict counts the others by reason.
     ``limit_code_growth`` adds the checks of :func:`merlin.oot.grading.code_growth.check`. With ``sandbox``,
@@ -437,7 +437,7 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
     phases = [p for p in prepare(chosen) if wanted is None or p.name in wanted]
     if not phases:
         raise ValueError(f"no captured phase matching {program!r}")
-    large = [p.name for p in phases if max_work and _cost(p) > max_work]
+    large = [p.name for p in phases if max_work and (_cost(p) > max_work or p.program.record.get("slow"))]
     phases = [p for p in phases if p.name not in large]
     if not phases:
         raise ValueError(f"no phase takes at most {max_work} multiply-accumulates and elements")

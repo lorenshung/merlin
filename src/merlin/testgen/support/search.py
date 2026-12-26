@@ -620,8 +620,7 @@ def search(design, overloads=None, *, jobs=None, sites=()):
 def limit_witnesses(design, found):
     """For each mapping and exit, the ways that the first probed call able to crosses a hardware limit.
 
-    A call that returns a float it had to round is a group of its own for each input type, because its result has every
-    bit.
+    A call that returns a float it had to round is a group of its own for each input type.
 
     An operator with a tile mapping holds an operand in local memory, so each one of these crosses the limits itself.
     PyTorch crashes on some longer calls, so they run apart, and a group that lost its worker is tried again call by call.

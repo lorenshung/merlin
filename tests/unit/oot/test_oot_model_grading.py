@@ -462,6 +462,17 @@ def test_a_work_limit_runs_every_smaller_phase_and_names_the_others(tmp_path, fa
                             max_work=1)
 
 
+def test_a_work_limit_leaves_out_a_phase_that_the_bundle_marks_slow(tmp_path, fake, phases, monkeypatch):
+    prepared = phase.prepare(None)
+    prepared[1].program = replace(prepared[1].program, record=prepared[1].program.record | {"slow": True})
+    monkeypatch.setattr(phase, "prepare", lambda admitted: prepared)
+    monkeypatch.setattr(phase, "_cost", lambda _: 1)
+    for limit, left_out in ((None, None), (20, [phases[1]])):
+        report = phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / str(limit), sims=fake["sims"],
+                                     tools=_tools(), max_work=limit)
+        assert report["metrics"].get("larger_phases") == left_out and len(report["checks"]) == (2 if limit else 3)
+
+
 def test_a_whole_phase_baseline_measures_and_never_fails(tmp_path, fake, phases):
     result = phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / "o", sims=fake["sims"],
                                  tools=_tools(), baseline=fake["repos"]["slow"])  # fmt: skip
