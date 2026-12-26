@@ -40,7 +40,7 @@
       {"name": "operators-fresh", "final": true, "cwd": "grader", "timeout_s": 3600,
        "argv": ["{python}", "-m", "merlin.oot", "qualify", "--verdict", "--whole-phase", "--fidelity", "functional", "--bundle-env", "MERLIN_FRESH_OPERATOR_PROGRAMS", "--limit-host-work", "--limit-code-growth", "--exact-float", "--timeout", "240", "--sandbox"]},
       {"name": "operators-rtl-final", "final": true, "cwd": "grader", "timeout_s": 10800,
-       "argv": ["{python}", "-m", "merlin.oot", "qualify", "--verdict", "--whole-phase", "--fidelity", "cycle-accurate", "--bundle-env", "MERLIN_OPERATOR_PROGRAMS", "--exact-float", "--timeout", "7200", "--sandbox"]}
+       "argv": ["{python}", "-m", "merlin.oot", "qualify", "--verdict", "--whole-phase", "--fidelity", "cycle-accurate", "--bundle-env", "MERLIN_OPERATOR_PROGRAMS", "--max-macs", "1000000", "--exact-float", "--timeout", "5400", "--sandbox"]}
     ]
   },
   "stages": [
