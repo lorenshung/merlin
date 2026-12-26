@@ -1,4 +1,5 @@
 import random
+from collections import Counter
 from dataclasses import replace
 
 import numpy as np
@@ -11,7 +12,7 @@ from merlin.testgen.support.registry import (  # noqa: E402
     optioned, probe_shapes, rescaled, resized, runs, screen, told_apart, widened, workload_calls,
 )
 from merlin.contracts import load_design  # noqa: E402
-from merlin.testgen.support.generate import _telling  # noqa: E402
+from merlin.testgen.support.generate import _outcome, _telling  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
     LIMIT_ELEMENTS, _draw, _limit_calls, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
     search, tile_edge,
@@ -333,6 +334,29 @@ def test_the_windows_of_a_told_pool_overlap_and_each_option_changes_alone():
     assert changed == {"ceil_mode": (*pool.args[:4], not ceil, counted, divisor),
                        "count_include_pad": (*pool.args[:5], not counted, divisor),
                        "divisor_override": (*pool.args[:6], None)}
+
+
+def test_an_average_whose_divisor_is_no_power_of_two_is_spread_over_overlapping_windows():
+    overloads = ["aten.avg_pool2d.default", "aten.avg_pool2d_backward.default"]
+    found = search(load_design("examples/designs/gemmini/spec"), overloads, jobs=2)[overloads[1]]["witnesses"]
+    assert any(record["exit"] == "scaled" and record["terms"][1] > 1 and any(np.frexp(s)[0] != 0.5 for s in record["scales"])
+               for *_, record in found)
+
+
+@pytest.mark.parametrize("window, stride, expected", [((3, 1), (2, 2), [np.float32(1 / 3)]),
+                                                      ((3, 2), (2, 1), "region_refused:rounding_decides")])
+def test_an_average_is_kept_or_reports_that_rounding_decides_it(window, stride, expected):
+    shape = 2, 17, *((7 - w) // s + 1 for w, s in zip(window, stride))
+    call = Call("aten.avg_pool2d_backward.default",
+                (Slot(shape), Slot((2, 17, 7, 7)), window, stride, (0, 0), False, True, None))
+    result = attempt(load_design("examples/designs/gemmini/spec"), call, torch.int8, torch.float32, (torch.int8, torch.int32))
+    assert (result if isinstance(result, str) else result["scales"]) == expected
+
+
+def test_a_matched_overload_also_reports_why_its_other_calls_were_refused():
+    call = Call("aten.neg.default", (Slot((3,)),))
+    row = _outcome({"witnesses": [(call, torch.int8, {})], "reasons": Counter({"region_refused:rounding_decides": 2})})
+    assert row["status"] == "matched" and row["reasons"] == {"region_refused:rounding_decides": 2}
 
 
 def test_every_factor_of_a_told_call_is_different_and_its_second_operand_repeats():

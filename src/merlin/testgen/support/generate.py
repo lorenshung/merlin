@@ -705,12 +705,12 @@ def _index(report):
 
 
 def _outcome(outcome):
-    """One overload's matches, or the reason from the furthest stage that any of its calls reached."""
+    """One overload's matches, or the reason from the furthest stage that any of its calls reached. Every refusal is counted."""
+    reasons = dict(sorted(outcome["reasons"].items()))
     if outcome["witnesses"]:
         return {"status": "matched", "matches": [
             {"call": str(call), "found_from": call.source, "computed_in": str(compute), **record}
-            for call, compute, record in outcome["witnesses"]]}
-    reasons = dict(sorted(outcome["reasons"].items()))
+            for call, compute, record in outcome["witnesses"]], "reasons": reasons}
     furthest = max(reasons, key=lambda reason: STAGES.index(reason.split(":")[0]))
     tried = STAGES.index(furthest.split(":")[0]) >= STAGES.index("eager_refused")
     return {"status": "unmatched" if tried else "untried", "reason": furthest, "reasons": reasons}
