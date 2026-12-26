@@ -318,7 +318,6 @@ def _support(args):
     from merlin.testgen.support import generate_support
     with _frontend("support"):
         report = generate_support(load_design(args.spec), args.out, args.bundle, seed=args.seed)
-    # No compiler gets a program that the frontend refuses, so it shows nothing.
     refused = {case["directory"] for case in report["cases"] if case.get("frontend_refusal")}
     note = f"{len(refused)} programs refused by the frontend"
     if args.seed is not None:

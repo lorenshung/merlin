@@ -2,8 +2,7 @@
 
 A compiler that writes out one command per tile, instead of a loop, computes the right result and produces code in
 proportion to the tensor. This check compiles the same computation at two sizes and compares the bytes of
-instructions and constants. The computations come from the design: one for each product form and each region mapping
-that the compiler accepts. Nothing is executed.
+instructions and constants. Nothing is executed.
 
 The sides of the large program are 4 times as long as those of the small one, so it needs at least 16 times the
 commands. Loops keep the size about the same, and writing out only one dimension makes it 4 times as large. The limit
@@ -37,8 +36,8 @@ SECTION = re.compile(r"\] +\S+ +([A-Z_]+) +[0-9a-f]+ [0-9a-f]+ ([0-9a-f]+) [0-9a
 
 
 def computations(design, manifest, path: Path | None = None) -> dict:
-    """``{name: side -> Program}`` for what ``manifest`` accepts, where ``side`` is the length of every dimension. ``path``
-    selects the design for the compiler, as it does when grading."""
+    """``{name: side -> Program}`` for each product form and region mapping that ``manifest`` accepts, where ``side`` is
+    the length of every dimension. ``path`` selects the design for the compiler, as it does when grading."""
 
     def product(kind):
         def program(side):

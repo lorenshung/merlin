@@ -2,9 +2,7 @@
 
 The functional simulator finishes each command at once, and the grading harness adds a fence of its own after the
 call. A program with a missing fence is therefore exact there and wrong on the hardware. This module reads the
-commands of ``forward`` from a functional Spike log and applies the rules of :mod:`merlin.oot.grading.rtlchecks`. The
-design gives the bounds, and its ``rtl-checks.json`` says what each command does. A design without that file has no
-such rules.
+commands of ``forward`` from a functional Spike log and applies the rules of :mod:`merlin.oot.grading.rtlchecks`.
 """
 
 import subprocess

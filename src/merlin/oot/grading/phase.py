@@ -59,8 +59,7 @@ static int merlin_same(const void *data, const void *expected, size_t size) {{
 
 
 def harness(dest, params, inputs, goldens, policy: FloatPolicy = FloatPolicy(), *, exact_float=False, warmup=False):
-    """Embed the captured bytes in the ELF. Compare integer and boolean outputs byte for byte (eight at a
-    time, and one element at a time only to count the wrong ones), and
+    """Embed the captured bytes in the ELF. Compare integer and boolean outputs byte for byte, and
     ``f32``/``f64`` outputs under ``policy`` (:func:`float_check`), as ``merlin.verification`` does.
 
     ``capture.bin`` holds the inputs and the expected outputs once; the ELF reads them with
