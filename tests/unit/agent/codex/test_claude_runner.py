@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -69,3 +70,13 @@ def test_a_read_only_role_cannot_edit(tmp_path):
     assert runner.sandbox()["sandbox"]["filesystem"]["denyWrite"] == [str(tmp_path)]
     argv = runner.build_argv(TurnRequest("p", None, tmp_path, 1), tmp_path / "s", tmp_path / "m")
     assert argv[argv.index("--tools") + 1] == "Bash,Read,Agent"
+
+
+def test_a_turn_starts_no_more_helpers_than_its_limit(tmp_path):
+    for limit in (0, 2):
+        turn = tmp_path / f"it's turn {limit}"
+        turn.mkdir()
+        rule, = ClaudeRunner(CodexSettings(runner="claude", helpers=limit), tmp_path, "").helper_limit(turn)["hooks"]["PreToolUse"]
+        calls = [subprocess.run(["sh", "-c", rule["hooks"][0]["command"]], capture_output=True, text=True) for _ in range(4)]
+        assert rule["matcher"] == "Agent" and [call.returncode for call in calls] == [0] * limit + [2] * (4 - limit)
+        assert str(limit) in calls[-1].stderr

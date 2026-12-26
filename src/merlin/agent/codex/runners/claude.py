@@ -61,6 +61,13 @@ class ClaudeRunner:
             "network": {"allowedDomains": ["*"] if s.network else []},
         }}  # fmt: skip
 
+    def helper_limit(self, turn_dir: Path) -> dict[str, Any]:
+        """A hook that lets the turn start ``helpers`` agents in all. Each start takes one directory of ``turn_dir``."""
+        limit, taken = self.settings.helpers, shlex.quote(str(turn_dir.resolve() / "helper-"))
+        command = (f"for i in $(seq {limit}); do mkdir {taken}$i 2>/dev/null && exit 0; done; "
+                   f"echo 'This turn has started all of its {limit} helpers. Do the work yourself.' >&2; exit 2")
+        return {"hooks": {"PreToolUse": [{"matcher": "Agent", "hooks": [{"type": "command", "command": command}]}]}}
+
     def mcp_config(self) -> dict[str, Any]:
         servers = {}
         for server in self.settings.tools.mcp:
@@ -116,7 +123,7 @@ class ClaudeRunner:
         turn_dir = request.turn_dir
         turn_dir.mkdir(parents=True, exist_ok=True)
         settings_path, mcp_path = turn_dir / "settings.json", turn_dir / "mcp.json"
-        settings_path.write_text(json.dumps(self.sandbox(), indent=2))
+        settings_path.write_text(json.dumps(self.sandbox() | self.helper_limit(turn_dir), indent=2))
         mcp_path.write_text(json.dumps(self.mcp_config(), indent=2))
         (turn_dir / "prompt.md").write_text(request.prompt)
         argv = self.build_argv(request, settings_path, mcp_path)

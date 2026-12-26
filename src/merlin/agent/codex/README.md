@@ -7,7 +7,7 @@ The Codex adapter runs one author or reviewer turn in a workspace. The CLI runne
 | `codex.runner` | Select `exec`, `sdk` or `claude` |
 | `codex.cli_version` | Require a particular CLI version for reproducibility |
 | `codex.thread` | Resume the conversation across rounds or start a fresh thread each round |
-| `codex.helpers` | Set the number of concurrent helper agents |
+| `codex.helpers` | Set the number of helper agents: at the same time with Codex, in one turn with Claude Code |
 | `codex.deny_read` and `codex.network` | Constrain the workspace permission profile |
 
 A change to model, tools or other thread configuration starts a new thread. Each turn directory includes `prompt.md`, normalized events and `final.json`. Usage is a lower bound when a runner or helper cannot report all token counts.
