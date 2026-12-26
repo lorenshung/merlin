@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import math
 import multiprocessing
 import os
+import random
+import resource
 import time
 import traceback
 import warnings
 from collections import Counter
+from dataclasses import replace
 from functools import partial
 from multiprocessing import connection
 
@@ -19,9 +23,15 @@ from merlin.compiler.frontend import ir
 from merlin.compiler.interface.regions import RegionRefused, decode, matches
 from merlin.verification import reference
 from merlin.verification.design_reference import region as region_reference
+from merlin.verification.tile import exact_words
 
-REFUSED_IMPORTS = 2
+REFUSED_IMPORTS = 4
 WITNESSES = 2
+PROBED = 8
+MEMORY_BYTES = 8 << 30  # Of one worker. Some PyTorch kernels fill any size that an integer argument asks for.
+LIMIT_ELEMENTS = 1 << 21  # Of all the inputs and results of a call that crosses a hardware limit.
+DRAWN = 3
+DRAWN_TRIES = 24
 TIMEOUT_S = 60
 
 
@@ -33,16 +43,44 @@ def probe_types(design):
     return (min(bits), max(bits)) if bits else None
 
 
-def inputs(call, bits):
-    """Full-range values that differ between slots."""
-    rng = np.random.default_rng(42)
-    limit = 1 << (bits - 1)
-    return [rng.integers(-limit, limit, size=s.shape, dtype=f"int{bits}") for s in call.slots() if s.role == "data"]
+def tile_edge(design):
+    return max(m["row_elements"] for m in design.software["memories"].values())
+
+
+def longest_transfer(design):
+    """The most narrow elements that one move between host and local memory carries, when the design states it."""
+    size = ((design.configuration or {}).get("constants") or {}).get("DMA_MAX_BYTES")
+    return size and size * 8 // probe_types(design)[0]
+
+
+def inputs(call, bits, wide=None):
+    """Full-range values that differ between slots, or the smallest value everywhere. A wide slot has ``wide`` bits.
+
+    An input with room for every value of its type holds each one.
+    """
+    rng = np.random.default_rng(call.seed)
+    slots = [(s.shape, wide if s.wide else bits) for s in call.slots() if s.role == "data"]
+    if call.lowest:
+        return [np.full(shape, -1 << (width - 1), f"int{width}") for shape, width in slots]
+
+    def drawn(shape, width):
+        low, high, size = -1 << (width - 1), 1 << (width - 1), math.prod(shape)
+        if size < high - low:
+            return rng.integers(low, high, size=shape, dtype=f"int{width}")
+        return rng.permutation(np.resize(np.arange(low, high, dtype=f"int{width}"), size)).reshape(shape)
+
+    return [drawn(*slot) for slot in slots]
+
+
+def float_inputs(call, step):
+    """Multiples of a quarter of ``step``, from beyond one end of the range [-1, 1) to beyond the other."""
+    rng, limit = np.random.default_rng(call.seed), round(5 / step)
+    return [np.asarray(rng.integers(-limit, limit, size=s.shape) / 4 * step, np.float32)
+            for s in call.slots() if s.role == "data"]
 
 
 def exact(actual, expected):
-    return len(actual) == len(expected) and all(
-        a.dtype == b.dtype and np.array_equal(a, b) for a, b in zip(actual, expected, strict=True))
+    return len(actual) == len(expected) and all(map(exact_words, actual, expected))
 
 
 def classify_region(design, module):
@@ -63,7 +101,65 @@ def classify_region(design, module):
         "scales": sorted({float(s) for scale in scales for s in (scale.min(), scale.max())}),
         "relu": any(r.relu for r in regions),
         "inputs": len(block.args),
+        "plain": not counts.any() or all(map(_identity, regions)),
+        "hidden": sorted(set(range(len(block.args))) - {int(i) for r in regions for i in np.unique(r.linear.operand)}),
     }
+
+
+def _identity(region):
+    """Whether the result holds the elements of one input unchanged and in order."""
+    linear, order = region.linear, np.arange(region.linear.rows)
+    return bool(np.array_equal(linear.row, order) and np.array_equal(linear.column, order) and not region.relu
+                and (linear.operand == linear.operand[:1]).all() and (linear.weight == 1).all()
+                and not linear.constant.any() and (region.scale is None or (region.scale == 1).all()))
+
+
+def _stores(design):
+    """Each local memory with its rows, the elements in one, and whether it holds sums."""
+    formats = design.numerics["formats"]
+    _, wide = probe_types(design)
+    for name, memory in design.software["memories"].items():
+        bits = formats[memory["format"]]["bits"]
+        yield name, memory["bytes"] * 8 // (bits * memory["row_elements"]), memory["row_elements"], bits == wide
+
+
+def _partial_bits(design):
+    """The widths of the running sums that a multiply-accumulate array keeps."""
+    formats = design.numerics["formats"]
+    return {formats[r["partial_sum"]]["bits"] for r in design.numerics["reductions"].values()}
+
+
+def _past(design, arrays, results):
+    """The hardware limits that this program crosses: a store that one argument or result overfills, and a sum's width."""
+    crossed = []
+    for name, rows, width, sums in _stores(design):
+        for role, held in [("result", results)] if sums else [("input", arrays)]:
+            crossed += [f"{name}:{role}{i}" for i, a in enumerate(held)
+                        if a.ndim and math.prod(a.shape[:-1]) * math.ceil(a.shape[-1] / width) > rows]
+    peak = max((abs(int(e)) for a in results if a.dtype.kind == "i" and a.size for e in (a.min(), a.max())), default=0)
+    return crossed + [f"partial_sum:{bits}" for bits in sorted(_partial_bits(design)) if peak >= 1 << (bits - 1)]
+
+
+def _limit_calls(design, call):
+    """Small versions of a probed call that may cross one hardware limit each, by one long axis.
+
+    An operator that needs its other axes, like a convolution, gets only a longer first axis of its first input, and so
+    does one whose other input would grow with that axis.
+    """
+    from merlin.testgen.support.registry import lengthened, resized, tile_axes
+
+    narrow, _ = probe_types(design)
+    axes = tile_axes(tile_edge(design))
+    for bits in _partial_bits(design):
+        for axis in axes:
+            yield replace(resized(call, {axis: 1 << (bits - 1) - 2 * (narrow - 1)}), lowest=True)
+    for _, rows, _, _ in _stores(design):
+        for axis in axes:
+            yield resized(call, dict.fromkeys(axes, 1) | {axis: rows + 1})
+    for _, rows, width, sums in _stores(design):
+        first = next((s.shape for s in call.slots() if s.role == "data" and len(s.shape) > 1), None)
+        if first and not sums:
+            yield lengthened(call, rows // (math.prod(first[1:-1]) * math.ceil(first[-1] / width)) + 1)
 
 
 def _classify(design, module, sites, overload):
@@ -80,43 +176,118 @@ def _classify(design, module, sites, overload):
     return None, "region_refused:" + record.get("refusal", "no_row_admits")
 
 
-def attempt(design, call, narrow, compute, held):
-    """Import one call and classify it. Returns a record, or the reason for the first stage that refused it."""
+def program(call, narrow, compute, form="raw"):
+    """The program that makes this call in one of four forms, and its inputs.
+
+    ``raw`` reads narrow integers and returns integers, ``returned`` reads ``compute`` integers and returns what
+    PyTorch does, and ``boundary`` reads and returns floats that stand for narrow integers. ``wide`` reads ``compute``
+    integers in the wide slots and narrow ones in the others, and returns what PyTorch does.
+    """
+    import torch
+
+    from merlin.testgen.support.registry import FloatBoundary, Program, Returned, Typed
+
+    if form == "wide":
+        return Typed(call), inputs(call, torch.iinfo(narrow).bits, torch.iinfo(compute).bits)
+    if form == "boundary":
+        model = FloatBoundary(call, narrow)
+        return model, float_inputs(call, model.step)
+    if form == "returned":
+        return Returned(call, narrow, compute), inputs(call, torch.iinfo(compute).bits)
+    return Program(call, narrow, compute), inputs(call, torch.iinfo(narrow).bits)
+
+
+def eager(model, args):
+    """What PyTorch returns, and how it was computed.
+
+    A call without an integer kernel runs in binary64, which adds and multiplies integers below 2**53 exactly.
+    """
+    import torch
+
+    from merlin.testgen.support.registry import Program, accept
+
+    with torch.no_grad():
+        try:
+            result = model(*args)
+            return [v.numpy() for v in (result if isinstance(result, tuple) else (result,))], "pytorch_eager"
+        except RuntimeError:
+            if not isinstance(model, Program) or model.compute.is_floating_point:
+                raise
+            wide = [v.numpy() for v in Program(model.call, model.narrow, torch.float64).results(*args)]
+            types = [str(dtype).removeprefix("torch.") for _, dtype in
+                     accept(model.call, (model.compute,), Counter())[model.compute]]
+            results = [v.astype(dtype) for v, dtype in zip(wide, types, strict=True)]
+            if not all(np.abs(v).max(initial=0) < 2.0**53 and np.array_equal(v, r) for v, r in zip(wide, results, strict=True)):
+                raise
+            return results, "pytorch_eager_binary64"
+
+
+def attempt(design, call, narrow, compute, held, *, form="raw", record=None):
+    """Import one call and classify it. Returns a record, or the reason for the first stage that refused it.
+
+    With a ``record`` of the same computation, only the values are checked.
+    """
     import torch
     from m2m.api import convert
 
-    from merlin.testgen.support.registry import Program
-
-    arrays = inputs(call, torch.iinfo(narrow).bits)
-    args = tuple(torch.from_numpy(a.copy()) for a in arrays)
     stage = "eager"
     try:
-        with torch.no_grad():
-            model = Program(call, narrow, compute)
-            if not all(torch.isfinite(v).all() for v in model.results(*args)):
-                return "nonfinite_result"
-            result = model(*args)
-        results = result if isinstance(result, tuple) else (result,)
-        if foreign := {str(v.dtype) for v in results} - {str(t) for t in held}:
+        model, arrays = program(call, narrow, compute, form)
+        args = tuple(torch.from_numpy(a.copy()) for a in arrays)
+        results, _ = eager(model, args)
+        if form == "raw" and compute.is_floating_point and not all(torch.isfinite(v).all() for v in model.results(*args)):
+            return "nonfinite_result"
+        if form == "raw" and (foreign := {str(v.dtype) for v in results} - _result_types(held)):
             return "result_type:" + "+".join(sorted(foreign))
-        eager = [v.numpy() for v in results]
         stage = "export"
         converted = convert(torch.export.export(model, args), args)
         if converted.opaque_calls:
             return "frontend_opaque:" + "+".join(sorted(converted.opaque_calls))
         converted.module.verify()
-        stage = "discovery"
-        regions, record = _classify(design, converted.module, converted.original_aten_sites, call.overload)
-        if isinstance(record, str):
-            return record
+        regions = None
+        if record is None:
+            stage = "discovery"
+            regions, record = _classify(design, converted.module, converted.original_aten_sites, call.overload)
+            if isinstance(record, str):
+                return record
         stage = "mlir_execution"
-        if not exact(reference.evaluate(converted.module, arrays), eager):
+        if not exact(reference.evaluate(converted.module, arrays), results):
             return "mlir_numerical_mismatch"
-        if regions is not None and not exact(region_reference(design, regions, arrays), eager):
+        if regions is not None and not exact(region_reference(design, regions, arrays), results):
             return "reference_numerical_mismatch"
-        return record
+        written = [*sorted({op.name for op in converted.module.walk()}), *(str(a.dtype) for a in arrays), "->",
+                   *(str(r.dtype) for r in results)]
+        rows = [a.shape[-1] for a in (*arrays, *results) if a.size and a.ndim]
+        return record | {"form": form, "past": _past(design, arrays, results),
+                         "long": max(rows, default=0) > (longest_transfer(design) or math.inf), "written_as": " ".join(written),
+                         "small": min((max(a.shape) for a in (*arrays, *results) if a.ndim), default=1) <= tile_edge(design)}
     except Exception as error:
         return f"{stage}_refused:{type(error).__name__}"
+
+
+def _result_types(held):
+    """The types a program may return. PyTorch adds narrow integers in int64 unless the call names a type."""
+    return {str(t).removeprefix("torch.") for t in held} | {"int64"}
+
+
+def _float_forms(design, narrow, wide, found):
+    """The float forms of the calls that compute one float from one input element.
+
+    The rounded form shows which mapping scales the element. PyTorch itself returns the unrounded float.
+    """
+    import torch
+
+    from merlin.testgen.support.registry import accept
+
+    for call, compute, record in found:
+        if compute != torch.float32 or max(record.get("terms", (2,))) != 1:
+            continue
+        typed = [t for t, signature in accept(call, (narrow, wide), Counter()).items()
+                 if [dtype for _, dtype in signature] == [torch.float32]]
+        for form, dtype in [("returned", t) for t in typed] + [("boundary", compute)] * bool(typed):
+            result = attempt(design, call, narrow, dtype, (narrow, wide), form=form, record=record)
+            if not isinstance(result, str):
+                yield call, dtype, result
 
 
 def _screen(config, overload):
@@ -127,15 +298,22 @@ def _screen(config, overload):
 
 
 def _probe(design, types, item):
-    """Try the calls of one overload every way until enough have a mapping or their kind keeps being refused."""
-    from merlin.testgen.support.registry import accept
+    """Try the calls of one overload every way until enough have a mapping or their kind keeps being refused.
+
+    A plain call returns its input unchanged or reads none. Enough means two calls that are not plain, that read every
+    input, and that together show two kinds of computation. The most telling call is tried again with integers that a
+    lowering cannot ignore or swap, with a row longer than one transfer, with wide inputs, and with each scalar that rounds.
+    """
+    from merlin.testgen.support.registry import accept, rescaled, widened
 
     _, calls = item
     narrow, wide, _ = types
-    found, reasons, refused = [], Counter(), Counter()
-    for call in calls:
-        if len({c for c, _, _ in found}) >= WITNESSES:
+    found, reasons, refused, tried = [], Counter(), Counter(), 0
+    for call in sorted(calls, key=lambda call: any(slot.role != "data" for slot in call.slots())):
+        told = [(c, _kind(record)) for c, _, record in found if not (record.get("plain") or record.get("hidden"))]
+        if tried == PROBED or told and all(len(set(column)) >= WITNESSES for column in zip(*told, strict=True)):
             break
+        tried += bool(found)
         roles = tuple(slot.role for slot in call.slots())
         for compute in accept(call, types, Counter()):
             if refused[compute, roles] >= REFUSED_IMPORTS:
@@ -146,11 +324,89 @@ def _probe(design, types, item):
                 refused[compute, roles] += not result.startswith(("eager", "nonfinite", "result_type"))
             else:
                 found.append((call, compute, result))
-    return found, reasons
+    found.sort(key=lambda witness: (witness[2].get("plain", False), bool(witness[2].get("hidden")), witness[2]["small"],
+                                    -_kind(witness[2])[-1]))
+    told = _tell_apart(design, types, found[0][0], reasons) if found else []
+    for call in rescaled(found[0][0]) if found else ():
+        for compute in accept(call, types, Counter()):
+            result = attempt(design, call, narrow, compute, (narrow, wide))
+            if isinstance(result, str):
+                reasons[result] += 1
+            else:
+                found.append((call, compute, result))
+    typed = []
+    for call in widened(found[0][0]) if found else ():
+        result = attempt(design, call, narrow, wide, (narrow, wide), form="wide")
+        if isinstance(result, str):
+            reasons[result] += 1
+        else:
+            typed.append((call, wide, result))
+    found = [*told, *found, *typed, *_lengthened(design, types, [*told, *found])]
+    return [*found, *_float_forms(design, narrow, wide, found)], reasons
+
+
+def _tell_apart(design, types, call, reasons):
+    """The first way of running this call with telling integers in every argument, or else in one argument at a time."""
+    from merlin.testgen.support.registry import accept, resolve, runs, told_apart
+
+    narrow, wide, _ = types
+    names = [argument.name for argument in resolve(call.overload)._schema.arguments]
+    found = []
+    for only in (None, *names):
+        if only and found and found[0][2]["told"] == names:
+            break
+        apart = told_apart(call, lambda c: runs(c, types), only=only)
+        for compute in accept(apart, types, Counter()) if apart is not call else ():
+            result = attempt(design, apart, narrow, compute, (narrow, wide))
+            if not isinstance(result, str):
+                found.append((apart, compute, result | {"told": [only] if only else names}))
+                break
+            reasons[result] += 1
+    return found
+
+
+def _lengthened(design, types, witnesses):
+    """The first witness that still has a mapping with an axis so long that one transfer cannot move a row."""
+    from merlin.testgen.support.registry import WORKLOAD_ELEMENTS, resized
+
+    narrow, wide, _ = types
+    longest = longest_transfer(design)
+    for call, compute, record in witnesses[:WITNESSES] if longest else ():
+        for size in sorted({slot.shape[-1] for slot in call.slots() if slot.shape}):
+            longer = resized(call, {size: longest + size})
+            if sum(math.prod(slot.shape) for slot in longer.slots()) > WORKLOAD_ELEMENTS:
+                continue
+            result = attempt(design, longer, narrow, compute, (narrow, wide))
+            if not isinstance(result, str) and result["long"]:
+                return [(longer, compute, result | {k: record[k] for k in ("told",) if k in record})]
+    return []
+
+
+def _probe_empty(design, types, call):
+    """The witnesses of this call with an empty input. PyTorch crashes on some, so they run apart from other calls."""
+    from merlin.testgen.support.registry import accept, emptied
+
+    narrow, wide, _ = types
+    found = []
+    for empty in emptied(call):
+        for compute in accept(empty, types, Counter()):
+            result = attempt(design, empty, narrow, compute, (narrow, wide))
+            if not isinstance(result, str):
+                found.append((empty, compute, result | {"empty": True}))
+                break
+    return found
+
+
+def _kind(record):
+    """The mapping, its exit, and whether one result element combines several input elements."""
+    return record["mapping"], record["exit"], max(record.get("terms", (2,))) > 1
 
 
 def isolated(function, items, jobs, timeout=TIMEOUT_S):
-    """Map in worker processes. An item that kills or stalls its worker yields ``"worker_lost"`` instead of a result."""
+    """Map in worker processes.
+
+    An item that kills or stalls its worker, or needs too much memory, yields ``"worker_lost"`` instead of a result.
+    """
     context = multiprocessing.get_context("spawn")
     results, pending, live = [None] * len(items), list(enumerate(items))[::-1], {}
 
@@ -202,6 +458,7 @@ def isolated(function, items, jobs, timeout=TIMEOUT_S):
 def _serve(function, pipe):
     import torch
 
+    resource.setrlimit(resource.RLIMIT_DATA, (MEMORY_BYTES, MEMORY_BYTES))
     os.dup2(os.open(os.devnull, os.O_WRONLY), 2)  # PyTorch prints a native warning for most probed calls.
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True, warn_only=True)  # Fills uninitialized results with NaN.
@@ -211,20 +468,22 @@ def _serve(function, pipe):
             pipe.send(("started", None))
             try:
                 reply = "done", function(item)
+            except MemoryError:
+                reply = "done", "worker_lost"
             except Exception:
                 reply = "raised", traceback.format_exc()
         pipe.send(reply)
 
 
-def search(design, overloads=None, *, jobs=None):
-    """Find witnesses for each overload, by default for the whole registry.
+def search(design, overloads=None, *, jobs=None, sites=()):
+    """Find witnesses for each overload, by default for the whole registry, and for the calls at workload ``sites``.
 
     Returns ``{overload: {"witnesses": [(call, compute, record)], "reasons": {reason: count}}}``.
     A search of some overloads can miss arguments that only the gradient of an omitted one supplies.
     """
     import torch
 
-    from merlin.testgen.support.registry import functional_schemas, join_traced
+    from merlin.testgen.support.registry import functional_schemas, join_traced, workload_calls
 
     if overloads is None:
         _, overloads, _ = functional_schemas()
@@ -234,13 +493,13 @@ def search(design, overloads=None, *, jobs=None):
         return {}
     narrow, wide = (getattr(torch, f"int{b}") for b in bits)
     types = (narrow, wide, torch.float32)
-    tile = max(m["row_elements"] for m in design.software["memories"].values())
-    screened = isolated(partial(_screen, (tile, types, (wide,))), overloads, jobs)
+    screened = isolated(partial(_screen, (tile_edge(design), types, (wide,))), overloads, jobs)
     outcomes = {o: {"witnesses": [], "reasons": Counter({s: 1} if isinstance(s, str) else s.refusals)}
                 for o, s in zip(overloads, screened, strict=True)}
     calls = join_traced({o: s for o, s in zip(overloads, screened, strict=True) if not isinstance(s, str)})
     probe = partial(_probe, design, types)
     items = [(o, c) for o, c in calls.items() if c]
+    items += [(call.overload, [call]) for call in workload_calls(sites)[0] if call.overload in outcomes]
     retry = []
     for (overload, tried), result in zip(items, isolated(probe, items, jobs), strict=True):
         if isinstance(result, str):
@@ -249,7 +508,88 @@ def search(design, overloads=None, *, jobs=None):
             _merge(outcomes[overload], result)
     for (overload, _), result in zip(retry, isolated(probe, retry, jobs), strict=True):
         _merge(outcomes[overload], ([], Counter({result: 1})) if isinstance(result, str) else result)
+    matched = [(o, next(call for call, _, record in found["witnesses"] if "told" not in record))
+               for o, found in outcomes.items() if found["witnesses"]]
+    emptied = isolated(partial(_probe_empty, design, types), [call for _, call in matched], jobs)
+    for (overload, _), result in zip(matched, emptied, strict=True):
+        outcomes[overload]["witnesses"] += [] if isinstance(result, str) else result
     return outcomes
+
+
+def limit_witnesses(design, found):
+    """For each mapping and exit, the ways that the first probed call able to crosses a hardware limit.
+
+    An operator with a tile mapping holds an operand in local memory, so each one of these crosses the limits itself.
+    """
+    import torch
+
+    from merlin.testgen.support.registry import elements
+
+    if not found:
+        return
+    narrow, wide = (getattr(torch, f"int{b}") for b in probe_types(design))
+    crossed = set()
+    for call, compute, record in found:
+        mapped = record["mapping"], record["exit"]
+        tiled = call.overload if record["mapping"] in design.software["mappings"] else None
+        if (*mapped, tiled) in crossed or call.source == "workload" or "empty" in record:
+            continue
+        for limited in _limit_calls(design, call):
+            if not 0 < elements(limited, compute) <= LIMIT_ELEMENTS:
+                continue
+            result = attempt(design, limited, narrow, compute, (narrow, wide))
+            if not isinstance(result, str) and result["past"] and (result["mapping"], result["exit"]) == mapped:
+                if not tiled or any(":input" in limit for limit in result["past"]):
+                    crossed.add((*mapped, tiled))
+                yield limited, compute, result | {"tiled": tiled}
+
+
+def fresh_draws(design, outcomes, seed, jobs):
+    """Random calls of every matched overload, and why others were not kept, as ``{reason: {overload: count}}``.
+
+    The same seed gives the same calls.
+    """
+    items = [(overload, outcome["witnesses"]) for overload, outcome in outcomes.items() if outcome["witnesses"]]
+    results = isolated(partial(_draw, design, seed), items, jobs or cpu_pool.capacity(), timeout=300)
+    if lost := [overload for (overload, _), result in zip(items, results, strict=True) if isinstance(result, str)]:
+        raise RuntimeError("the draw lost its worker on " + ", ".join(lost))
+    refused = {}
+    for (overload, _), (_, reasons) in zip(items, results, strict=True):
+        for reason, count in reasons.items():
+            refused.setdefault(reason, {})[overload] = count
+    return [witness for found, _ in results for witness in found], refused
+
+
+def _draw(design, seed, item):
+    import torch
+
+    from merlin.testgen.support.registry import drawn, runs, told_apart
+
+    overload, witnesses = item
+    empty = [witness for witness in witnesses if "empty" in witness[2]]
+    full = [witness for witness in witnesses if witness[2]["form"] in ("raw", "wide") and "empty" not in witness[2]]
+    full = [witness for witness in full if not witness[2]["small"]] or full
+    rng, found, reasons = random.Random(f"{seed}/{overload}"), [], Counter()
+    narrow, wide = (getattr(torch, f"int{b}") for b in probe_types(design))
+    for pool, wanted in ((full, DRAWN), (empty, 1)):
+        made = []
+        for _ in range(DRAWN_TRIES if pool else 0):
+            call, compute, record = rng.choice(pool)
+            call = drawn(call, rng, tile_edge(design), longest_transfer(design))
+            if rng.random() < 0.5:
+                call = replace(told_apart(call, lambda c: runs(c, (narrow, wide, torch.float32)), rng), source="draw")
+            result = attempt(design, call, narrow, compute, (narrow, wide), form=record["form"])
+            if not isinstance(result, str) and result.get("hidden") and not record.get("hidden"):
+                result = "input_not_read"
+            if isinstance(result, str):
+                reasons[result] += 1
+            else:
+                made.append((call, compute, result))
+            if len(made) == wanted:
+                break
+        reasons["too_few_calls"] += bool(pool) and wanted - len(made)
+        found += made
+    return [*found, *_float_forms(design, narrow, wide, found)], +reasons
 
 
 def _merge(outcome, result):

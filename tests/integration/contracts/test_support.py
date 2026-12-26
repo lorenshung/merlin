@@ -1,6 +1,7 @@
 """Search ATen without using the application's case roster."""
 
 import json
+import math
 from copy import deepcopy
 from pathlib import Path
 
@@ -72,6 +73,42 @@ def test_every_overload_has_a_mapping_or_a_reason(searched):
         assert mapping in {match["mapping"] for match in overloads[name]["matches"]}, overloads[name]
     for name, (status, reason) in REFUSED.items():
         assert overloads[name]["status"] == status and overloads[name]["reason"].startswith(reason or ""), overloads[name]
+
+
+def test_the_kept_calls_round_and_overfill_each_store_and_running_sum(design, searched):
+    out, report = searched
+    rows = [row for row in report["cases"] if row["source"] in ("region", "operator_family")]
+    factors = [scale for row in rows if row["overload"] == "aten.mul.Scalar" for scale in row["region"].get("scales", ())]
+    assert any(math.frexp(factor)[0] != 0.5 for factor in factors)
+    inputs, sums = [], []
+    for row in rows:
+        with np.load(out / row["directory"] / "tensors.npz") as tensors:
+            inputs += [tensors[f"arg{i}"] for i in range(row["arguments"])]
+            sums += [tensors[f"out{i}"] for i in range(row["outputs"]) if tensors[f"out{i}"].dtype == np.int32]
+
+    def overfills(store, values):
+        memory = design.memory(store)
+        lines = [math.prod(v.shape[:-1]) * math.ceil(v.shape[-1] / memory["row_elements"]) for v in values if v.ndim]
+        return max(lines) * memory["row_bytes"] > memory["bytes"]
+
+    assert overfills("scratchpad", inputs) and overfills("accumulator", sums)
+    (partial_sum,) = {rule["partial_sum"] for rule in design.numerics["reductions"].values()}
+    limit = 1 << (design.numerics["formats"][partial_sum]["bits"] - 1)
+    assert any(np.abs(value.astype(np.int64)).max() >= limit for value in sums)
+
+
+def test_the_kept_calls_include_int64_float_and_empty_values(searched):
+    out, report = searched
+    seen = set()
+    for row in report["cases"]:
+        if row["source"] not in ("region", "operator_family"):
+            continue
+        with np.load(out / row["directory"] / "tensors.npz") as tensors:
+            arrays = [tensors[f"arg{i}"] for i in range(row["arguments"])]
+            seen |= {(row["overload"], row["form"], str(tensors[f"out{i}"].dtype)) for i in range(row["outputs"])}
+            seen |= {(row["overload"], "empty") for a in arrays if not a.size}
+    assert ("aten.sum.default", "raw", "int64") in seen and ("aten.sum.default", "empty") in seen
+    assert {("aten.div.Scalar", form, "float32") for form in ("returned", "boundary")} <= seen
 
 
 def test_every_derived_obligation_is_satisfied(design, searched):

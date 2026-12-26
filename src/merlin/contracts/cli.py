@@ -82,6 +82,7 @@ def register(subparsers):
     support.add_argument("spec", type=Path)
     support.add_argument("--out", required=True, type=Path)
     support.add_argument("--bundle", action="append", type=Path, default=[], help="also analyze this captured workload")
+    support.add_argument("--seed", type=int, help="draw random calls of the matched overloads instead, for a final grade")
     support.set_defaults(func=_checked(_support))
     study = subparsers.add_parser("capture", help="capture and analyze the workload selected in app.py")
     study.add_argument("spec", type=Path)
@@ -297,11 +298,17 @@ def _eqsat(args):
 def _support(args):
     from merlin.testgen.support import generate_support
     try:
-        report = generate_support(load_design(args.spec), args.out, args.bundle)
+        report = generate_support(load_design(args.spec), args.out, args.bundle, seed=args.seed)
     except ModuleNotFoundError as error:
         if error.name not in ("torch", "m2m"):
             raise
         raise ValueError("run support in the model2MLIR/PyTorch capture environment with Merlin installed") from error
+    if args.seed is not None:
+        checked = sum(case["status"] == "checked" for case in report["cases"])
+        print(f"{args.out / 'support.json'}: {checked}/{len(report['cases'])} drawn calls checked")
+        if undrawn := sorted({*report["matched_overloads"]} - {case["overload"] for case in report["cases"]}):
+            print("no legal draw for " + ", ".join(undrawn))
+        return 0 if report["cases"] and checked == len(report["cases"]) else 1
     obligations = [o for m in report["mappings"] for o in m["obligations"]]
     satisfied = sum(o["status"] == "satisfied" for o in obligations)
     print(f"{args.out / 'support.json'}: {satisfied}/{len(obligations)} obligations satisfied")

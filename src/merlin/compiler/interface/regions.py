@@ -15,7 +15,7 @@ import numpy as np
 from xdsl.dialects import arith, func, tensor
 from xdsl.dialects.builtin import (
     AffineMapAttr, DenseIntOrFPElementsAttr, FixedBitwidthType, Float32Type, Float64Type, FloatAttr, IndexType,
-    IntegerAttr, IntegerType, TensorType, f32, i1, i8, i32,
+    IntegerAttr, IntegerType, TensorType, f32, i1, i8, i32, i64,
 )
 from xdsl.dialects.linalg.abstract_ops import LinalgStructuredOperation
 from xdsl.dialects.linalg.attrs import IteratorTypeAttr
@@ -146,7 +146,7 @@ def _shape(typ):
 
 def _size(typ):
     shape = _shape(typ)
-    if min(shape, default=1) < 1:
+    if min(shape, default=0) < 0:
         raise RegionRefused("unsupported_shape", detail=shape)
     _bounded(math.prod(shape))
     return math.prod(shape)
@@ -601,6 +601,8 @@ class _Decoder:
             env = {id(value): np.arange(start, end).reshape(_shape(value.type))
                    for value, start, end in zip(op.operands, starts, starts[1:])}
             at = reference.evaluate_op(op, env)[0].ravel()
+        if not at.size:
+            return _take(parts[0], at)
         first, last = np.searchsorted(starts, (at.min(), at.max()), side="right") - 1
         if first == last:
             return _take(parts[first], at - starts[first])
@@ -673,8 +675,10 @@ class _Decoder:
         return _Case(rows, unit, sums, result(sums), _gain(shared.tail) / 2.0**value.shift)
 
     def region(self, value, result):
-        """Match one result with a copy or a declared exit."""
+        """Match one result with a copy or a declared exit. A wider integer than the exit's holds an exact sum."""
         element, cases = _element(result), None
+        if not value.constant.size:
+            raise RegionRefused("unsupported_shape", detail=_shape(result))
         if value.tail is not None:
             cases = self.cases(value)
             if all(np.array_equal(case.unit * case.sums, case.values) for case in cases):
@@ -688,7 +692,9 @@ class _Decoder:
         for name, binding in exits.items():
             readout = self.design.numerics["readouts"][name]
             bits = _bits(self.design, readout["output"])
-            if element != IntegerType(bits) or readout["steps"] not in ([], SCALED):
+            widened = (not readout["steps"] and isinstance(element, IntegerType) and element.width.data > bits
+                       and not value.wraps and self.fits(value, IntegerType(bits)))
+            if not (element == IntegerType(bits) or widened) or readout["steps"] not in ([], SCALED):
                 continue
             row, operand, column, weight = value.terms
             constant = _integers(value.constant)
@@ -772,11 +778,12 @@ def matches(design, regions, input_types):
     return names
 
 
-def emit(design, result_shape, taps, accesses, input_types, *, constant=0, exit=COPY, scale=None, relu=False):
+def emit(design, result_shape, taps, accesses, input_types, *, constant=0, exit=COPY, scale=None, relu=False,
+         widened=False):
     """Build a body from affine accesses.
 
     A copy overlays its accesses in order on ``constant``. Any other exit adds them to ``constant`` over every tap and
-    applies the declared readout. A copy without inputs is a byte tensor.
+    applies the declared readout. A copy without inputs is a byte tensor. ``widened`` returns the sums as i64.
     """
     copied = exit == COPY
     if copied:
@@ -818,8 +825,15 @@ def emit(design, result_shape, taps, accesses, input_types, *, constant=0, exit=
         [IteratorTypeAttr.parallel()] * len(result_shape) + [IteratorTypeAttr.reduction()] * len(taps), [result.type])
     if scale is not None:
         result = _scaled(block, result, scale, _bits(design, readout["output"]), relu)
+    if widened:
+        identity = AffineMap.identity(len(result_shape))
+        result = _tensor_map(block, [result], i64, _extend, input_maps=[identity])
     block.add_op(func.ReturnOp(result))
     return block
+
+
+def _extend(body):
+    body.add_op(YieldOp(Scalar(body).emit(arith.ExtSIOp, body.args[0], i64)))
 
 
 def _read(b, source, access, dims, index):
@@ -885,6 +899,8 @@ def draw(design, name, exit, rng, max_dim):
         options = {"constant": rng.choice((0, rng.randint(-128, 127))), "exit": exit}
         if not copied and design.numerics["readouts"][exit]["steps"]:
             options |= _drawn_readout(design, name, exit, rng, shape, taps, accesses, types)
+        elif not copied:
+            options["widened"] = rng.random() < 1 / 4
         block = _drawn_fill(rng, shape, shared) if filled else emit(design, shape, taps, accesses, types, **options)
         try:
             regions = decode(design, block)

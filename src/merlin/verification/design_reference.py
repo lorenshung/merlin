@@ -38,6 +38,8 @@ def region(design, regions, inputs):
     """Evaluate decoded regions one term at a time, then read each sum through its declared exit."""
     import numpy as np
 
+    from merlin.verification.reference import storage_dtype
+
     columns = [value.ravel().tolist() for value in inputs]
     results = []
     for item in regions:
@@ -53,10 +55,10 @@ def region(design, regions, inputs):
         for row, operand, column, weight in terms:
             values[row] += weight * columns[operand][column]
         readout = design.numerics["readouts"][item.exit]
-        bits = {role: design.numerics["formats"][readout[role]]["bits"] for role in ("input", "output")}
+        bits = design.numerics["formats"][readout["input"]]["bits"]
         scales = [None] * linear.rows if item.scale is None else item.scale.tolist()
-        values = [wrap(value, bits["input"], True) for value in values]
+        values = [wrap(value, bits, True) for value in values]
         values = [evaluate(design, item.exit, max(value, 0) if item.relu else value, scale=scale)
                   for value, scale in zip(values, scales, strict=True)]
-        results.append(np.array(values, dtype=f"int{bits['output']}").reshape(shape))
+        results.append(np.array(values, dtype=storage_dtype(str(item.result.element_type))).reshape(shape))
     return results

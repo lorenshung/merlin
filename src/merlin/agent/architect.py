@@ -261,8 +261,15 @@ def tool_input_problems(config: RunConfig, grant: Grant) -> list[str]:
             validate(config.public_tests)
         except (OSError, ValueError) as exc:
             problems.append(f"public study tests: {exc}")
-    if config.operator_programs is not None and not (config.operator_programs.parent / "support.json").is_file():
-        problems.append(f"{config.operator_programs}: not the programs directory of `merlin design support`")
+    if config.operator_programs is not None:
+        support = config.operator_programs.parent / "support.json"
+        if not support.is_file():
+            problems.append(f"{config.operator_programs}: not the programs directory of `merlin design support`")
+        else:
+            read = json.loads(support.read_text()).get("observations", {}).get("bundles", {})
+            problems += [f"{support}: made from the calls of {path}, which the author may not read"
+                         for path in config.private_inputs
+                         if (path / "bundle.json").is_file() and sha256_file(path / "bundle.json") in read]
     granted = set(grant.names)
     for bound in config.tool_inputs:
         problem = unbindable(bound.tool, bound.param) or bound.problem

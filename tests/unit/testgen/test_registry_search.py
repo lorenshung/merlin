@@ -1,9 +1,19 @@
+import random
+from dataclasses import replace
+
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
 
 from merlin.testgen.support.registry import (  # noqa: E402
-    Call, Program, Slot, candidate_calls, join_traced, matrix_calls, probe_shapes, screen,
+    Call, FloatBoundary, Program, Returned, Slot, candidate_calls, drawn, elements, emptied, join_traced, matrix_calls,
+    probe_shapes, rescaled, resized, runs, screen, told_apart, widened, workload_calls,
+)
+from merlin.contracts import load_design  # noqa: E402
+from merlin.testgen.support.search import (  # noqa: E402
+    LIMIT_ELEMENTS, _draw, _limit_calls, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
+    search, tile_edge,
 )
 
 TYPES = (torch.int8, torch.int32, torch.float32)
@@ -62,3 +72,271 @@ def test_matrix_calls_need_the_product_shape_and_type():
     calls, refusals = matrix_calls(names, (3, 5, 7), False, torch.float32, torch.float32)
     assert [str(op) for op in calls] == ["aten.matmul.default", "aten.mm.default"]
     assert refusals == {"meta_refused:RuntimeError": 1}
+
+
+def test_every_number_argument_also_takes_a_scalar_that_rounds():
+    call = Call("aten.add.Scalar", (Slot((4,)), 2, 1))
+    assert [c.args[1:] for c in rescaled(call)] == [(3, 1), (0.1, 1), (2, 3), (2, 0.1)]
+    assert not list(rescaled(Call("aten.permute.default", (Slot((4, 3)), (1, 0)))))
+
+
+def test_a_traced_call_that_omits_its_defaults_is_rescaled():
+    assert [c.args for c in rescaled(Call("aten.add.Scalar", (Slot((4,)), 2)))] == [(Slot((4,)), 3), (Slot((4,)), 0.1)]
+
+
+def test_a_resized_call_keeps_equal_axes_equal():
+    call = resized(Call("aten.view.default", (Slot((17, 18)), (18, 17))), {18: 5})
+    assert call.args == (Slot((17, 5)), (5, 17)) and call(torch.zeros(17, 5)).shape == (5, 17)
+
+
+def recorded(overload, *args, **kwargs):
+    signature = pytest.importorskip("m2m.coverage").signature
+    return {"overload": overload, "args": signature(args), "kwargs": signature(kwargs)}
+
+
+def test_a_workloads_calls_are_read_back_from_its_inventory_smallest_first():
+    image, step, index = torch.zeros(2, 3, 9, 9), torch.zeros(5, 4), torch.zeros(3, dtype=torch.int64)
+    calls, dropped = workload_calls([
+        recorded("aten.mean.dim", image, [2, 3], True, dtype=torch.float32),
+        recorded("aten.index_select.default", step, 0, index),
+        recorded("aten.index_select.default", step, 0, index),
+        recorded("aten.relu.default", torch.zeros(1 << 9, 1 << 9)),
+        {"overload": "aten.no_such_operator.default", "args": [], "kwargs": {}},
+    ])
+    assert [str(call) for call in calls] == [
+        "aten.index_select.default(data[5, 4], 0, index[3])",
+        "aten.mean.dim(data[2, 3, 9, 9], [2, 3], True, dtype=torch.float32)",
+    ]
+    assert dropped == {"more_than_65536_elements": {"aten.relu.default": 1},
+                       "unreadable:AttributeError": {"aten.no_such_operator.default": 1}}
+
+
+@pytest.mark.parametrize("name", ["gemmini", "atlas"])
+def test_probe_shapes_cross_the_row_of_the_designs_own_memories(name):
+    design = load_design(f"examples/designs/{name}/spec")
+    edge = max(m["row_elements"] for m in design.software["memories"].values())
+    assert tile_edge(design) == edge
+    assert all(edge < extent < 2 * edge for shape in probe_shapes(edge)[0] for extent in shape)
+
+
+def test_a_design_without_integer_memories_has_no_limit_witness():
+    design = load_design("examples/designs/atlas/spec")
+    assert search(design, ["aten.permute.default"]) == {} and not list(limit_witnesses(design, []))
+
+
+@pytest.mark.parametrize("scale", [1, 4])
+def test_limit_calls_cross_each_store_and_running_sum_of_the_design(scale):
+    design = load_design("examples/designs/gemmini/spec")
+    for memory in design.software["memories"].values():
+        memory["bytes"] //= scale
+    (m, k), (_, n) = probe_shapes(tile_edge(design))[0][:2]
+    crossed, largest = set(), 0
+    for call in _limit_calls(design, Call("aten.matmul.default", (Slot((m, k)), Slot((k, n))))):
+        lhs, rhs = inputs(call, 8)
+        found = _past(design, [lhs, rhs], [lhs.astype("int64") @ rhs.astype("int64")])
+        crossed.update(limit.partition(":")[0] for limit in found)
+        largest = max(largest, *lhs.shape) if "scratchpad:input0" in found else largest
+    assert crossed == {*design.software["memories"], "partial_sum"}
+    memory = design.software["memories"]["scratchpad"]
+    assert largest == memory["bytes"] // memory["row_elements"] + 1
+
+
+def test_every_operator_that_holds_an_operand_crosses_the_operand_store():
+    design = load_design("examples/designs/gemmini/spec")
+    held = (Call("aten.mm.default", (Slot((17, 18)), Slot((18, 19)))), Call("aten.linear.default", (Slot((17, 18)), Slot((17, 18)))),
+            Call("aten.conv2d.default", (Slot((2, 34, 7, 7)), Slot((18, 17, 3, 3)), None, (1, 2), (1, 2), (1, 2), 2)))
+    passed = Call("aten.permute.default", (Slot((17, 18)), (1, 0))), Call("aten.t.default", (Slot((17, 18)),))
+    record = {call: attempt(design, call, torch.int8, torch.int32, (torch.int8, torch.int32)) for call in held + passed}
+    empty = Call("aten.mm.default", (Slot((0, 18)), Slot((18, 19)))), torch.int32, record[held[0]] | {"empty": [(0, 18)]}
+    limited = list(limit_witnesses(design, [empty, *((c, torch.int32, r) for c, r in record.items())]))
+    crossed = {call.overload for call, _, r in limited if "scratchpad:input0" in r["past"]}
+    assert crossed == {*(call.overload for call in held), "aten.permute.default"}
+    assert max(elements(call, torch.int32) for call, *_ in limited) <= LIMIT_ELEMENTS
+
+
+def test_an_input_with_room_for_every_value_of_its_type_holds_each_one():
+    first, second, small = inputs(Call("aten.cat.default", ((Slot((2, 17, 18)), Slot((2, 17, 18)), Slot((5, 7))), 0)), 8)
+    assert np.unique(first).size == np.unique(second).size == 256 and not np.array_equal(first, second)
+    assert np.unique(small).size > 20 and small.min() < 0 < small.max()
+
+
+def test_every_input_is_emptied_together_and_alone():
+    call = Call("aten.cat.default", ((Slot((17, 18)), Slot((17, 18))), 0))
+    shapes = [tuple(slot.shape for slot in empty.slots()) for empty in emptied(call)]
+    assert shapes == [((0, 18), (0, 18)), ((17, 0), (17, 0)), ((0, 18), (17, 18)), ((17, 18), (0, 18))]
+    assert len(list(emptied(replace(call, source="aten.stack.default")))) == 2
+
+
+def test_a_returned_program_keeps_the_type_that_pytorch_chooses():
+    total = Returned(Call("aten.sum.default", (Slot((3,)),), (("dtype", None),)), torch.int8, torch.int8)
+    result = total(torch.tensor([127, 127, 127], dtype=torch.int8))
+    assert result.dtype == torch.int64 and result.item() == 381
+    ratio = Returned(Call("aten.div.Scalar", (Slot((2,)), 2)), torch.int8, torch.int32)
+    result = ratio(torch.tensor([3, 1 << 30], dtype=torch.int32))
+    assert result.dtype == torch.float32 and result.tolist() == [1.5, 2.0**29]
+
+
+def test_a_float_boundary_rounds_to_steps_and_saturates():
+    call = Call("aten.div.Scalar", (Slot((5,)), 2))
+    result = FloatBoundary(call, torch.int8)(torch.tensor([2, 6, 3, 1000, -1000]) / 128)
+    assert (result * 128).tolist() == [1, 3, 2, 64, -64]
+    (values,) = float_inputs(call, 1 / 128)
+    assert values.dtype == np.float32 and values.shape == (5,)
+
+
+def test_a_product_without_an_integer_kernel_is_computed_exactly_in_binary64():
+    call = Call("aten.convolution_backward.default", (
+        Slot((2, 18, 5, 5)), Slot((2, 17, 7, 7)), Slot((18, 17, 3, 3)), (0,), (1, 1), (0, 0), (1, 1), False, (0, 0), 1,
+        (True, True, False)))
+    args = tuple(torch.from_numpy(a) for a in inputs(call, 8))
+    (source, weight), made = eager(Program(call, torch.int8, torch.int32), args)
+    grad, data, kernel = (a.to(torch.int32) for a in args)
+    assert made == "pytorch_eager_binary64" and source.dtype == weight.dtype == np.int32
+    assert np.array_equal(source, torch.nn.grad.conv2d_input(data.shape, kernel.double(), grad.double()).numpy())
+    assert np.array_equal(weight, torch.nn.grad.conv2d_weight(data.double(), kernel.shape, grad.double()).numpy())
+
+
+def test_a_call_that_scales_one_element_is_also_kept_in_float():
+    outcome = search(load_design("examples/designs/gemmini/spec"), ["aten.div.Scalar"], jobs=1)["aten.div.Scalar"]
+    forms = {(record["form"], str(compute)) for _, compute, record in outcome["witnesses"]}
+    assert forms == {("raw", "torch.float32"), ("returned", "torch.int8"), ("returned", "torch.int32"),
+                     ("boundary", "torch.float32")}
+
+
+def test_a_float_program_with_wrong_values_is_refused(monkeypatch):
+    from merlin.testgen.support import search as module
+
+    call = Call("aten.div.Scalar", (Slot((17, 18)), 3))
+    design, held = load_design("examples/designs/gemmini/spec"), (torch.int8, torch.int32)
+    record = attempt(design, call, torch.int8, torch.float32, held)
+    assert attempt(design, call, torch.int8, torch.int8, held, form="returned", record=record)["form"] == "returned"
+    evaluate = module.reference.evaluate
+    monkeypatch.setattr(module.reference, "evaluate", lambda *args: [np.nextafter(v, 9) for v in evaluate(*args)])
+    assert attempt(design, call, torch.int8, torch.int8, held, form="returned", record=record) == "mlir_numerical_mismatch"
+
+
+def test_two_zeros_of_different_sign_are_not_exact():
+    zero = np.zeros(1, np.float32)
+    assert exact([zero], [zero]) and not exact([zero], [-zero])
+
+
+def test_a_seed_decides_every_part_of_a_drawn_call():
+    call = Call("aten.add.Scalar", (Slot((17, 18)), 2, 1))
+
+    def draw(seed):
+        rng = random.Random(seed)
+        return [drawn(call, rng, 16) for _ in range(20)]
+
+    first, other = draw(1), draw(2)
+    assert first == draw(1) and first != other
+    assert len({c.slots()[0].shape for c in first}) > 10 and len({c.seed for c in first}) == 20
+    assert not np.array_equal(inputs(replace(call, seed=1), 8)[0], inputs(replace(call, seed=2), 8)[0])
+    changed = [c.args[1:] for c in first]
+    assert all((other, alpha) != (2, 1) for other, alpha in changed) and any(value < 0 for pair in changed for value in pair)
+
+
+def test_a_draw_makes_new_calls_of_the_matched_overloads():
+    design = load_design("examples/designs/gemmini/spec")
+    outcomes = search(design, ["aten.div.Scalar", "aten.sum.dim_IntList"], jobs=2)
+
+    def draw(seed):
+        return [(call, compute, record["form"]) for call, compute, record in fresh_draws(design, outcomes, seed, 2)[0]]
+
+    first = draw(1)
+    assert first == draw(1) and not {call for call, *_ in first} & {call for call, *_ in draw(2)}
+    assert {call.overload for call, *_ in first} == {*outcomes}
+    assert {form for call, _, form in first if call.overload == "aten.div.Scalar"} == {"raw", "returned", "boundary"}
+    sizes = [min(call.slots()[0].shape) for call, *_ in first if call.overload == "aten.sum.dim_IntList"]
+    assert min(sizes) == 0 and sum(size > 0 for size in sizes) == 3
+
+
+def reserved(size):
+    return len(bytearray(size))
+
+
+def test_a_worker_that_needs_too_much_memory_loses_only_its_item():
+    assert isolated(reserved, [64 << 30, 4], 1) == ["worker_lost", 4]
+
+
+def accepts(call):
+    return runs(call, TYPES)
+
+
+@pytest.mark.parametrize("call,changed", [
+    (Call("aten.constant_pad_nd.default", (Slot((4, 5)), (1, 1, 1, 1))), (1, 2, 3, 4)),
+    (Call("aten.diagonal.default", (Slot((4, 5)),)), 1),
+    (Call("aten.sum.dim_IntList", (Slot((4, 5)), None)), (1,)),
+    (Call("aten.roll.default", (Slot((4, 5)), (8, 9), (0, 1))), (8, 9)),
+], ids=["equal-entries", "omitted-default", "no-axis", "already-telling"])
+def test_integers_that_a_lowering_could_ignore_are_changed(call, changed):
+    apart = told_apart(call, accepts)
+    assert apart.args[1] == changed and accepts(apart)
+    assert (apart is call) == (call.args[1:] == ((8, 9), (0, 1)))
+
+
+def test_groups_make_the_axis_that_they_divide_longer():
+    call = Call("aten.conv2d.default", (Slot((2, 17, 7, 7)), Slot((18, 17, 3, 3)), None, (1, 1), (0, 0), (1, 1), 1))
+    source, weight, _, stride, padding, dilation, groups = told_apart(call, accepts).args
+    assert groups == 2 and source.shape[1] == 2 * weight.shape[1]
+    assert all(first != second for first, second in (stride, padding, dilation))
+
+
+def test_a_start_moves_a_smaller_tensor_inside_the_larger_one():
+    call = Call("aten.slice_scatter.default", (Slot((17, 18)), Slot((17, 18)), 0, None, None, 1))
+    target, source, dim, start, *_ = told_apart(call, accepts).args
+    assert start and source.shape[dim] < target.shape[dim]
+
+
+def test_random_axis_lists_have_any_length_and_repeat_with_the_seed():
+    call = Call("aten.sum.dim_IntList", (Slot((4, 5, 6)), (0,), False))
+    drawn_axes = {told_apart(call, accepts, random.Random(seed)).args[1] for seed in range(30)}
+    assert {len(axes) for axes in drawn_axes} == {1, 2, 3}
+    assert told_apart(call, accepts, random.Random(3)) == told_apart(call, accepts, random.Random(3))
+
+
+def test_the_search_keeps_a_call_with_telling_integers_and_names_unread_inputs():
+    design = load_design("examples/designs/gemmini/spec")
+    outcomes = search(design, ["aten.diagonal.default", "aten.view_as.default"], jobs=2)
+    told = [call for call, _, record in outcomes["aten.diagonal.default"]["witnesses"] if "told" in record]
+    assert told and told[0].args[1] != 0
+    assert all(record["hidden"] for *_, record in outcomes["aten.view_as.default"]["witnesses"])
+    assert not any(record["hidden"] for *_, record in outcomes["aten.diagonal.default"]["witnesses"])
+
+
+def test_a_wide_program_reads_the_types_of_its_slots_and_returns_what_pytorch_does():
+    design = load_design("examples/designs/gemmini/spec")
+    call = Call("aten.add.Tensor", (Slot((4, 5)), Slot((4, 5))), (("alpha", 1),))
+    both, first, second = widened(call)
+    assert [[slot.wide for slot in c.slots()] for c in (both, first, second)] == [[True, True], [True, False], [False, True]]
+    model, arrays = program(second, torch.int8, torch.int32, "wide")
+    assert [str(a.dtype) for a in arrays] == ["int8", "int32"]
+    assert exact(eager(model, [torch.from_numpy(a) for a in arrays])[0], [arrays[0].astype(np.int32) + arrays[1]])
+    record = attempt(design, second, torch.int8, torch.int32, (torch.int8, torch.int32), form="wide")
+    assert record["written_as"].endswith("int8 int32 -> int32")
+    (alone,) = widened(Call("aten.neg.default", (Slot((4, 5)),)))
+    assert alone.args[0].wide
+
+
+def test_the_search_and_the_draw_keep_wide_inputs_and_rows_longer_than_a_transfer():
+    design = load_design("examples/designs/gemmini/spec")
+    outcomes = search(design, ["aten.cat.default"], jobs=1)
+    found = [record for *_, record in outcomes["aten.cat.default"]["witnesses"]]
+    assert {("int32 int32 -> int32" in r["written_as"], r["long"]) for r in found} >= {(True, False), (False, True)}
+    drawn_records = [record for seed in range(6) for *_, record in fresh_draws(design, outcomes, seed, 1)[0]]
+    assert {r["form"] for r in drawn_records} == {"raw", "wide"} and any(r["long"] for r in drawn_records)
+
+
+def test_a_draw_says_why_it_dropped_its_calls(monkeypatch):
+    design = load_design("examples/designs/gemmini/spec")
+    witness = Call("aten.neg.default", (Slot((17, 18)),)), torch.int8, {"form": "raw", "small": False}
+    monkeypatch.setattr("merlin.testgen.support.search.attempt", lambda *_, **__: "result_type:bool")
+    found, reasons = _draw(design, 1, ("aten.neg.default", [witness]))
+    assert not found and reasons == {"result_type:bool": 24, "too_few_calls": 3}
+
+
+def test_a_draw_whose_result_ignores_an_input_is_drawn_again(monkeypatch):
+    design = load_design("examples/designs/gemmini/spec")
+    witness = Call("aten.mul.Scalar", (Slot((17, 18)), 1e-17)), torch.float32, {"form": "raw", "small": False}
+    monkeypatch.setattr("merlin.testgen.support.search.attempt", lambda *_, **__: {"form": "raw", "hidden": [0], "terms": (2,)})
+    found, reasons = _draw(design, 1, ("aten.mul.Scalar", [witness]))
+    assert not found and reasons["input_not_read"] == 24
