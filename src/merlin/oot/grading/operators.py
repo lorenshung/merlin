@@ -104,9 +104,7 @@ def _by_value(problem):
 
 
 def _derived_programs(derived, operations):
-    """``{operation: [(program, None) or (None, why no program holds the case)]}`` for the operations that the suite covers.
-
-    Cases that share a program count once."""
+    """``{operation: [(program, None) or (None, why no program holds the case)]}`` for the operations that the suite covers."""
     report = json.loads((derived / "support.json").read_text())
     if report.get("schema") != "merlin.design_support":
         raise ValueError(f"{derived}: not the output of `merlin design support`")

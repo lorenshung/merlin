@@ -793,7 +793,7 @@ def _index(report):
 
 
 def _outcome(outcome):
-    """One overload's matches, or the reason from the furthest stage that any of its calls reached. Every refusal is counted."""
+    """One overload's matches, or the reason from the furthest stage that any of its calls reached."""
     reasons = dict(sorted(outcome["reasons"].items()))
     if outcome["witnesses"]:
         return {"status": "matched", "matches": [

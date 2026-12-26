@@ -14,7 +14,7 @@ from merlin.agent.codex.version import binary
 
 TIMEOUT_S = 60
 
-# One line per path. A sandbox can also put an empty file or directory in the place of a hidden one.
+# A sandbox can also put an empty file or directory in the place of a hidden one.
 READ = """import os, sys
 for p in sys.argv[1:]:
     try:
@@ -32,7 +32,7 @@ def results(output: str) -> dict[str, str]:
 
 
 def refused(runner: Runner, paths: Sequence[str]) -> set[str]:
-    """The paths that a command of this runner's agent cannot read. A try that does not run refuses nothing."""
+    """The paths that a command of this runner's agent cannot read."""
     try:
         output = runner.confined([sys.executable, "-I", "-S", "-c", READ, *paths])
     except (OSError, ValueError, subprocess.SubprocessError):

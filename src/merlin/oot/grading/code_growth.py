@@ -2,7 +2,7 @@
 
 A compiler that writes out one command per tile, instead of a loop, computes the right result and produces code in
 proportion to the tensor. This check compiles the same computation at two sizes and compares the bytes of
-instructions and constants. Nothing is executed.
+instructions and constants.
 
 The sides of the large program are 4 times as long as those of the small one, so it needs at least 16 times the
 commands. Loops keep the size about the same, and writing out only one dimension makes it 4 times as large. The limit
@@ -79,7 +79,7 @@ def region_program(design, mapping: str, side: int) -> str:
 
 def check(repo: Path, *, design: Path | None = None, tools=None, jail=None, timeout_s: float = 60.0,
           jobs: int | None = None) -> list[dict]:
-    """One graded check for each computation. A program that does not compile fails its check."""
+    """One graded check for each computation."""
     manifest, plan = load(repo), resolve(repo)
     loaded = load_design(design_path(manifest.target, design))
     tools = tools or execution.Tools.find(repo=repo)

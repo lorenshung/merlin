@@ -1,5 +1,3 @@
-"""A compiler whose code grows with the tensor fails, and one that uses loops passes."""
-
 from types import SimpleNamespace
 
 import pytest

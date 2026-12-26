@@ -1,5 +1,3 @@
-"""The audit asks the sandbox of the runner in use which paths it refuses."""
-
 import shutil
 from types import SimpleNamespace
 

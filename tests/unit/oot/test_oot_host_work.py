@@ -97,7 +97,7 @@ def test_the_global_pointer_ends_no_tensor_and_makes_no_memory_constant():
 """
     assert layout(symbols, sections) == (
         ENTRY, [(0x80002000, 0x80002800), (0x80003000, 0x80003080)],
-        [(0x80003000, 0x80003040), (0x80004000, 0x80006000)],  # the tensor goes on past the global pointer
+        [(0x80003000, 0x80003040), (0x80004000, 0x80006000)],
     )
 
 

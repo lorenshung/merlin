@@ -49,7 +49,7 @@ def _content(folder):
 
 
 def share_programs(root, cases):
-    """Keep one directory for the cases that hold the same program and values. Each case still has its own row.
+    """Keep one directory for the cases that hold the same program and values.
 
     Different overloads often import to one program. A test of the design's own conditions keeps its directory, and one
     without a PyTorch program gives way to one that has it.

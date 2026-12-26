@@ -147,7 +147,7 @@ def unlisted(allowed: Sequence[Path], root: Path = Path("/")) -> Iterator[Path]:
 
 
 def answer_paths(config: RunConfig, extra: Sequence[Path] = ()) -> tuple[Path, ...]:
-    """The paths that hold answers, records or references. The sandbox hides them and the audit looks for them.
+    """The paths that hold answers, records or references.
 
     - the config's ``codex.deny_read`` (the grader and other task-private files);
     - Merlin's own source, except the generic compiler modules in the optimization condition;
@@ -226,9 +226,9 @@ def answer_paths(config: RunConfig, extra: Sequence[Path] = ()) -> tuple[Path, .
 def hidden_paths(config: RunConfig, extra: Sequence[Path] = ()) -> tuple[Path, ...]:
     """Everything the sandbox hides from the agent, beyond what the runner hides itself.
 
-    These are the :func:`answer_paths`. With ``$MERLIN_AGENT_ALLOW``, they are also everything on this machine outside
-    the system directories, the run and the listed paths, so that nobody has to list what to hide. The audit does not
-    look for those others: an ordinary command names ``/tmp`` or ``~/.bashrc``.
+    These are the :func:`answer_paths` and Merlin's cache. With ``$MERLIN_AGENT_ALLOW``, they are also everything on
+    this machine outside the system directories, the run and the listed paths, so that nobody has to list what to hide.
+    The audit does not look for those others: an ordinary command names ``/tmp`` or ``~/.bashrc``.
     """
     paths = [*answer_paths(config, extra), cache.root()]
     if listed := [Path(p) for p in os.environ.get("MERLIN_AGENT_ALLOW", "").split(os.pathsep) if p]:

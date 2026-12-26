@@ -123,9 +123,9 @@ def comparison(model, inputs):
 
 
 def rank(inputs, outputs):
-    """Sort key of a call. The first four entries are what a telling call avoids: a type that Merlin does not admit or a
-    value that is not finite, a result that is empty or too large to run, a constant result or a lone zero, and an unchanged
-    input."""
+    """Sort key of a call. The first five entries are what a telling call avoids: a type that Merlin does not admit or a
+    value that is not finite, a result that is empty or too large to run, a constant result or a lone zero, an unchanged
+    input, and few distinct input values."""
     from m2m.bundle import mlir_dtype
 
     values = torch.cat([v.double().flatten() for v in outputs]) if outputs else torch.empty(0)

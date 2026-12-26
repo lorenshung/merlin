@@ -1,5 +1,3 @@
-"""The order, fence and address rules on the commands that a graded program issued."""
-
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -76,7 +74,7 @@ def test_the_log_gives_the_commands_and_the_host_accesses_before_a_fence():
     store = 0x13, "c.sdsp  a5, 8(sp)", f"mem {STACK:#018x} 0x0000000000000001"
     steps = [load, (0x13, "c.li    a0, 5", "x10 0x5"), (COMMAND, "custom3 a0, a1", ""), load, store, load, FENCE, store]
     events = read(log(*steps), ENTRY, 0x7B)
-    assert [event["op"] for event in events] == ["rocc", "store", "load", "fence"]  # the repeated load is kept once
+    assert [event["op"] for event in events] == ["rocc", "store", "load", "fence"]
     assert (events[0]["rs1"], events[1]["addr"], events[1]["size"], events[2]["size"]) == (5, STACK, 8, 4)
     with pytest.raises(ValueError, match="did not return"):
         read(log(*steps)[:-1], ENTRY, 0x7B)

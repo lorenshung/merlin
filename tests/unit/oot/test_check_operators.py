@@ -32,9 +32,7 @@ def _bundle(root, programs):
 
 
 def _suites(root, cases, core, shared):
-    """A derived suite of ``{case: refusal or None}`` for DEVICE, and a core suite of ``{overload: result or refusal}``.
-
-    The cases of ``shared`` have the program of another one."""
+    """A derived suite of ``{case: refusal or None}`` for DEVICE, and a core suite of ``{overload: result or refusal}``."""
     _bundle(root / "derived/programs", {name: (np.arange(3.0, dtype=np.float32), {}) for name, no in cases.items()
                                          if not no and name not in shared})
     rows = [{"overload": DEVICE, "directory": f"cases/{shared.get(name, name)}", "status": "supported", "frontend_refusal": no}

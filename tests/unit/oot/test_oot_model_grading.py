@@ -509,7 +509,6 @@ def test_a_designs_own_host_work_limits_decide_the_grade(atlas, monkeypatch):
 
 
 def test_only_a_program_that_the_graded_bundle_marks_has_no_limit(atlas, phases, monkeypatch):
-    """The compiler does the same work on the host in every program. The program of a mapped call has no mark."""
     prepared = phase.prepare(None)
     mapped, marked = prepared[0], prepared[1]
     marked.program = replace(marked.program, record=marked.program.record | {"host_only": "region_refused:not_linear"})

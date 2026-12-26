@@ -2,8 +2,8 @@
 
 Claude Code confines its file tools to the workspace and the task's input directories (``--restricted``,
 ``--add-dir``) and runs shell commands in its own sandbox, which hides ``deny_read`` and has no network. No tool can
-change an input directory. The broker is an MCP server outside that sandbox, as with
-Codex. The author never sees the user's settings, memories or skills.
+change an input directory. The broker is an MCP server outside that sandbox, as with Codex. The author never sees the
+user's settings, memories or skills.
 
 Checked against Claude Code 2.1.357.
 """
@@ -31,9 +31,9 @@ from merlin.agent.codex.transcript import TurnRecorder, clip
 from merlin.agent.codex.turn import TurnOutcome, TurnRequest, TurnStatus, classify
 from merlin.agent.codex.version import binary
 
-# What an agent command may see of the launcher's environment, as Codex's "core" policy.
 # Claude Code asks for approval of a path it cannot resolve before the command runs, and nobody can approve here.
 PATHS = "Write each path outside the workspace in full in a shell command. One held in a variable is refused."
+# What an agent command may see of the launcher's environment, as Codex's "core" policy.
 CORE_ENV = ("HOME", "LANG", "LC_ALL", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "USER")
 
 
@@ -198,7 +198,7 @@ class ClaudeRunner:
         with tempfile.TemporaryDirectory() as home, model_asking_for(shlex.join(argv)) as url:
             settings_path, mcp_path = Path(home) / "settings.json", Path(home) / "mcp.json"
             settings = self.sandbox()
-            settings["permissions"]["allow"] = ["Bash"]  # Nobody can approve a command here. The sandbox still holds it.
+            settings["permissions"]["allow"] = ["Bash"]  # The sandbox still holds it.
             settings_path.write_text(json.dumps(settings))
             mcp_path.write_text(json.dumps({"mcpServers": {}}))
             env = self._env() | {"CLAUDE_CONFIG_DIR": home, "ANTHROPIC_BASE_URL": url, "ANTHROPIC_API_KEY": "local"}

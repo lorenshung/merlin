@@ -1,5 +1,3 @@
-"""Cases that compute the same thing share one program, and none of them disappears."""
-
 import json
 
 import numpy as np

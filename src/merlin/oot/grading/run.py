@@ -566,7 +566,7 @@ def ordered(work, items, jobs: int, *, cost=None, processes: bool = False) -> li
 
     Workers are threads, which suits work that waits for subprocesses. With ``processes`` they are forks of this
     process, because threads parse IR one at a time. The work of a fork changes nothing here but its result, which has
-    to pickle. A process that already runs threads keeps to them.
+    to pickle.
 
     With ``cost`` (item -> number), the costliest items start first. Workers run inside a CPU slot the caller holds
     (:func:`merlin.common.cpu_pool.carry`). An exception in one item is raised after all finish.

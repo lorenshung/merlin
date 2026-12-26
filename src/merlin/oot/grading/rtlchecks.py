@@ -6,7 +6,7 @@ each bound taken from the RTL facts (CIRCT-extracted, ``MERLIN_RTL_FACTS`` or
 ``--facts``). They are advisory: a grade never passes or fails on them, and a clean
 result means the stream is hardware-legal, not that its numbers are right; ``--gate RULE,...``
 (:func:`gated`) makes the named rules fail the tier and leaves the others advisory. Whole-phase
-qualification always fails a program that breaks an order, fence or address rule
+qualification on functional Spike fails a program that breaks an order, fence or address rule
 (:mod:`merlin.oot.grading.command_rules`). This is the
 historical EL4 ``rtlchecks`` feedback treatment, moved from command buffers to what an
 out-of-tree compiler emits (an object file under ``merlin.c``).
@@ -699,7 +699,7 @@ class _HostMemory:
 
     def __init__(self, facts: RtlFacts, protocol: Protocol):
         self.facts, self.protocol = facts, protocol
-        self.config: dict[str, Command] = {}  # the last configuration of each class
+        self.config: dict[str, Command] = {}
         self.writing: dict[int, list] = {}
         self.reading: dict[int, list] = {}
 

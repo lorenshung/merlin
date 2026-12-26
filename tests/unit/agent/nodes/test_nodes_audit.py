@@ -49,7 +49,6 @@ def test_what_a_command_printed_does_not_excuse_it():
 
 
 def test_a_path_that_the_sandbox_refuses_is_recorded_and_harmless():
-    # This command wrongly ended an authoring run.
     command = "cat /x/a.md 2>/dev/null || cat /x/a.md; wc -c /x/*.json; head -c 9 /x/b.json"
     asked = []
 
