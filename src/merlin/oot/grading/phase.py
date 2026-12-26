@@ -23,7 +23,7 @@ from merlin.common import cache
 from merlin.compiler.frontend import ir
 from merlin.contracts import load_design
 from merlin.oot.engines import NotMeasured
-from merlin.oot.grading import command_rules, forbidden, host_work, measurement, versions
+from merlin.oot.grading import code_growth, command_rules, forbidden, host_work, measurement, versions
 from merlin.oot.grading.input import design_path
 from merlin.oot.grading import run as execution
 from merlin.oot.grading.probe import Program, _jail, eval_seed
@@ -215,7 +215,7 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
                   compile_only: bool = False, placement_evidence: bool = False, paired: bool = False,
                   baseline_receipt=None, qualify_baseline=False, runtime_evidence=False,
                   limit_host_work=False, exact_float=False, count: int | None = None, seed: int | None = None,
-                  max_work: int | None = None) -> dict:  # fmt: skip
+                  limit_code_growth=False, max_work: int | None = None) -> dict:  # fmt: skip
     """Compile every prepared phase of ``bundle`` whole, run it on its stored inputs and compare each result.
 
     Phases are worked on at once (:func:`grade`): up to ``jobs``, else up to the engine's
@@ -227,12 +227,14 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
     compiles and links every phase (forbidden instructions included) and executes none (:class:`CompileOnly`).
     ``count`` grades that many phases, drawn with ``seed`` (default: :func:`~merlin.oot.grading.probe.eval_seed`)
     from those that take at most ``max_work`` multiply-accumulates and tensor elements. ``program`` names one phase,
-    or is a set of names.
+    or is a set of names. ``limit_code_growth`` adds the checks of :func:`merlin.oot.grading.code_growth.check`.
     """
     seed = None if count is None else eval_seed(seed)
     if paired and baseline is None:
         raise ValueError("paired measurement requires a baseline")
     fixed = baseline_receipt is not None or qualify_baseline
+    if fixed and limit_code_growth:
+        raise ValueError("qualified phase timing does not measure code growth")
     if fixed and (baseline is not None or paired or compile_only or unpinned or program is not None or count is not None
                   or baseline_receipt is not None and qualify_baseline):
         raise ValueError("qualified phase timing measures a complete bundle on pinned Annotated Spike")
@@ -273,7 +275,11 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
         verdict = execution.verdict(candidate, reference, require_full_timing=True)
         verdict["metrics"]["qualified_baseline_sha256"] = cache.sha256(Path(baseline_receipt))
         return grading.decorate(0, verdict)
-    return grading.verdict_of(len(specs) - 1, None if baseline is None else 0)
+    result = grading.verdict_of(len(specs) - 1, None if baseline is None else 0)
+    if limit_code_growth and not grading.reports[-1].build_error:
+        code_growth.add(result, Path(repo), design=design, tools=tools, timeout_s=timeout_s, jobs=jobs,
+                        jail=_jail((Path(bundle).resolve(), out)) if sandbox else None)
+    return result
 
 
 def _phase_baseline(bundle, receipt, engine, roster):

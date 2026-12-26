@@ -26,6 +26,7 @@ ABSOLUTE, RELATIVE = 1e-5, 1e-4  # Of a CPU float. PyTorch and the C library rou
 def check_operators(repo, derived, core, out, *, device=None, design=None, sims=None, unpinned=False, sandbox=False,
                     jobs=None, timeout_s=600.0) -> dict:
     """One row for each operation of the ``core`` suite, and for each side a program whose corrupted reference must fail.
+    The compiler's code must not grow with the tensor (:mod:`merlin.oot.grading.code_growth`).
 
     ``device`` names the operations of the device, by default those that the derived suite covers."""
     derived, core, out = (Path(path).resolve() for path in (derived, core, out))
@@ -43,11 +44,11 @@ def check_operators(repo, derived, core, out, *, device=None, design=None, sims=
     options = {"design": design, "sims": sims, "unpinned": unpinned, "timeout_s": timeout_s}
     jobs = jobs or cpu_pool.capacity()
 
-    def on_device(bundle, names, place):
+    def on_device(bundle, names, place, **limits):
         if not names:
             return {}
         verdict = qualify_phase(repo, bundle, program=names, fidelity="functional", limit_host_work=True,
-                                exact_float=True, sandbox=sandbox, jobs=jobs, out=place, **options)
+                                exact_float=True, sandbox=sandbox, jobs=jobs, out=place, **limits, **options)
         found = {check["name"]: None if check["passed"] is True else check["detail"] or "failed" for check in verdict["checks"]}
         if missing := names - found.keys():
             raise ValueError(f"no verdict for {sorted(missing)}: {verdict['checks'][:1]}")
@@ -58,7 +59,8 @@ def check_operators(repo, derived, core, out, *, device=None, design=None, sims=
         return _host_problem(single, name, place / "run", options)
 
     names = {name for cases in covered.values() for name, _ in cases if name}
-    problems = on_device(derived / "programs", names, out / "device")
+    problems = on_device(derived / "programs", names, out / "device", limit_code_growth=True)
+    growth = {name: problems[name] for name in problems if name not in names}
     rows = []
     for row in operators:
         if cases := covered.get(row["overload"]):
@@ -85,8 +87,9 @@ def check_operators(repo, derived, core, out, *, device=None, design=None, sims=
                "detail": controls.get(side) or ("it passed" if side in controls else "no passing program to corrupt")}
               for side in sorted(sides)]
     passed = sum(not row["failed"] for row in rows)
-    result = {"passed": passed == len(rows) and all(check["passed"] for check in checks), "operations": len(rows),
-              "passing": passed, "rows": rows, "controls": checks}
+    result = {"passed": passed == len(rows) and all(check["passed"] for check in checks)
+              and not any(growth.values()), "operations": len(rows),
+              "passing": passed, "rows": rows, "controls": checks, "code_growth": growth}
     write_pretty_json(out / "operators.json", result)
     return result
 
@@ -169,6 +172,7 @@ def table(result) -> str:
              + (f"  {row['failed'][0][:200]}" if row["failed"] else "") for row in result["rows"]]
     lines += [f"{check['name']}: {'fails, as it must' if check['passed'] else 'NOT DETECTED, ' + check['detail']}"
               for check in result["controls"]]
+    lines += [f"{name}: FAIL, {problem}" for name, problem in result["code_growth"].items() if problem]
     for side in ("device", "cpu"):
         rows = [row for row in result["rows"] if row["side"] == side]
         lines.append(f"{side}: {sum(not row['failed'] for row in rows)} of {len(rows)}")

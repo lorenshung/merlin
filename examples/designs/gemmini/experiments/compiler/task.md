@@ -25,6 +25,8 @@ The hardware runs commands out of order with the host, and the functional simula
 - Every local access stays inside its memory, with all the rows and column blocks that it moves, and sets no row bits beyond the memory's depth.
 - Each command comes after the configuration it uses, and a preload comes before the first compute that needs it.
 
+The `operators` check also limits how the code grows. It compiles one computation for each form in `accepts` (except `dispatch_tile`) and each row in `region_mappings` at two sizes, where every dimension is 8 tiles and one element, then 32 tiles and one element. The large program's object may hold at most 2.0 times the bytes of instructions and constants of the small one. Issue repeated commands from counted loops, and compute their addresses there instead of storing a table of commands.
+
 - `gemmini_tile`: the computation tiled to Gemmini's array and memories (load tiles into the scratchpad, compute into the accumulator, store results), with sizes taken from the design.
 - `gemmini_isa`: one op per Gemmini instruction, with its encoding fields. Use counted loops around repeated commands so large tensor extents do not expand into one IR operation per issued command.
 - `llvm`: the instruction stream as LLVM dialect, ready for code generation.

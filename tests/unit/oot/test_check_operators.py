@@ -154,7 +154,7 @@ def test_the_output_directory_must_be_empty(tmp_path):
 @pytest.mark.parametrize("passed", [True, False])
 def test_the_command_reads_the_device_list_and_exits_with_the_verdict(monkeypatch, capsys, tmp_path, passed):
     row = {"operation": "aten.x.default", "side": "cpu", "programs": 1, "failed": [] if passed else ["why"]}
-    result = {"passed": passed, "operations": 1, "passing": int(passed), "rows": [row], "controls": []}
+    result = {"passed": passed, "operations": 1, "passing": int(passed), "rows": [row], "controls": [], "code_growth": {}}
     given = []
     monkeypatch.setattr(operators, "check_operators", lambda *paths, **options: given.append(options["device"]) or result)
     (tmp_path / "device").write_text("aten.x.default\naten.y.default\n")

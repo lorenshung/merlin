@@ -656,6 +656,8 @@ def _qualify(args) -> int:
             raise ValueError("--runtime-evidence requires --whole-phase or --blocks")
         if args.limit_host_work and not args.whole_phase:
             raise ValueError("--limit-host-work requires --whole-phase")
+        if args.limit_code_growth and (several or not args.whole_phase):
+            raise ValueError("--limit-code-growth requires --whole-phase and one compiler directory")
         if args.exact_float and not args.whole_phase:
             raise ValueError("--exact-float requires --whole-phase")
         if args.phases is not None and not args.whole_phase:
@@ -697,7 +699,8 @@ def _qualify(args) -> int:
                 result = {**result, "grading": grading.to_dict()}
         elif args.whole_phase:
             result = phase.qualify_phase(_repo(args), Path(bundle).resolve(), baseline=base,
-                                         baseline_receipt=receipt, qualify_baseline=args.qualify_baseline, **options)
+                                         baseline_receipt=receipt, qualify_baseline=args.qualify_baseline,
+                                         limit_code_growth=args.limit_code_growth, **options)
         else:
             result = qualify.qualify(_repo(args), Path(bundle).resolve(), baseline=base, **options)
     except (execution.ToolsMissing, disk.DiskFull, grading_versions.VersionError, OSError, ValueError) as exc:
@@ -1285,6 +1288,9 @@ def register(commands) -> None:
                     help="with --whole-phase or --blocks: require Gemmini compute in the measured execution")
     qu.add_argument("--limit-host-work", action="store_true",
                     help="with --whole-phase on functional Spike: fail a program whose host computes on its data")
+    qu.add_argument("--limit-code-growth", action="store_true",
+                    help="with --whole-phase: also compile each accepted form at two sizes, and fail one whose code grows "
+                    "with the tensor")
     qu.add_argument("--exact-float", action="store_true",
                     help="with --whole-phase: compare floating outputs byte for byte, not within the float policy")
     qu.add_argument("--phases", type=_positive, metavar="N",

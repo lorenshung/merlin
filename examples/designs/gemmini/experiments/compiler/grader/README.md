@@ -9,6 +9,7 @@
 | Device execution | Skip accelerator commands on Spike and check whether results still agree. Check command traces for the final fence and output coverage. |
 | Host work | Replay each derived operator program on Spike and count host arithmetic and data traffic on program data. Fail a program above the limits in [host_work.py](../../../../../../src/merlin/oot/grading/host_work.py). |
 | Command order | Read the commands that each program of a bundle issues on functional Spike. Fail a program that breaks an order, fence or local-address rule of [rtl-checks.json](../../../rtl-checks.json), even if its result is right. The bounds come from the design ([command_rules.py](../../../../../../src/merlin/oot/grading/command_rules.py)). |
+| Code growth | Compile one computation for each accepted form and region row at two sizes. Fail the compiler if the code grows more than the limit in [code_growth.py](../../../../../../src/merlin/oot/grading/code_growth.py). |
 | Translation proof | Compile a spec-derived raw DIM16 tile with the candidate. Check its tile, ISA, LLVM and RV64 object, then replay its command schedule in Lean. This check provides advisory feedback. |
 | Performance | Compare the fixed dense panel on Annotated Spike. Report untimed cases and require coverage of the cases the baseline timed for a speedup score. |
 | Model execution | Compile, link and execute complete development phases. Measure captured contraction sites, independent sections and stitched sections. |
