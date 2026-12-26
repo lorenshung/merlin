@@ -55,7 +55,7 @@ def check(tmp_path, monkeypatch):
     """Run the check with a compiler and a simulator that return ``wrong`` where it names a program.
 
     On the ``blind`` sides a corrupted reference passes. ``broken`` says for a side how the control's run ends instead."""
-    def run(cases, core, wrong=(), blind=(), device=None, broken=None, shared=None):
+    def run(cases, core, wrong=(), blind=(), device=None, broken=None, shared=None, growth=()):
         derived, suite = _suites(tmp_path, cases, core, shared or {})
         broken = broken or {}
         kept = {name: value[0] if isinstance(value, tuple) else value for name, value in core.items()}
@@ -63,7 +63,7 @@ def check(tmp_path, monkeypatch):
         def qualify(repo, bundle, *, program, **options):
             assert options["private_inputs"] == (derived, suite)  # Both hold the references, not only the graded bundle.
             assert options["limit_host_work"] and options["exact_float"] and options["fidelity"] == "functional"
-            checks = []
+            checks = [*growth] if options.get("limit_code_growth") else []
             for name in sorted(program):
                 right = load_program(bundle, name, io_only=True).goldens[0].tolist() == [0, 1, 2] or "device" in blind
                 passed, detail = right and name not in wrong, "1 output elements wrong; first: ?"
@@ -134,6 +134,13 @@ def test_a_program_that_two_calls_share_counts_once(check):
                    shared={"case_1": "case_0"})
     row = result["rows"][0]
     assert (row["programs"], len(row["failed"])) == (1, 1)
+
+
+def test_a_compiler_whose_code_grows_fails_though_every_operation_passes(check):
+    grown = {"name": "code growth of dispatch", "passed": False, "detail": "9 times"}
+    result = check({"case_0": None}, {DEVICE: VALUE}, growth=[grown])
+    assert result["passing"] == 1 and not result["passed"]
+    assert "code growth of dispatch: FAIL, 9 times" in operators.table(result)
 
 
 def test_a_program_that_was_not_captured_or_did_not_run_is_a_failure(check):

@@ -1,6 +1,5 @@
 """A compiler whose code grows with the tensor fails, and one that uses loops passes."""
 
-import json
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +8,7 @@ from merlin.compiler.frontend import ir
 from merlin.compiler.interface import regions
 from merlin.contracts import load_design
 from merlin.oot import designs
-from merlin.oot.grading import code_growth, operators
+from merlin.oot.grading import code_growth
 
 GEMMINI = load_design(designs.root() / "gemmini/spec")
 MANIFEST = SimpleNamespace(accepts=("dispatch", "dispatch_batched", "dispatch_tile", "dispatch_region"),
@@ -46,23 +45,3 @@ def test_the_task_states_the_limit_and_the_sizes():
     small, large = code_growth.TILES
     assert f"every dimension is {small} tiles and one element, then {large} tiles" in task
     assert f"at most {code_growth.LIMIT} times the bytes" in task
-
-
-def test_the_operator_check_fails_when_the_code_grows(tmp_path, monkeypatch):
-    for name, value in (("derived/support.json", {"schema": "merlin.design_support", "matched_overloads": ["a.b.c"],
-                         "cases": [{"overload": "a.b.c", "directory": "cases/x", "status": "supported"}]}),
-                        ("derived/programs/bundle.json", {"programs": [{"name": "x"}]}),
-                        ("core/core.json", {"operators": [{"overload": "a.b.c", "program": "x"}]})):
-        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / name).write_text(json.dumps(value))
-
-    def qualify(*_, program, limit_code_growth=False, **__):
-        grown = [{"name": "code growth of dispatch", "passed": False, "detail": "9 times"}] if limit_code_growth else []
-        return {"checks": [{"name": name, "passed": limit_code_growth, "detail": "wrong"} for name in program] + grown}
-
-    (tmp_path / "out").mkdir()
-    monkeypatch.setattr(operators, "qualify_phase", qualify)
-    monkeypatch.setattr(operators, "_single", lambda *_, **__: tmp_path)
-    result = operators.check_operators(tmp_path, tmp_path / "derived", tmp_path / "core", tmp_path / "out")
-    assert result["passing"] == 1 and not result["passed"]
-    assert "code growth of dispatch: FAIL, 9 times" in operators.table(result)
