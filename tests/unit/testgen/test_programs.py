@@ -59,7 +59,8 @@ def reported(cases, obligations=(), seed=None):
     return {"seed": seed, "matched_overloads": ["aten.x.default"],
             "cases": [{"overload": "aten.x.default", "status": status, "directory": f"tests/case-{i}",
                        "frontend_refusal": refusal} for i, (status, refusal) in enumerate(cases)],
-            "mappings": [{"status": "probed", "obligations": [{"status": "satisfied", "case": i} for i in obligations]}]}
+            "mappings": [{"status": "probed", "obligations": [
+                {"status": "refused" if cases[i][1] else "satisfied", "case": i} for i in obligations]}]}
 
 
 @pytest.mark.parametrize("report,line,code", [

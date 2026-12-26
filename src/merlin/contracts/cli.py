@@ -328,8 +328,7 @@ def _support(args):
         print(f"{args.out / 'support.json'}: {checked}/{len(report['cases'])} drawn calls checked, {note}")
         return 0 if report["cases"] and checked == len(report["cases"]) else 1
     obligations = [o for m in report["mappings"] for o in m["obligations"]]
-    satisfied = sum(o["status"] == "satisfied" and not report["cases"][o["case"]].get("frontend_refusal")
-                    for o in obligations)
+    satisfied = sum(o["status"] == "satisfied" for o in obligations)
     print(f"{args.out / 'support.json'}: {satisfied}/{len(obligations)} obligations satisfied, {note}")
     return 0 if obligations and satisfied == len(obligations) and all(
         m["status"] == "probed" for m in report["mappings"]) else 1

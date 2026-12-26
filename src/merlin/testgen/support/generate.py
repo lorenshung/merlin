@@ -779,7 +779,8 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
         share_programs(root, rows)
         report["mlir_verified"] = write_programs(root, rows)
         for item in (item for mapping in mappings for item in mapping["obligations"] if "case" in item):
-            item["graded"] = not rows[item["case"]].get("frontend_refusal")  # Else only the design's own rows were checked.
+            if rows[item["case"]].get("frontend_refusal"):
+                item["status"] = "refused"  # No compiler gets the program.
         _write(root / "support.json", report)
         (root / "README.md").write_text(_index(report))
         shutil.copyfile(
