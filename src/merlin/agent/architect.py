@@ -230,7 +230,7 @@ def hidden_paths(config: RunConfig, extra: Sequence[Path] = ()) -> tuple[Path, .
     the system directories, the run and the listed paths, so that nobody has to list what to hide. The audit does not
     look for those others: an ordinary command names ``/tmp`` or ``~/.bashrc``.
     """
-    paths = list(answer_paths(config, extra))
+    paths = [*answer_paths(config, extra), cache.root()]
     if listed := [Path(p) for p in os.environ.get("MERLIN_AGENT_ALLOW", "").split(os.pathsep) if p]:
         paths += unlisted([*listed, config.run_dir, config.workspace, Path(sys.prefix), Path(sys.base_prefix)])
     return _outermost(paths, config.workspace.resolve())

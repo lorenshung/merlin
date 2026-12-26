@@ -305,8 +305,9 @@ def test_an_allow_list_hides_everything_else_on_the_machine(tmp_path, monkeypatc
 
     config = load_config(EXAMPLE, run_dir=tmp_path / "scratch/run")
     monkeypatch.setenv("MERLIN_AGENT_ALLOW", str(tmp_path / "data/me/tools"))
+    monkeypatch.setenv("MERLIN_CACHE", str(tmp_path / "scratch/not-made-yet"))
     paths = hidden_paths(config)
-    assert {tmp_path / "data/me/answers", tmp_path / "scratch/run/rounds"} <= set(paths)
+    assert {tmp_path / "data/me/answers", tmp_path / "scratch/run/rounds", tmp_path / "scratch/not-made-yet"} <= set(paths)
     readable = (tmp_path / "data/me/tools/llvm", config.workspace, Path(sys.prefix), Path("/usr"))
     assert not any(p == q or p in q.parents for p in paths for q in readable)
 
