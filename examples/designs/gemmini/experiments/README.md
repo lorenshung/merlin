@@ -11,6 +11,16 @@
 The repository holds no finished Gemmini compiler. An agent writes one from an empty starter, against tests that Merlin derives from the design.
 
 1. Install Merlin, LLVM and the simulators as in the [main README](../../../../README.md). Set `MERLIN_EXT_CHIPYARD`, `MERLIN_MLIR_INSTALL` and `MERLIN_EXT_SPIKE_TIMING`. Point `MERLIN_M2M_DIR` at a checkout of the `model2mlir-frontend` commit in [sources.lock.json](../../../../sources.lock.json). Install and log in to the author's command line tool.
+
+   Spike's Gemmini model needs [a rounding fix](../sims/libgemmini-rounding.patch). Apply it before you build the model, then pin your own builds. A run refuses to grade with a build that is not pinned. Keep the changed pins out of shared commits.
+
+   ```sh
+   patch -d "$SPIKE_TIMING/examples/gemmini" -p1 < examples/designs/gemmini/sims/libgemmini-rounding.patch
+   (cd "$SPIKE_TIMING/examples/gemmini" && python build.py)
+   merlin oot sims --target gemmini --repin spike
+   merlin oot sims --target gemmini --repin verilator
+   ```
+
 2. Derive the public tests, and a second draw that the author cannot read. Choose your own seed and keep it out of the run directory.
 
    ```sh
