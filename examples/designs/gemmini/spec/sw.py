@@ -81,7 +81,10 @@ class GemminiTarget:
         }
 
     def wide_readouts(self):
-        """The exits of sums that may read accumulator values."""
+        """The exits of sums that may read accumulator values.
+
+        One accumulator read writes the 32-bit value unchanged, or the value after the configured activation and scale,
+        saturated to 8 bits, so no single read wraps a value or returns a rectified one that is wider than 8 bits."""
         narrow = {"control": ["MVOUT", "mvout", "rs2", "source_read_full", 0]}
         return {"raw": self.readouts()["raw"], "wrapped": narrow, "rectified": narrow}
 
