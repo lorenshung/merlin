@@ -22,13 +22,13 @@ The repository holds no finished Gemmini compiler. An agent writes one from an e
    merlin design support "$SPEC" --seed "$SEED" --out "$WORK/fresh"
    ```
 
-3. Bind the inputs, and list what the author may read. The sandbox then hides everything else outside the system directories, `/tmp` included.
+3. Bind the inputs, and list what the author may read. The sandbox then hides everything else outside the system directories, `/tmp` included. Merlin adds its own Python environment. Claude Code needs nothing from your home directory. Add `$HOME/.codex/packages` for a Codex author. Do not add `$HOME/.cache` or `$HOME/.local`, which can hold logs of earlier runs and credentials.
 
    ```sh
    export MERLIN_OPERATOR_PROGRAMS="$WORK/derived/programs" MERLIN_FRESH_OPERATOR_PROGRAMS="$WORK/fresh/programs"
    mkdir -p "$WORK/no-facts" "$WORK/tmp"
    export MERLIN_GEMMINI_FACTS="$WORK/no-facts" TMPDIR="$WORK/tmp" CLAUDE_CODE_TMPDIR="$WORK/tmp"
-   export MERLIN_AGENT_ALLOW="$TMPDIR:$PWD/$SPEC:$MERLIN_MLIR_INSTALL:$MERLIN_EXT_CHIPYARD/.conda-env/riscv-tools:$HOME/.local:$HOME/.cache"
+   export MERLIN_AGENT_ALLOW="$TMPDIR:$PWD/$SPEC:$MERLIN_MLIR_INSTALL:$MERLIN_EXT_CHIPYARD/.conda-env/riscv-tools"
    merlin agent doctor "$CONFIG"
    ```
 
