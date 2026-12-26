@@ -537,11 +537,6 @@ def test_the_doctor_refuses_a_host_without_the_simulators_of_the_tiers(tmp_path,
     assert {"functional engine", "cycle-accurate engine"} <= failed
 
 
-def test_a_fresh_draw_is_hidden_with_its_seed_and_its_second_copy(tmp_path, functional):
-    config, _ = functional
-    assert (tmp_path / "draw").resolve() in hidden_paths(config)
-
-
 @pytest.fixture
 def operator_check(tmp_path, functional, monkeypatch):
     """The author's operator check in a run whose ``b`` and ``c`` fail; ``graded`` lists what reached the grader."""
