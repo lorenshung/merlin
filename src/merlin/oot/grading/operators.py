@@ -8,6 +8,7 @@ one from the core suite of ``merlin design core``, and the program runs without 
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -16,6 +17,7 @@ import numpy as np
 
 from merlin.common import cpu_pool
 from merlin.common.digest import sha256_file, write_pretty_json
+from merlin.oot.engines.base import WRONG
 from merlin.oot.grading.phase import qualify_phase
 from merlin.runtime.native import run_host_session
 from merlin.verification.numerical import load_program
@@ -28,7 +30,8 @@ def check_operators(repo, derived, core, out, *, device=None, design=None, sims=
     """One row for each operation of the ``core`` suite, and for each side a program whose corrupted reference must fail.
     The compiler's code must not grow with the tensor (:mod:`merlin.oot.grading.code_growth`).
 
-    ``device`` names the operations of the device, by default those that the derived suite covers."""
+    ``device`` names the operations of the device, by default those that the derived suite covers. ``sandbox`` hides both
+    suites from the compiler."""
     derived, core, out = (Path(path).resolve() for path in (derived, core, out))
     if out.exists() and any(out.iterdir()):
         raise FileExistsError(f"the operator check needs an empty output directory: {out}")
@@ -48,7 +51,8 @@ def check_operators(repo, derived, core, out, *, device=None, design=None, sims=
         if not names:
             return {}
         verdict = qualify_phase(repo, bundle, program=names, fidelity="functional", limit_host_work=True,
-                                exact_float=True, sandbox=sandbox, jobs=jobs, out=place, **limits, **options)
+                                exact_float=True, sandbox=sandbox, jobs=jobs, out=place,
+                                private_inputs=(derived, core), **limits, **options)
         found = {check["name"]: None if check["passed"] is True else check["detail"] or "failed" for check in verdict["checks"]}
         if missing := names - found.keys():
             raise ValueError(f"no verdict for {sorted(missing)}: {verdict['checks'][:1]}")
@@ -83,7 +87,7 @@ def check_operators(repo, derived, core, out, *, device=None, design=None, sims=
     if right := next((row["program"] for row in cpu if not row["failed"] and _compared(core / "programs", row["program"])), None):
         controls["cpu"] = on_cpu(right, out / "control-cpu", corrupt=True)
     sides = {row["side"] for row in rows}
-    checks = [{"name": f"corrupted reference on the {side}", "passed": bool(controls.get(side)),
+    checks = [{"name": f"corrupted reference on the {side}", "passed": _by_value(controls.get(side) or ""),
                "detail": controls.get(side) or ("it passed" if side in controls else "no passing program to corrupt")}
               for side in sorted(sides)]
     passed = sum(not row["failed"] for row in rows)
@@ -94,19 +98,27 @@ def check_operators(repo, derived, core, out, *, device=None, design=None, sims=
     return result
 
 
+def _by_value(problem):
+    """Whether a program failed by its values. One that crashed or was not measured says nothing about the comparison."""
+    return re.match(rf"\d+ {WRONG}|result \d+: \d+ of \d+ values differ", problem) is not None
+
+
 def _derived_programs(derived, operations):
-    """``{operation: [(program, None) or (None, why no program holds the case)]}`` for the operations that the suite covers."""
+    """``{operation: [(program, None) or (None, why no program holds the case)]}`` for the operations that the suite covers.
+
+    Cases that share a program count once."""
     report = json.loads((derived / "support.json").read_text())
     if report.get("schema") != "merlin.design_support":
         raise ValueError(f"{derived}: not the output of `merlin design support`")
     packed = {row["name"] for row in json.loads((derived / "programs/bundle.json").read_text())["programs"]}
-    covered = {overload: [] for overload in report["matched_overloads"] if overload in operations}
+    covered = {overload: {} for overload in report["matched_overloads"] if overload in operations}
     for case in report["cases"]:
         if (overload := case.get("overload")) in operations:
             name = Path(case.get("directory", "")).name.replace("-", "_")
             reason = case.get("frontend_refusal") or case.get("reason") or case["status"]
-            covered.setdefault(overload, []).append((name, None) if name in packed else (None, reason))
-    return {overload: cases or [(None, "the suite kept no case")] for overload, cases in covered.items()}
+            cases = covered.setdefault(overload, {})
+            cases[case.get("directory", len(cases))] = (name, None) if name in packed else (None, reason)
+    return {overload: [*cases.values()] or [(None, "the suite kept no case")] for overload, cases in covered.items()}
 
 
 def _single(bundle, name, dest, *, corrupt=False):

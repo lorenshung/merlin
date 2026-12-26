@@ -33,14 +33,14 @@ Three commands generate the programs and check them. No case file is stored. Run
 merlin design support examples/designs/gemmini/spec --out "$TMPDIR/derived"
 merlin design core --overload aten._fft_c2r.default --out "$TMPDIR/core"
 merlin oot check-operators COMPILER_REPO --design examples/designs/gemmini \
-  --derived "$TMPDIR/derived" --core "$TMPDIR/core" --out "$TMPDIR/operators"
+  --derived "$TMPDIR/derived" --core "$TMPDIR/core" --out "$TMPDIR/operators" --sandbox
 ```
 
 `design core` takes the overloads that the installed PyTorch tags `core`, and the ones that `--overload` adds. The calls come from PyTorch's OpInfo samples and their gradients, then from the operator schema. `core.json` holds the call that was chosen for each overload, and the reason for each call that the importer refused. The command exits 1 if an overload has no program.
 
 `check-operators` puts an operation on the device if the derived suite covers it, or if `--device FILE` names it. With that file, every other operation runs on the CPU, and a named one that the suite does not cover fails. A device operation passes only if all its derived programs do, with exact results and within the limit on CPU work. Merlin compiles every other operation without the author's compiler, and the program runs without the accelerator. Integers must be exact. A CPU float may differ by 1e-5 plus 1e-4 of the reference. An uninitialized result (`empty`) is compared by type and shape.
 
-An operation without a program is a failure and keeps its row. On each side the command also corrupts the reference of one passing program, which must then fail. It exits 0 only if every operation passes and both corrupted references fail. `operators.json` holds the rows. Add `--unpinned` if your simulator build differs from the design's pinned one.
+An operation without a program is a failure and keeps its row. On each side the command also corrupts the reference of one passing program, which must then fail because a value differs, not because of a crash or a time limit. It exits 0 only if every operation passes and both corrupted references fail. `operators.json` holds the rows. `--sandbox` hides both suites from the compiler. Add `--unpinned` if your simulator build differs from the design's pinned one.
 
 Use [package_cases](workload/pytorch_corpus.py) to save a PyTorch case, a checked CPU golden, and its lowered `merlin_iface` together. A case supplies its export directory, concrete inputs, and independently computed expected arrays. To capture and replay a whole phase's live section boundaries, run `python -m merlin.testgen.workload.section_replay phase BUNDLE --design SPEC --program PHASE --out DIR` in the PyTorch frontend environment. The command checks both the PyTorch section graph and the connected interfaces. [Experiment prep](../../../examples/tutorials/02-experiment-prep.ipynb) shows how to supply example cases.
 

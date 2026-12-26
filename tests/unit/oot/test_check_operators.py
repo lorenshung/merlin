@@ -31,10 +31,13 @@ def _bundle(root, programs):
     (root / "bundle.json").write_text(json.dumps({"format": "as_authored", "bindings": [], "programs": rows}))
 
 
-def _suites(root, cases, core):
-    """A derived suite of ``{case: refusal or None}`` for DEVICE, and a core suite of ``{overload: result or refusal}``."""
-    _bundle(root / "derived/programs", {name: (np.arange(3.0, dtype=np.float32), {}) for name, no in cases.items() if not no})
-    rows = [{"overload": DEVICE, "directory": f"cases/{name}", "status": "supported", "frontend_refusal": no}
+def _suites(root, cases, core, shared):
+    """A derived suite of ``{case: refusal or None}`` for DEVICE, and a core suite of ``{overload: result or refusal}``.
+
+    The cases of ``shared`` have the program of another one."""
+    _bundle(root / "derived/programs", {name: (np.arange(3.0, dtype=np.float32), {}) for name, no in cases.items()
+                                         if not no and name not in shared})
+    rows = [{"overload": DEVICE, "directory": f"cases/{shared.get(name, name)}", "status": "supported", "frontend_refusal": no}
             for name, no in cases.items()]
     (root / "derived/support.json").write_text(json.dumps(
         {"schema": "merlin.design_support", "matched_overloads": [DEVICE] if cases else [], "cases": rows}))
@@ -49,24 +52,32 @@ def _suites(root, cases, core):
 
 @pytest.fixture
 def check(tmp_path, monkeypatch):
-    """Run the check with a compiler and a simulator that return ``wrong`` where it names a program."""
-    def run(cases, core, wrong=(), blind=(), device=None):
-        derived, suite = _suites(tmp_path, cases, core)
+    """Run the check with a compiler and a simulator that return ``wrong`` where it names a program.
+
+    On the ``blind`` sides a corrupted reference passes. ``broken`` says for a side how the control's run ends instead."""
+    def run(cases, core, wrong=(), blind=(), device=None, broken=None, shared=None):
+        derived, suite = _suites(tmp_path, cases, core, shared or {})
+        broken = broken or {}
         kept = {name: value[0] if isinstance(value, tuple) else value for name, value in core.items()}
 
         def qualify(repo, bundle, *, program, **options):
+            assert options["private_inputs"] == (derived, suite)  # Both hold the references, not only the graded bundle.
             assert options["limit_host_work"] and options["exact_float"] and options["fidelity"] == "functional"
             checks = []
             for name in sorted(program):
                 right = load_program(bundle, name, io_only=True).goldens[0].tolist() == [0, 1, 2] or "device" in blind
-                passed = right and name not in wrong
-                checks.append({"name": name, "passed": passed, "detail": None if passed else "wrong values"})
+                passed, detail = right and name not in wrong, "1 output elements wrong; first: ?"
+                if not right and "device" in broken:
+                    passed, detail = broken["device"]
+                checks.append({"name": name, "passed": passed, "detail": "9 cycles" if passed else detail})
             return {"checks": checks}
 
         def host(bundle, out, **options):
             name = json.loads((bundle / "bundle.json").read_text())["programs"][0]["name"]
             if name in wrong:
                 raise RuntimeError("the program trapped")
+            if "cpu" in broken and out.name == "run" and out.parent.name == "control-cpu":
+                raise OSError(broken["cpu"])
             return tuple(load_program(bundle, name, io_only=True).goldens) if "cpu" in blind else (kept[name],)
 
         monkeypatch.setattr(operators, "qualify_phase", qualify)
@@ -105,8 +116,15 @@ def test_a_list_with_an_operation_that_is_not_in_the_core_suite_is_refused(check
 def test_one_wrong_or_refused_derived_program_fails_its_operation(check):
     result = check({"case_0": None, "case_1": None, "case_2": "C06: element type"}, {DEVICE: VALUE}, wrong={"case_1"})
     row, = result["rows"]
-    assert row["failed"] == ["case_1: wrong values", "not in the bundle: C06: element type"] and row["programs"] == 3
+    assert row["failed"] == ["case_1: 1 output elements wrong; first: ?", "not in the bundle: C06: element type"] and row["programs"] == 3
     assert not result["passed"] and result["passing"] == 0
+
+
+def test_a_program_that_two_calls_share_counts_once(check):
+    result = check({"case_0": None, "case_1": None}, {DEVICE: VALUE, "aten.on_cpu.default": VALUE}, wrong={"case_0"},
+                   shared={"case_1": "case_0"})
+    row = result["rows"][0]
+    assert (row["programs"], len(row["failed"])) == (1, 1)
 
 
 def test_a_program_that_was_not_captured_or_did_not_run_is_a_failure(check):
@@ -123,6 +141,19 @@ def test_a_check_that_accepts_a_corrupted_reference_does_not_pass(check, side):
     result = check({"case_0": None}, {DEVICE: VALUE, "aten.on_cpu.default": VALUE}, blind={side})
     assert result["passing"] == 2 and not result["passed"]
     assert [control["passed"] for control in result["controls"]] == [side == "device", side == "cpu"]
+
+
+@pytest.mark.parametrize("side,end", [
+    ("device", (None, "not measured: time limit")),
+    ("device", (False, "compile: 1 output elements wrong")),
+    ("device", (False, "spike exit 1 with no result (a trap, hang or crash)")),
+    ("cpu", "No space left on device"),
+])
+def test_a_control_that_fails_for_another_reason_than_a_value_proves_nothing(check, side, end):
+    result = check({"case_0": None}, {DEVICE: VALUE, "aten.on_cpu.default": VALUE}, broken={side: end})
+    assert result["passing"] == 2 and not result["passed"]
+    assert [control["passed"] for control in result["controls"]] == [side == "device", side == "cpu"]
+    assert "NOT DETECTED" in operators.table(result)
 
 
 def test_uninitialized_results_are_compared_by_type_and_shape_and_not_used_as_the_control(check):

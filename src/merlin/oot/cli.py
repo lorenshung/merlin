@@ -1339,7 +1339,8 @@ def register(commands) -> None:
     ops.add_argument("--design", type=Path, required=True, help="the target's design")
     ops.add_argument("--sims", type=Path, help="a sims/ directory to choose from instead of the design's")
     ops.add_argument("--unpinned", action="store_true", help=UNPINNED)
-    ops.add_argument("--sandbox", action="store_true", help="compile under bubblewrap ($MERLIN_LOOP_DENY hidden)")
+    ops.add_argument("--sandbox", action="store_true",
+                     help="compile under bubblewrap (both suites and $MERLIN_LOOP_DENY hidden)")
     ops.add_argument("--timeout", type=float, default=600.0, help="seconds per compile and per simulator run")
     ops.add_argument("--jobs", type=int, help=JOBS_HELP)
     ops.set_defaults(func=_check_operators)

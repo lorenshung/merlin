@@ -215,7 +215,8 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
                   compile_only: bool = False, placement_evidence: bool = False, paired: bool = False,
                   baseline_receipt=None, qualify_baseline=False, runtime_evidence=False,
                   limit_host_work=False, exact_float=False, count: int | None = None, seed: int | None = None,
-                  limit_code_growth=False, max_work: int | None = None) -> dict:  # fmt: skip
+                  limit_code_growth=False, max_work: int | None = None,
+                  private_inputs: tuple[Path, ...] = ()) -> dict:  # fmt: skip
     """Compile every prepared phase of ``bundle`` whole, run it on its stored inputs and compare each result.
 
     Phases are worked on at once (:func:`grade`): up to ``jobs``, else up to the engine's
@@ -227,7 +228,8 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
     compiles and links every phase (forbidden instructions included) and executes none (:class:`CompileOnly`).
     ``count`` grades that many phases, drawn with ``seed`` (default: :func:`~merlin.oot.grading.probe.eval_seed`)
     from those that take at most ``max_work`` multiply-accumulates and tensor elements. ``program`` names one phase,
-    or is a set of names. ``limit_code_growth`` adds the checks of :func:`merlin.oot.grading.code_growth.check`.
+    or is a set of names. ``limit_code_growth`` adds the checks of :func:`merlin.oot.grading.code_growth.check`. With
+    ``sandbox``, ``private_inputs`` are hidden from compiles too.
     """
     seed = None if count is None else eval_seed(seed)
     if paired and baseline is None:
@@ -255,7 +257,7 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
                     jobs=jobs, priority=priority, places=places, compile_only=compile_only,
                     placement_evidence=placement_evidence, runtime_evidence=runtime_evidence, paired=paired, warm=fixed,
                     limit_host_work=limit_host_work, exact_float=exact_float, count=count, seed=seed,
-                    max_work=max_work, private_inputs=(Path(baseline_receipt).resolve(),) if baseline_receipt else ())  # fmt: skip
+                    max_work=max_work, private_inputs=(*private_inputs, *([Path(baseline_receipt).resolve()] if baseline_receipt else [])))  # fmt: skip
     if fixed:
         from merlin.oot.grading import panel
 

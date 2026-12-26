@@ -234,6 +234,9 @@ def run_limits(run: dict[str, Any], where: str = "run") -> tuple[int | None, int
     return found[0], found[1]
 
 
+WRONG = "output elements wrong"  # After their number, at the start of the detail of a program that computed other values.
+
+
 def read_result(log: str, returncode: int, engine: str = "engine") -> tuple[bool, int | None, str]:
     """(passed, cycles, detail) from the harness's output and the engine's exit status."""
     result = None
@@ -257,7 +260,7 @@ def read_result(log: str, returncode: int, engine: str = "engine") -> tuple[bool
         return False, None, f"{engine} exit {returncode} with no result (a trap, hang or crash): {tail}"
     cycles, bad = result
     if bad:
-        wrong = [f"{bad - len(damage)} output elements wrong; first: {first or '?'}"] if bad > len(damage) else []
+        wrong = [f"{bad - len(damage)} {WRONG}; first: {first or '?'}"] if bad > len(damage) else []
         return False, cycles, "; ".join([*wrong, *(f"the program {what}" for what in damage)])
     if returncode != 0:
         return False, cycles, f"{engine} exit {returncode} after a correct result"
