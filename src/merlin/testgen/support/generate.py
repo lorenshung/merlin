@@ -25,7 +25,7 @@ from merlin.contracts.numerics.readout import SCALED, equivalent_round_clamp_ord
 from merlin.verification import reference
 from merlin.verification.design_reference import matmul
 from merlin.verification.design_reference import region as region_reference
-from merlin.testgen.support.programs import write_programs
+from merlin.testgen.support.programs import share_programs, write_programs
 from merlin.testgen.support.search import (
     classify_region, eager, exact as _exact, fresh_draws, isolated, limit_witnesses, probe_types, program, search,
 )
@@ -653,6 +653,7 @@ def _index(report):
             "A match means that the imported call decodes to a declared region or matrix mapping. "
             "PyTorch on the CPU, the interpreted MLIR and the design reference return equal results for it. "
             "The cases below keep a few overloads for each way of reaching a mapping. "
+            "Cases that import to the same program with the same values share a directory. "
             "In `A -> B`, B reads the result of A, rescaled and saturated to narrow integers. "
             "Device execution is unverified."
         ),
@@ -768,6 +769,7 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
         }
         if bundles:
             report["observations"] = _observations(design, bundles, root)
+        share_programs(root, rows)
         report["mlir_verified"] = write_programs(root, rows)
         _write(root / "support.json", report)
         (root / "README.md").write_text(_index(report))

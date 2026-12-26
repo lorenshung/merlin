@@ -1,5 +1,6 @@
 """Pack the derived cases into one m2m bundle that an OOT grader can compile and run."""
 
+import hashlib
 import shutil
 
 import numpy as np
@@ -27,6 +28,40 @@ def refused_by_mlir(tool, path):
     """What MLIR's verifier refuses in this file, or None. xDSL's verifier accepts more."""
     checked = run([tool.path, "--allow-unregistered-dialect", path, "-o", "/dev/null"], check=False, timeout=60)
     return f"invalid MLIR: {checked.output.strip().splitlines()[0]}" if checked.returncode else None
+
+
+def _content(folder):
+    """What a case computes: its program without the names of the calls it came from, its inputs and its results."""
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.normalize.cse import ANCHOR
+
+    module = ir.parse((folder / "program.mlir").read_text())
+    for op in module.walk():
+        op.attributes = {name: value for name, value in op.attributes.items()
+                         if not name.startswith("prov.") or name == ANCHOR}
+        if op.name == "func.func":
+            op.arg_attrs = op.res_attrs = None
+    digest = hashlib.sha256(ir.print_generic(module).encode())
+    with np.load(folder / "tensors.npz") as tensors:
+        for name in sorted(tensors.files):
+            digest.update(f"{name}:{tensors[name].dtype}:{tensors[name].shape}:".encode() + tensors[name].tobytes())
+    return digest.hexdigest(), (folder / "interface.mlir").exists()
+
+
+def share_programs(root, cases):
+    """Keep one directory for the cases that hold the same program and values. Each case still has its own row.
+
+    Different overloads often import to one program. A test of the design's own conditions keeps its directory, and one
+    without a PyTorch program gives way to one that has it.
+    """
+    kept = {}
+    held = [row for row in cases if "directory" in row]
+    for row in sorted(held, key=lambda row: (row["source"] == "emitted", "call" in row)):
+        folder = root / row["directory"]
+        first = kept.setdefault(_content(folder), row)
+        if first is not row:
+            shutil.rmtree(folder)
+            row.update({key: first[key] for key in ("directory", "mlir_sha256") if key in first})
 
 
 def write_programs(root, cases):
@@ -64,16 +99,19 @@ def write_programs(root, cases):
     if not programs:
         return verifier is not None
     publish()
-    bundle = open_bundle(out)
+    bundle, refusals = open_bundle(out), {}
     for program in bundle.programs:
         refusal = verifier and refused_by_mlir(verifier, root / stored[program.name]["directory"] / "program.mlir")
         try:
             prepare_program(program, bundle.format)
         except FrontendRefusal as error:
             refusal = refusal or str(error)
-        stored[program.name]["frontend_refusal"] = refusal
+        refusals[stored[program.name]["directory"]] = refusal
         if refusal:
             del programs[program.name]
             shutil.rmtree(out / program.name)
+    for row in cases:
+        if "directory" in row:
+            row["frontend_refusal"] = refusals[row["directory"]]
     publish()
     return verifier is not None
