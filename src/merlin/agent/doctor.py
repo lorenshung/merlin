@@ -159,7 +159,8 @@ def _grader_python() -> Check:
 
     with tempfile.TemporaryDirectory() as d:
         script = Path(d) / "imports.py"
-        script.write_text("import json, merlin; print(json.dumps({'passed': True}))")
+        script.write_text("import json, merlin\n"
+                          "print(json.dumps({'passed': True, 'checks': [{'name': 'import', 'passed': True}]}))")
         verdict = CommandGrader(GradeTier("doctor", ("{python}", str(script)), Path(d), 60)).grade(Path(d), 0, Path(d))
     return Check("graders can import Merlin", "ok" if verdict.passed else "fail", verdict.error or sys.executable)
 

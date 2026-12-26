@@ -165,10 +165,11 @@ def _tier(tmp_path, name, verdict=None, body=None, **kw):
 
 
 def test_two_tiers_reporting_cycles_keep_their_own_metrics(tmp_path):
+    passed = {"passed": True, "checks": [{"name": "ok", "passed": True}]}
     tiers = [
-        _tier(tmp_path, "qualify", {"passed": True, "metrics": {"sites_total": 3}}),
-        _tier(tmp_path, "probe", {"passed": True, "metrics": PROBE}),
-        _tier(tmp_path, "rtl", {"passed": True, "metrics": RTL}),
+        _tier(tmp_path, "qualify", {**passed, "metrics": {"sites_total": 3}}),
+        _tier(tmp_path, "probe", {**passed, "metrics": PROBE}),
+        _tier(tmp_path, "rtl", {**passed, "metrics": RTL}),
     ]
     v = Ladder(tiers).grade(tmp_path, 0, tmp_path)
     assert v.metrics_by_tier == {"qualify": {"sites_total": 3}, "probe": PROBE, "rtl": RTL}

@@ -65,7 +65,8 @@ value = first[2] if first[:2] == ["#", "speedup"] else "none"
 if value == "crash":
     sys.exit("the simulator crashed")
 metrics = {} if value == "none" else {"speedup": float(value), "cycles": round(1000 / float(value))}
-print(json.dumps({"passed": True, "summary": f"speedup {value}", "metrics": metrics}))
+print(json.dumps({"passed": True, "summary": f"speedup {value}", "metrics": metrics,
+                  "checks": [{"name": "ok", "passed": True}]}))
 """
 
 
