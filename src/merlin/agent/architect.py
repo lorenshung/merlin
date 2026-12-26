@@ -146,8 +146,8 @@ def unlisted(allowed: Sequence[Path], root: Path = Path("/")) -> Iterator[Path]:
     return walk(root)
 
 
-def hidden_paths(config: RunConfig, extra: Sequence[Path] = ()) -> tuple[Path, ...]:
-    """Everything the agent may not read, beyond what Codex hides itself.
+def answer_paths(config: RunConfig, extra: Sequence[Path] = ()) -> tuple[Path, ...]:
+    """The paths that hold answers, records or references. The sandbox hides them and the audit looks for them.
 
     - the config's ``codex.deny_read`` (the grader and other task-private files);
     - Merlin's own source, except the generic compiler modules in the optimization condition;
@@ -156,8 +156,6 @@ def hidden_paths(config: RunConfig, extra: Sequence[Path] = ()) -> tuple[Path, .
     - other runs: sibling run directories, and ``extra`` (a study passes every other arm's run
       directory, which may not exist yet; the sandbox masks it all the same);
     - ``$MERLIN_AGENT_DENY``: a machine-wide list, e.g. reference compilers that would answer the task;
-    - with ``$MERLIN_AGENT_ALLOW``, everything on this machine outside the system directories, the run and the listed
-      paths, so that nobody has to list what to hide;
     - the inputs the run supplies to tools (``task.tool_inputs``), in every arm: an arm without the tool
       must not read what the tool would have been given.
     """
@@ -169,8 +167,6 @@ def hidden_paths(config: RunConfig, extra: Sequence[Path] = ()) -> tuple[Path, .
     if run.parent.is_dir():
         siblings = [p for p in run.parent.iterdir() if p.is_dir() and p != run and (p / "state.json").exists()]
     machine = [Path(p) for p in os.environ.get("MERLIN_AGENT_DENY", "").split(os.pathsep) if p]
-    if listed := [Path(p) for p in os.environ.get("MERLIN_AGENT_ALLOW", "").split(os.pathsep) if p]:
-        machine += unlisted([*listed, run, config.workspace, Path(sys.prefix), Path(sys.base_prefix)])
     bound = [b.path for b in config.tool_inputs if b.path is not None]
     references = list(grader_inputs(config))
     source = merlin_source()
@@ -220,11 +216,27 @@ def hidden_paths(config: RunConfig, extra: Sequence[Path] = ()) -> tuple[Path, .
             design, name = experiment_record.identify(config.source, config.name)
             runs = experiment_dir(design, name) / "runs"
             references.extend(sorted(path for path in runs.glob("*") if path.is_dir() and path not in run.parents))
-    workspace = config.workspace.resolve()
     # A draw of `merlin design support` keeps its seed and a second copy of each case beside its programs.
     draws = [path.parent for path in config.private_inputs if (path.parent / "support.json").is_file()]
     paths = [*config.codex.deny_read, *config.private_inputs, *draws, *own, *siblings, *extra, *machine,
              *bound, *references]
+    return _outermost(paths, config.workspace.resolve())
+
+
+def hidden_paths(config: RunConfig, extra: Sequence[Path] = ()) -> tuple[Path, ...]:
+    """Everything the sandbox hides from the agent, beyond what the runner hides itself.
+
+    These are the :func:`answer_paths`. With ``$MERLIN_AGENT_ALLOW``, they are also everything on this machine outside
+    the system directories, the run and the listed paths, so that nobody has to list what to hide. The audit does not
+    look for those others: an ordinary command names ``/tmp`` or ``~/.bashrc``.
+    """
+    paths = list(answer_paths(config, extra))
+    if listed := [Path(p) for p in os.environ.get("MERLIN_AGENT_ALLOW", "").split(os.pathsep) if p]:
+        paths += unlisted([*listed, config.run_dir, config.workspace, Path(sys.prefix), Path(sys.base_prefix)])
+    return _outermost(paths, config.workspace.resolve())
+
+
+def _outermost(paths: Sequence[Path], workspace: Path) -> tuple[Path, ...]:
     # A path that contains the workspace would hide the workspace itself; such entries are dropped.
     kept = [
         p for p in dict.fromkeys(Path(p).resolve() for p in paths) if not (workspace == p or p in workspace.parents)
@@ -322,6 +334,7 @@ class Architect:
         if problems:
             raise RunError("; ".join(problems))
         self.deny = hidden_paths(config, extra_deny)
+        self.answers = answer_paths(config, extra_deny)
         # Inputs the broker supplies to granted tools (task.tool_inputs); hidden from the agent in every arm.
         self.bindings = bindings(config, self.grant)
         self.tool_inputs: dict | None = None
@@ -674,7 +687,7 @@ class Architect:
             round_dir=self._round_dir(index),
             sessions=sessions,
             grader=self.grader,
-            deny=self.deny,
+            answers=self.answers,
             sleep=self._sleep,
             merlin_tools=self.merlin_tools,
             grades=grades,

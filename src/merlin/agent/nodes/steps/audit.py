@@ -87,11 +87,11 @@ def audit(events: Iterable[AgentEvent], forbidden: Sequence[str],
 
 @dataclass(frozen=True)
 class Audit:
-    """Audit the round's turn against the configured forbidden patterns and every hidden path."""
+    """Audit the round's turn against the configured forbidden patterns and every path that holds answers."""
 
     name: str = "audit"
 
     def run(self, ctx: RoundContext) -> None:
         events = ctx.outcome.events if ctx.outcome else []
         runner = ctx.sessions["author"].runner
-        ctx.audit = audit(events, [*ctx.config.forbidden, *(str(p) for p in ctx.deny)], partial(confined.refused, runner))
+        ctx.audit = audit(events, [*ctx.config.forbidden, *(str(p) for p in ctx.answers)], partial(confined.refused, runner))

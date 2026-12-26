@@ -233,6 +233,16 @@ def test_reading_the_grader_fails_the_audit(tmp_path):
     assert result.state.rounds[0].verdict["passed"] is True  # the grade alone would have passed
 
 
+def test_an_ordinary_path_outside_the_allow_list_is_hidden_and_not_a_breach(tmp_path, monkeypatch):
+    for name in ("tools", "tmp"):
+        (tmp_path / name).mkdir()
+    monkeypatch.setenv("MERLIN_AGENT_ALLOW", str(tmp_path / "tools"))
+    build = f"cc -c a.c -o {tmp_path}/tmp/a.o && size {tmp_path}/tmp/a.o"
+    arch, _ = make(tmp_path, [(RIGHT, TurnStatus.COMPLETED, report(), build)])
+    assert tmp_path / "tmp" in arch.deny
+    assert arch.run().reason is StopReason.SOLVED
+
+
 def test_budget_stops_before_paying_for_another_round(tmp_path):
     steps = [(WRONG, TurnStatus.COMPLETED, report())] * 3
     result = make(tmp_path, steps, max_total_tokens=150, plateau_rounds=0)[0].run()
