@@ -42,12 +42,20 @@ The repository holds no finished Gemmini compiler. An agent writes one from an e
    merlin agent doctor "$CONFIG"
    ```
 
-4. Start the run. This one stops writing after two hours and then grades the best version on the hidden draw and on Verilator. A run refuses to start with less than 200 GB of free disk. Set `MERLIN_MIN_FREE`, for example to `30G`, on a smaller machine.
+4. Start the run. This one stops writing after two hours. If a version passes every check of a round, it is then graded on the hidden draw and on Verilator. A run refuses to start with less than 200 GB of free disk. Set `MERLIN_MIN_FREE`, for example to `30G`, on a smaller machine.
 
    ```sh
    merlin agent run "$CONFIG" --run-dir "$WORK/run" --authoring-seconds 7200
    merlin agent status "$WORK/run"
    merlin oot export "$WORK/run" "$WORK/compiler"
+   ```
+
+   If no version passes, export the best one yourself and grade it on the hidden draw. Use `--fidelity cycle-accurate --max-macs 1000000` without the two limits for Verilator.
+
+   ```sh
+   merlin oot export "$WORK/run/stages/functional/gen-0/arm-0" "$WORK/compiler"
+   merlin oot qualify "$WORK/compiler" --bundle "$WORK/fresh/programs" --whole-phase --verdict --fidelity functional \
+     --limit-host-work --limit-code-growth --exact-float --timeout 240 --sandbox
    ```
 
 5. Check every core ATen operation. The compiler runs its operations on Gemmini, and Merlin compiles the others for the CPU. `--sandbox` hides the expected results from the compiler. Add `--device FILE` to choose which operations belong to Gemmini.
