@@ -199,8 +199,10 @@ def tidy(dest: Path, passed: bool, *, keep: bool = False) -> bool:
 
 
 
-ORACLE = ("stored outputs per captured phase: integers byte for byte, floats under "
-          f"merlin.verification's float policy {FloatPolicy()}")  # fmt: skip
+def _oracle(exact_float: bool) -> str:
+    rule = "every type byte for byte" if exact_float else (
+        f"integers byte for byte, floats under merlin.verification's float policy {FloatPolicy()}")
+    return f"stored outputs per captured phase: {rule}"
 
 
 def _default_out(bundle: Path, engine, fidelity, seed=None) -> Path:
@@ -257,7 +259,8 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
                     jobs=jobs, priority=priority, places=places, compile_only=compile_only,
                     placement_evidence=placement_evidence, runtime_evidence=runtime_evidence, paired=paired, warm=fixed,
                     limit_host_work=limit_host_work, exact_float=exact_float, count=count, seed=seed,
-                    max_work=max_work, private_inputs=(*private_inputs, *([Path(baseline_receipt).resolve()] if baseline_receipt else [])))  # fmt: skip
+                    max_work=max_work,
+                    private_inputs=(*private_inputs, *([Path(baseline_receipt).resolve()] if baseline_receipt else [])))  # fmt: skip
     if fixed:
         from merlin.oot.grading import panel
 
@@ -416,11 +419,14 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
     phases = [p for p in prepare(chosen) if wanted is None or p.name in wanted]
     if not phases:
         raise ValueError(f"no captured phase matching {program!r}")
+    sample = {}
     if count is not None:
         small = [i for i, p in enumerate(phases) if not max_work or _cost(p) <= max_work]
         if not small:
             raise ValueError(f"no phase takes at most {max_work} multiply-accumulates and elements")
+        sample = {"phases_total": len(phases), "phases_eligible": len(small), "max_macs": max_work}
         phases = [phases[i] for i in sorted(random.Random(seed).sample(small, min(count, len(small))))]
+        sample["phases_chosen"] = len(phases)
     digest = hashlib.sha256((admitted.path / "bundle.json").read_bytes()).hexdigest()
     cases = [Program("forward", _forward(phase), {}, "whole_phase", design=design, bundle=admitted, captured=phase,
                      warmup=paired or warm, exact_float=exact_float)
@@ -461,6 +467,10 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
             result = result | {"summary": f"{ok}/{len(result['checks'])} phases compile and link (not executed)",
                                "metrics": {k: v for k, v in result["metrics"].items() if k not in timed}
                                | {"compile_only": True}}  # fmt: skip
+        if sample:
+            result["metrics"] |= sample
+            bound = f" (--max-macs {max_work})" if max_work else ""
+            result["summary"] += f"; {len(phases)} of {sample['phases_total']} phases drawn, {sample['phases_eligible']} eligible{bound}"
         if placement_evidence or paired:
             metrics = result["metrics"]
             if "speedup_by_program" in metrics:
@@ -479,7 +489,7 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
                     metrics["measurement"] = str(out / measurement.INDEX)
                     result["artifacts"].append({"path": str(out / measurement.INDEX)})
         return result | {"bundle_sha256": digest, "workload": admitted.workload, "programs": lanes[index].report.programs,
-                         "oracle": ORACLE, "out": str(lanes[index].out)}  # fmt: skip
+                         "oracle": _oracle(exact_float), "out": str(lanes[index].out)}  # fmt: skip
 
     # The capture and output oracle stay outside the candidate workspace.
     private = (admitted.path, *(lane.out for lane in lanes), *private_inputs)
@@ -676,4 +686,4 @@ def _settle(lane, phases, policy, keep: bool, *, placement_evidence=False, runti
     return finish
 
 
-__all__ = ["FLOAT_CTYPES", "CompileOnly", "ORACLE", "PREPARE", "float_check", "grade", "harness", "qualify_phase", "tidy"]
+__all__ = ["FLOAT_CTYPES", "CompileOnly", "PREPARE", "float_check", "grade", "harness", "qualify_phase", "tidy"]

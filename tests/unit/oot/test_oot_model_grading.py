@@ -349,11 +349,12 @@ def test_the_cli_takes_sites_all(tmp_path, fake, capsys):
 
 
 @pytest.mark.parametrize("exact", [False, True])
-def test_the_cli_compares_whole_phases_exactly_on_request(tmp_path, fake, phases, exact):
+def test_the_cli_compares_whole_phases_exactly_on_request(tmp_path, fake, phases, exact, capsys):
     argv = ["qualify", str(fake["repos"]["fast"]), "--bundle", str(BUNDLE), "--fidelity", "functional",
             "--sims", str(fake["sims"]), "--verdict", *["--exact-float"] * exact]  # fmt: skip
     assert cli.main([*argv, "--whole-phase", "--out", str(tmp_path / "o")]) == 0
     assert fake["exact"] == [exact] * len(phases)
+    assert ("float policy" in json.loads(capsys.readouterr().out)["oracle"]) is not exact
 
 
 # ---- a baseline -----------------------------------------------------------------------------------------
@@ -464,6 +465,21 @@ def test_a_sample_of_phases_follows_the_seed_and_fits_the_bundle(tmp_path, fake,
     assert sampled("eval", None, 1) == chosen[3]
     assert cli.main(["qualify", str(fake["repos"]["fast"]), "--bundle", str(BUNDLE), "--phases", "1", "--verdict"]) == 2
     assert "--phases requires --whole-phase" in capsys.readouterr().err
+
+
+def test_a_sample_says_how_many_phases_it_left_out(tmp_path, fake, phases, monkeypatch):
+    costs = dict(zip(phases, (10, 20, 30), strict=True))
+    monkeypatch.setattr(phase, "_cost", lambda found: costs[found.name])
+
+    def graded(out, **options):
+        return phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / out, sims=fake["sims"], tools=_tools(),
+                                   **options)
+
+    result = graded("some", count=1, seed=3, max_work=20)
+    counts = {"phases_total": 3, "phases_eligible": 2, "phases_chosen": 1, "max_macs": 20}
+    assert counts.items() <= result["metrics"].items()
+    assert "1 of 3 phases drawn, 2 eligible (--max-macs 20)" in result["summary"]
+    assert not counts.keys() & graded("every")["metrics"].keys()
 
 
 def test_a_whole_phase_baseline_measures_and_never_fails(tmp_path, fake, phases):
