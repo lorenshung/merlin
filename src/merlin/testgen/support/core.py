@@ -140,8 +140,9 @@ def rank(inputs, outputs):
 
 
 def _told(found, overload, needed=any):
-    """Whether the overload has a call, or only calls, that are finite, compute something and are small enough to run."""
-    return needed(not any(key[:4]) for key, _ in found.get(overload, {}).values())
+    """Whether the overload has a call, or only calls, that are finite, compute something from distinct values and are small
+    enough to run."""
+    return needed(not any(key[:5]) for key, _ in found.get(overload, {}).values())
 
 
 class _Recorder(TorchDispatchMode):

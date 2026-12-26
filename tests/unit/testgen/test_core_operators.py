@@ -83,6 +83,14 @@ def test_calls_come_from_the_samples_and_else_from_the_schema():
     assert all(len(calls) <= core.TRIED for calls in found.values())
 
 
+def test_a_lone_result_shows_more_than_zero_or_its_only_input():
+    found = find_calls(["aten.prod.default"], 4)
+    _, args, kwargs = core._unpack(next(iter(found["aten.prod.default"].values()))[1])
+    model, inputs = made("aten.prod.default", *args, **kwargs)
+    result, = results(model, inputs)
+    assert result.item() != 0 and inputs[0].unique().numel() >= core.DISTINCT
+
+
 def test_the_best_call_of_each_type_goes_before_a_second_one_of_another():
     calls = {(kind, text): ((False,) * 4 + (size,), b"") for kind, text, size in (
         ("float", "a", 1), ("float", "b", 2), ("int", "c", 3), ("int", "d", 4))}
