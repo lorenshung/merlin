@@ -14,7 +14,7 @@ import pytest
 from tests.assertions import raises
 from scripted import EXAMPLE, RIGHT, TRUNCATES, WRONG, ScriptedRunner, report, review
 
-from merlin.agent import Architect, ConfigError, Experiment, RunError, StopReason, load_config
+from merlin.agent import Architect, ConfigError, Experiment, RunError, StopReason, doctor, load_config
 from merlin.agent.architect import bindings, hidden_paths, resolve_grant, tool_input_problems
 from merlin.agent.codex import TurnStatus, Usage
 from merlin.agent.codex.tools import SKILLS_DIR
@@ -527,6 +527,13 @@ def test_a_run_without_a_seeded_draw_is_refused(tmp_path, functional, monkeypatc
     assert problem.startswith(f"${config.operator_draw_env}: ") and "90210" not in problem
     with raises(RunError, contains=problem):
         Architect(config, runners={"author": ScriptedRunner(config.workspace, [])})
+
+
+def test_the_doctor_refuses_a_host_without_the_simulators_of_the_tiers(tmp_path, functional, monkeypatch):
+    config, _ = functional
+    monkeypatch.setenv("MERLIN_EXT_CHIPYARD", str(tmp_path / "missing"))
+    failed = {check.name for check in doctor._config_checks(config, [], 1) if check.status == "fail"}
+    assert {"functional engine", "cycle-accurate engine"} <= failed
 
 
 def test_a_fresh_draw_is_hidden_with_its_seed_and_its_second_copy(tmp_path, functional):

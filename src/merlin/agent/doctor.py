@@ -471,19 +471,20 @@ def _config_checks(config, experiments, parallel: int) -> list[Check]:
     if config.compiler_profile:
         checks.append(_compiler_cmake(hidden_paths(config)))
     target = config.oot.target if config.oot else config.native_target
-    if target and any("cycle-approx" in tier.argv for tier in config.tiers):
+    named = {level for tier in config.tiers for flag, level in zip(tier.argv, tier.argv[1:]) if flag == "--fidelity"}
+    for level in sorted(named) if target else ():
         from merlin.oot.engines import ToolsMissing, select
 
         design = config.inputs.get(config.oot.design_input if config.oot else "DESIGN")
         if design is not None and design.name == "spec":
             design = design.parent
         try:
-            timing = select(target, fidelity="cycle-approx", design=design)
+            timing = select(target, fidelity=level, design=design)
             pinned = timing.engine_build.get("pinned")
-            checks.append(Check("cycle-approx engine", "ok" if pinned else "fail",
+            checks.append(Check(f"{level} engine", "ok" if pinned else "fail",
                                 f"{timing.engine.name} · {timing.engine_build['state']}"))
         except (OSError, ValueError, ToolsMissing) as exc:
-            checks.append(Check("cycle-approx engine", "fail", str(exc)))
+            checks.append(Check(f"{level} engine", "fail", str(exc)))
     deny = hidden_paths(config)
     checks += [_readable(name, path, deny) for name, path in config.inputs.items()]
     for tier in config.tiers:
