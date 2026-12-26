@@ -20,6 +20,7 @@ import numpy as np
 from merlin.common import cpu_pool
 from merlin.compiler.discovery import discover
 from merlin.compiler.frontend import ir
+from merlin.compiler.frontend.prepare import ALLOWED_ELEMENTS, tensor_values
 from merlin.compiler.interface.regions import RegionRefused, decode, matches
 from merlin.verification import reference
 from merlin.verification.design_reference import region as region_reference
@@ -252,6 +253,8 @@ def attempt(design, call, narrow, compute, held, *, form="raw", record=None):
         if converted.opaque_calls:
             return "frontend_opaque:" + "+".join(sorted(converted.opaque_calls))
         converted.module.verify()
+        if foreign := {str(v.type.element_type) for _, v in tensor_values(converted.module)} - ALLOWED_ELEMENTS:
+            return "frontend_refused:" + "+".join(sorted(foreign))
         regions = None
         if record is None:
             stage = "discovery"

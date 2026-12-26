@@ -554,12 +554,16 @@ def _forked(item):
     return _work(item)
 
 
+def _can_fork() -> bool:
+    return threading.active_count() == 1  # a lock that another thread holds would stay locked in the fork
+
+
 def ordered(work, items, jobs: int, *, cost=None, processes: bool = False) -> list:
     """``[work(item) for item in items]``, with up to ``jobs`` items at once; results in the items' order.
 
     Workers are threads, which suits work that waits for subprocesses. With ``processes`` they are forks of this
     process, because threads parse IR one at a time. The work of a fork changes nothing here but its result, which has
-    to pickle. A process that already runs threads cannot fork safely and keeps to threads.
+    to pickle. A process that already runs threads keeps to them.
 
     With ``cost`` (item -> number), the costliest items start first. Workers run inside a CPU slot the caller holds
     (:func:`merlin.common.cpu_pool.carry`). An exception in one item is raised after all finish.
@@ -569,7 +573,7 @@ def ordered(work, items, jobs: int, *, cost=None, processes: bool = False) -> li
     if jobs <= 1 or len(items) <= 1:
         return [work(item) for item in items]
     order = sorted(range(len(items)), key=lambda i: -cost(items[i])) if cost else range(len(items))
-    if processes and threading.active_count() == 1:
+    if processes and _can_fork():
         _work, call = work, _forked
         workers = ProcessPoolExecutor(min(jobs, len(items)), mp_context=multiprocessing.get_context("fork"))
         gc.freeze()  # a collection in a fork would otherwise copy every page of this process

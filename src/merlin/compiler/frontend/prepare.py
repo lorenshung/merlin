@@ -117,7 +117,7 @@ class _Checker:
             self.findings.append(Finding(rule, severity, self.stage, len(offenders), message, text))
 
 
-def _tensor_values(module: ModuleOp):
+def tensor_values(module: ModuleOp):
     for op in module.walk():
         for value in (*op.results, *(arg for region in op.regions for block in region.blocks
                                      for arg in block.args)):
@@ -149,7 +149,7 @@ def _structure_rules(module: ModuleOp, program: Program, checker: _Checker, *, r
                                or (op.name.startswith("cf.") and op.name != "cf.assert")],
                   f"ops outside {sorted(allowed)}")
     dynamic, unsupported = [], []
-    for op, value in _tensor_values(module):
+    for op, value in tensor_values(module):
         value_type = value.type
         if not dynamic_sizes and any(d < 0 for d in value_type.get_shape()):
             dynamic.append(op)

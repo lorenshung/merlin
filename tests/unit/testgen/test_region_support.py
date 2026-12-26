@@ -49,7 +49,7 @@ def test_every_declared_bound_has_a_legal_and_an_illegal_program():
     assert {"tile", "tail"} <= {geometry for *_, geometry in weighted}
     assert weighted["weight.least.i8", "raw", "tail"] and not weighted["weight.below.i8", "raw", "tail"]
     assert weighted["weight.greatest.i8", "raw", "tail"] and not weighted["weight.above.i8", "raw", "tail"]
-    assert not weighted["input.i16", "raw", "tail"]
+    assert not weighted["input.i32", "raw", "tail"]
     wide = forms(GEMMINI, "weighted_wide")
     assert {exit for _, exit, _ in wide} == {"raw", "wrapped", "rectified"}
     assert wide["weight.least.i32", "raw", "tail"] and not wide["weight.below.i32", "raw", "tail"]

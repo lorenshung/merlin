@@ -32,7 +32,7 @@ from merlin.testgen.support.search import (
 
 STAGES = [
     "unsupported_tag", "unfillable", "meta_refused", "result_not_dense", "worker_lost", "eager_refused",
-    "nonfinite_result", "result_type", "export_refused", "frontend_opaque", "discovery_refused", "region_refused",
+    "nonfinite_result", "result_type", "export_refused", "frontend_opaque", "frontend_refused", "discovery_refused", "region_refused",
     "mlir_execution_refused", "mlir_numerical_mismatch", "reference_numerical_mismatch",
 ]
 CHAIN_TRIES = 8

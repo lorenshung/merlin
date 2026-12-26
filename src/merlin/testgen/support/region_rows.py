@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from xdsl.dialects.builtin import IntegerType, TensorType
 from xdsl.ir import Block
 
+from merlin.compiler.frontend.prepare import ALLOWED_ELEMENTS
 from merlin.compiler.interface.regions import COPY, Access, emit
 from merlin.contracts.numerics.arithmetic import evaluate_scalar, signed_bounds
 from merlin.contracts.numerics.readout import SCALED, UNSCALED
@@ -104,7 +105,8 @@ def _sums(design, name, row, shapes):
                                 ("weight.below", low - 1, False), ("weight.above", high + 1, False)):
         for bits in widths:
             yield one(f"{form}.i{bits}", raw, "tail", bits=bits, weight=weight, legal=legal, constant=NOT_A_COPY)
-    if foreign := next((bits for bits in (8, 16, 32) if bits not in widths and signed_bounds(bits)[1] <= greatest), None):
+    if foreign := next((bits for bits in (8, 16, 32) if bits not in widths and f"i{bits}" in ALLOWED_ELEMENTS
+                        and signed_bounds(bits)[1] <= greatest), None):
         yield one(f"input.i{foreign}", raw, "tail", bits=foreign, legal=False)
 
     def total(form, count, legal, constant=0):

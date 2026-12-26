@@ -247,6 +247,13 @@ def test_the_suite_holds_a_tiny_and_a_huge_scalar_whose_result_saturates():
         assert abs(tiny) * held < 1 and huge > held
 
 
+def test_a_call_through_a_type_that_the_frontend_refuses_is_not_kept():
+    design, held = load_design("examples/designs/gemmini/spec"), (torch.int8, torch.int32)
+    refused = attempt(design, Call("aten._cast_Half.default", (Slot((17, 18)), False)), torch.int8, torch.float32, held)
+    assert refused == "frontend_refused:f16"
+    assert not isinstance(attempt(design, Call("aten._cast_Int.default", (Slot((17, 18)), False)), torch.int8, torch.int32, held), str)
+
+
 def test_a_float_program_with_wrong_values_is_refused(monkeypatch):
     from merlin.testgen.support import search as module
 
