@@ -51,7 +51,7 @@ class ClaudeRunner:
     def sandbox(self) -> dict[str, Any]:
         s = self.settings
         denied = [*s.deny_read, claude_home(), *private_codex_files(codex_home())]
-        return {"permissions": {"deny": [f"Edit(/{p}/**)" for p in self._inputs]}, "sandbox": {
+        return {"permissions": {"deny": ["Agent(model:*)", *(f"Edit(/{p}/**)" for p in self._inputs)]}, "sandbox": {
             "enabled": True,
             "failIfUnavailable": True,
             "autoAllowBashIfSandboxed": True,

@@ -61,7 +61,7 @@ def test_the_task_inputs_can_be_read_and_not_changed(tmp_path):
     assert argv[-2:] == ["--add-dir", str(spec)]
     config = runner.sandbox()
     assert config["sandbox"]["filesystem"]["denyWrite"] == [str(spec)]
-    assert config["permissions"]["deny"] == [f"Edit(/{spec}/**)"]
+    assert config["permissions"]["deny"] == ["Agent(model:*)", f"Edit(/{spec}/**)"]
     assert "in full" in argv[argv.index("--append-system-prompt") + 1]
 
 
