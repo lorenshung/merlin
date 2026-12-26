@@ -93,16 +93,17 @@ def test_matrix_calls_need_the_product_shape_and_type():
 
 def test_every_number_argument_also_takes_each_class_of_scalar():
     call = Call("aten.add.Scalar", (Slot((4,)), 2, 1))
-    assert [c.args[1:] for c in rescaled(call)] == [*((v, 1) for v in CLASSES), *((2, v) for v in CLASSES)]
+    assert [(name, c.args[1:]) for name, _, c in rescaled(call)] == [
+        *(("other", (v, 1)) for v in CLASSES), *(("alpha", (2, v)) for v in CLASSES)]
     whole = np.float32(-CLASSES[0])
     assert whole * (np.float32(1) / whole) < 1 and whole / whole == 1
     limited = Call("aten.clamp.default", (Slot((4,)), None, 5))
-    assert {c.args[1] for c in rescaled(limited)} == {None, *CLASSES}
+    assert {c.args[1] for *_, c in rescaled(limited)} == {None, *CLASSES}
     assert not list(rescaled(Call("aten.permute.default", (Slot((4, 3)), (1, 0)))))
 
 
 def test_a_traced_call_that_omits_its_defaults_is_rescaled():
-    assert [c.args for c in rescaled(Call("aten.add.Scalar", (Slot((4,)), 2)))] == [(Slot((4,)), v) for v in CLASSES]
+    assert [c.args for *_, c in rescaled(Call("aten.add.Scalar", (Slot((4,)), 2)))] == [(Slot((4,)), v) for v in CLASSES]
 
 
 def test_a_resized_call_keeps_equal_axes_equal():
@@ -142,7 +143,7 @@ def test_probe_shapes_cross_the_row_of_the_designs_own_memories(name):
 
 def test_a_design_without_integer_memories_has_no_limit_witness():
     design = load_design("examples/designs/atlas/spec")
-    assert search(design, ["aten.permute.default"]) == {} and not list(limit_witnesses(design, []))
+    assert search(design, ["aten.permute.default"]) == {} and limit_witnesses(design, []) == ([], [])
 
 
 @pytest.mark.parametrize("scale", [1, 4])
@@ -169,7 +170,8 @@ def test_every_operator_that_holds_an_operand_crosses_the_operand_store():
     passed = Call("aten.permute.default", (Slot((17, 18)), (1, 0))), Call("aten.t.default", (Slot((17, 18)),))
     record = {call: attempt(design, call, torch.int8, torch.int32, (torch.int8, torch.int32)) for call in held + passed}
     empty = Call("aten.mm.default", (Slot((0, 18)), Slot((18, 19)))), torch.int32, record[held[0]] | {"empty": [(0, 18)]}
-    limited = list(limit_witnesses(design, [empty, *((c, torch.int32, r) for c, r in record.items())]))
+    limited, lost = limit_witnesses(design, [empty, *((c, torch.int32, r) for c, r in record.items())])
+    assert not lost
     crossed = {call.overload for call, _, r in limited if "scratchpad:input0" in r["past"]}
     assert crossed == {*(call.overload for call in held), "aten.permute.default"}
     assert max(elements(call, torch.int32) for call, *_ in limited) <= LIMIT_ELEMENTS
@@ -237,7 +239,7 @@ def test_the_suite_holds_a_tiny_and_a_huge_scalar_whose_result_saturates():
     outcomes = search(design, ["aten.div.Scalar", "aten.mul.Scalar", "aten.true_divide.Scalar"], jobs=2)
     for overload in outcomes:
         saturated = {}
-        for call, compute, record in _telling(design, outcomes):
+        for call, compute, record in _telling(design, outcomes)[0]:
             if call.overload == overload and "extreme" in record:
                 model, arrays = program(call, torch.int8, compute)
                 (result,), _ = eager(model, tuple(map(torch.from_numpy, arrays)))
@@ -245,6 +247,52 @@ def test_the_suite_holds_a_tiny_and_a_huge_scalar_whose_result_saturates():
         tiny, huge = sorted(saturated, key=abs)
         assert saturated[tiny] != saturated[huge] and tiny < 0 < huge
         assert abs(tiny) * held < 1 and huge > held
+
+
+def test_a_limit_whose_worker_is_lost_is_named(monkeypatch):
+    from merlin.testgen.support import search as module
+
+    design, call = load_design("examples/designs/gemmini/spec"), Call("aten.t.default", (Slot((17, 18)),))
+    monkeypatch.setattr(module, "isolated", lambda function, items, **_: ["worker_lost"] * len(items))
+    assert limit_witnesses(design, [(call, torch.int8, {"mapping": "transfer", "exit": "copy"})]) == ([], [str(call)])
+
+
+@pytest.fixture(scope="module")
+def pool_suite():
+    design = load_design("examples/designs/gemmini/spec")
+    outcomes = search(design, ["aten.avg_pool2d.default", "aten.fill.Scalar", "aten.split_with_sizes.default"], jobs=3)
+    return outcomes, _telling(design, outcomes)[0]
+
+
+def test_an_option_is_kept_only_where_it_changes_the_result(pool_suite):
+    outcomes, kept = pool_suite
+    options = {record["option"]: call for call, _, record in kept if "option" in record}
+    assert options.keys() == {"ceil_mode", "count_include_pad", "divisor_override"}
+    for name, call in options.items():
+        source = torch.randint(-128, 128, call.slots()[0].shape).float()
+        if name != "divisor_override":  # None there: the other value would be any number
+            other = next(trial for option, trial in optioned(call, torch.int8) if option == name)
+            assert not torch.equal(call(source), other(source))
+    assert outcomes["aten.avg_pool2d.default"]["reasons"]["same_result:count_include_pad"]
+
+
+def test_each_class_of_scalar_and_uneven_split_sizes_reach_the_suite(pool_suite):
+    _, kept = pool_suite
+    assert set(CLASSES) <= {call.args[1] for call, *_ in kept if call.overload == "aten.fill.Scalar"}
+    assert any(len(set(call.args[1])) > 1 for call, *_ in kept if call.overload == "aten.split_with_sizes.default")
+
+
+def test_no_kept_call_proves_only_what_the_others_do(pool_suite):
+    _, kept = pool_suite
+    for i, (*_, record) in enumerate(kept):
+        others = {proof for j, (*_, other) in enumerate(kept) if i != j for proof in other["proves"]}
+        assert set(record["proves"]) - others
+
+
+def test_a_window_is_smaller_than_its_image_and_has_different_sides():
+    call = Call("aten.conv2d.default", (Slot((2, 17, 7, 7)), Slot((2, 17, 7, 7))))
+    image, window = (slot.shape for slot in told_apart(call, lambda c: runs(c, (torch.float32,))).slots()[:2])
+    assert window[2] != window[3] and max(window[2:]) < min(image[2:])
 
 
 def test_a_call_through_a_type_that_the_frontend_refuses_is_not_kept():

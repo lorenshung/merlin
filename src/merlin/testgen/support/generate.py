@@ -275,19 +275,22 @@ def _witness(root, design, item, rounding=None):
         "source": "region" if "terms" in record else "operator_family", "widened": compute == getattr(torch, f"int{wide}"),
         "quantized": compute.is_floating_point, "batched": any(a.ndim > 2 for a in arrays),
         "input_shapes": [list(a.shape) for a in arrays], "device_execution": "unverified",
-        "hidden": record.get("hidden", []),
+        "hidden": record.get("hidden", []), "proves": record.get("proves", []),
     }
     return capture_operator(root, design, row, model, tuple(torch.from_numpy(a.copy()) for a in arrays), arrays, index)
 
 
 def _telling(design, outcomes):
-    """One witness for each thing that a call proves. Calls that prove two new things go first."""
+    """One witness for each thing that a call proves, and the calls near a hardware limit whose worker was lost.
+
+    Calls that prove two new things go first. Then a call goes if the others prove all that it does.
+    """
     found = [witness for outcome in outcomes.values() for witness in outcome["witnesses"]]
     shown, kept = set(), []
 
     def keep(witness, new=1):
         call, _, record = witness
-        proves = _proves(call.overload, record)
+        proves = _proves(call, record)
         if len(proves - shown) >= new:
             shown.update(proves)
             kept.append(witness)
@@ -295,9 +298,19 @@ def _telling(design, outcomes):
     for new in (2, 1):
         for witness in found:
             keep(witness, new)
-    for witness in limit_witnesses(design, found):
+    limited, lost = limit_witnesses(design, found)
+    for witness in limited:
         keep(witness)
-    return kept
+    proves = [_proves(call, record) for call, _, record in kept]
+    left = Counter(proof for proofs in proves for proof in proofs)
+    for i in reversed(range(len(kept))):
+        if all(left[proof] > 1 for proof in proves[i]):
+            left.subtract(proves[i])
+            kept[i] = None
+    for witness, proofs in zip(kept, proves, strict=True):
+        if witness:
+            witness[2]["proves"] = sorted(map(str, proofs))
+    return [witness for witness in kept if witness], lost
 
 
 def _capture(root, design, kept, jobs, *, capture=_witness, start=0):
@@ -357,13 +370,14 @@ def _chain(root, design, item):
     return row
 
 
-def _proves(overload, record):
+def _proves(call, record):
     """The operator, the kind of computation that the mapping executes, and what a compiler reads it from.
 
     A call with an extreme scalar shows only that it saturates or vanishes, so it takes the place of no other call.
     """
+    overload = call.overload
     if "extreme" in record:
-        return {("extreme", overload, record["extreme"])} if record["form"] == "raw" else set()
+        return {("extreme", overload, *record["extreme"])} if record["form"] == "raw" else set()
     mapped = record["mapping"], record["exit"]
     scales = record.get("scales", ())
     rounds = any(abs(math.frexp(scale)[0]) != 0.5 for scale in scales)
@@ -376,6 +390,8 @@ def _proves(overload, record):
             *(("told", overload, name) for name in record.get("told", ())),
             *([("wide", overload, record["written_as"])] if record["form"] == "wide" else ()),
             *([("option", overload, record["option"])] if "option" in record else ()),
+            *([("scalar", overload, *record["scalar"])] if "scalar" in record else ()),
+            *([("rank", overload, call.rank())] if max(record.get("terms", (2,))) > 1 else ()),
             *([("small", overload)] if record["small"] else ()),
             *([("long", overload, record["form"] == "wide")] if record["long"] else ())}
 
@@ -742,7 +758,10 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
             _write(root / "workload-inventory.json", workloads)
             sites = workloads["sites"]
         outcomes = search(design, functional if overloads is None else overloads, jobs=jobs, sites=sites)
-        kept, refused = (_telling(design, outcomes), {}) if seed is None else fresh_draws(design, outcomes, seed, jobs)
+        if seed is None:
+            (kept, lost), refused = _telling(design, outcomes), {}
+        else:
+            (kept, refused), lost = fresh_draws(design, outcomes, seed, jobs), []
         rows, mappings, chains = _capture(root, design, kept, jobs), [], []
         if seed is None:
             mappings += [_mapping(root, design, name, outcomes, rows) for name in design.software["mappings"]]
@@ -769,6 +788,7 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
             "overloads": dict(sorted(found.items())),
             "mappings": mappings,
             "refused_draws": refused,
+            "lost_limit_calls": lost,
             "refused_chains": [row for row in chains if "directory" not in row],
             "untried_workload_calls": workload_calls(sites)[1],
             "undeclared": [] if longest_transfer(design) else ["sw.address_spaces.host.transfer_bytes"],

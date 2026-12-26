@@ -31,9 +31,9 @@ WITNESSES = 2
 PROBED = 8
 MEMORY_BYTES = 8 << 30  # Of one worker. Some PyTorch kernels fill any size that an integer argument asks for.
 LIMIT_ELEMENTS = 1 << 21  # Of all the inputs and results of a call that crosses a hardware limit.
+OPTION_CALLS = 4
 DRAWN = 3
 DRAWN_TRIES = 24
-SMALL = (5, 3, 4)  # Three different extents, all shorter than a row of any local memory here.
 TIMEOUT_S = 60
 
 
@@ -271,7 +271,7 @@ def attempt(design, call, narrow, compute, held, *, form="raw", record=None):
         rows = [a.shape[-1] for a in (*arrays, *results) if a.size and a.ndim]
         return record | {"form": form, "past": _past(design, arrays, results),
                          "long": max(rows, default=0) > (longest_transfer(design) or math.inf), "written_as": " ".join(written),
-                         "small": min((max(a.shape) for a in (*arrays, *results) if a.ndim), default=1) <= tile_edge(design)}
+                         "small": 0 < max((n for a in (*arrays, *results) for n in a.shape), default=0) <= tile_edge(design)}
     except Exception as error:
         return f"{stage}_refused:{type(error).__name__}"
 
@@ -312,9 +312,9 @@ def _probe(design, types, item):
     """Try the calls of one overload every way until enough have a mapping or their kind keeps being refused.
 
     A plain call returns its input unchanged or reads none. Enough means two calls that are not plain, that read every
-    input, and that together show two kinds of computation. The most telling call is tried again with arguments that a
-    lowering cannot ignore or swap, with each option on its own, with a row longer than one transfer, with fewer elements
-    than a local row, with wide inputs, and with each class of scalar.
+    input, and that together show two kinds of computation. From then on, only calls of another rank are tried. The most
+    telling call is tried again with arguments that a lowering cannot ignore or swap, with each option on its own, with a
+    row longer than one transfer, with fewer elements than a local row, with wide inputs, and with each class of scalar.
     """
     from merlin.testgen.support.registry import CLASSES, accept, extremes, rescaled, resized, tile_axes, widened
 
@@ -323,10 +323,21 @@ def _probe(design, types, item):
     _, calls = item
     narrow, wide, _ = types
     found, reasons, refused, tried = [], Counter(), Counter(), 0
+
+    def tried_as(call, compute, form, why):
+        result = attempt(design, call, narrow, compute, (narrow, wide), form=form)
+        if isinstance(result, str):
+            reasons[f"{result}:{why}"] += 1
+            return []
+        return [(call, compute, result)]
+
     for call in sorted(calls, key=lambda call: any(slot.role != "data" for slot in call.slots())):
         told = [(c, _kind(record)) for c, _, record in found if not (record.get("plain") or record.get("hidden"))]
-        if tried == PROBED or told and all(len(set(column)) >= WITNESSES for column in zip(*told, strict=True)):
+        if tried == PROBED:
             break
+        if (told and all(len(set(column)) >= WITNESSES for column in zip(*told, strict=True))
+                and call.rank() in {c.rank() for c, _ in told}):
+            continue
         tried += bool(found)
         roles = tuple(slot.role for slot in call.slots())
         for compute in accept(call, types, Counter()):
@@ -335,76 +346,94 @@ def _probe(design, types, item):
             result = attempt(design, call, narrow, compute, (narrow, wide))
             if isinstance(result, str):
                 reasons[result] += 1
-                refused[compute, roles] += not result.startswith(("eager", "nonfinite", "result_type"))
+                refused[compute, roles] += not (call.source.startswith("aten.")
+                                                or result.startswith(("eager", "nonfinite", "result_type")))
             else:
                 found.append((call, compute, result))
     found.sort(key=lambda witness: (witness[2].get("plain", False), bool(witness[2].get("hidden")), witness[2]["small"],
-                                    -_kind(witness[2])[-1]))
+                                    -_kind(witness[2])[-1], sum(1 in slot.shape for slot in witness[0].slots())))
     told = _tell_apart(design, types, found[0][0], reasons) if found else []
     first = found[0][0] if found else None
     for scalars in (CLASSES, *zip(extremes(torch.iinfo(wide).bits))) if found else ():
-        for call in rescaled(first, scalars):
+        for name, scalar, call in rescaled(first, scalars):
             for compute in accept(call, types, Counter()):
-                result = attempt(design, call, narrow, compute, (narrow, wide))
-                if isinstance(result, str):
-                    reasons[result] += 1
-                else:
-                    found.append((call, compute, result | ({"extreme": scalars[0]} if scalars is not CLASSES else {})))
+                found += [(call, compute, record | {"scalar" if scalars is CLASSES else "extreme": (name, scalar)})
+                          for _, _, record in tried_as(call, compute, "raw", f"{name}={scalar}")]
     typed = []
     for call in widened(first) if found else ():
-        result = attempt(design, call, narrow, wide, (narrow, wide), form="wide")
-        if isinstance(result, str):
-            reasons[result] += 1
-        else:
-            typed.append((call, wide, result))
-    small = []
-    for call, compute, record in [*typed, *found][:1]:
-        call = resized(call, dict(zip(tile_axes(tile_edge(design)), SMALL, strict=True)))
-        result = attempt(design, call, narrow, compute, (narrow, wide), form=record["form"])
-        small += [(call, compute, result)] if not isinstance(result, str) else []
-    options = _options(design, types, (told or found)[0][0], reasons) if found else []
-    found = [*told, *found, *options, *typed, *small, *_lengthened(design, types, [*told, *found]),
-             *_lengthened(design, types, typed)]
+        typed += tried_as(call, wide, "wide", "wide")
+    small, edge = [], tile_edge(design)
+    for call, compute, record in [*typed, *found]:
+        call = resized(call, dict(zip(tile_axes(edge), (edge // 3, edge // 5, edge // 4), strict=True)))
+        if small := tried_as(call, compute, record["form"], "small"):
+            break
+    options = _options(design, types, [call for call, _, _ in [*told, *found]], reasons)
+    found = [*told, *found, *options, *typed, *small, *_lengthened(design, types, [*told, *found], reasons),
+             *_lengthened(design, types, typed, reasons)]
     return [*found, *_float_forms(design, narrow, wide, found)], reasons
 
 
 def _tell_apart(design, types, call, reasons):
     """The first way of running this call with telling integers in every argument, or else in one argument at a time."""
-    from merlin.testgen.support.registry import accept, resolve, runs, told_apart
+    from merlin.testgen.support.registry import accept, changed, resolve, runs, told_apart
 
     narrow, wide, _ = types
-    names = [argument.name for argument in resolve(call.overload)._schema.arguments]
-    found = []
-    for only in (None, *names, "shape"):
-        if only and found and found[0][2]["told"] == names:
-            break
-        apart = told_apart(call, lambda c: runs(c, types), only=only)
-        for compute in accept(apart, types, Counter()) if apart is not call else ():
+    found, shown = [], set()
+    for only in (None, *(argument.name for argument in resolve(call.overload)._schema.arguments), "shape"):
+        apart = told_apart(call, lambda c: runs(c, types), only=only) if only not in shown else call
+        names = changed(call, apart)
+        for compute in accept(apart, types, Counter()) if names else ():
             result = attempt(design, apart, narrow, compute, (narrow, wide))
             if not isinstance(result, str):
-                found.append((apart, compute, result | {"told": [only] if only else names}))
+                found.append((apart, compute, result | {"told": names}))
+                shown.update(names)
                 break
-            reasons[result] += 1
+            reasons[f"{result}:{only or 'every argument'}"] += 1
     return found
 
 
-def _options(design, types, call, reasons):
-    """This call with each option on its own set to its other value, for the first type that has a mapping."""
-    from merlin.testgen.support.registry import accept, optioned
+def _options(design, types, calls, reasons):
+    """For each option the first of these calls that has a mapping and another result once the option has its other value.
+
+    One argument can switch another one off, as a given divisor does with a flag that says how to count. So the calls
+    found here are tried too, and calls with an axis one longer.
+    """
+    from merlin.testgen.support.registry import accept, longer, optioned
 
     narrow, wide, _ = types
-    found = {}
-    for name, trial in optioned(call, narrow):
-        for compute in accept(trial, types, Counter()) if name not in found else ():
-            result = attempt(design, trial, narrow, compute, (narrow, wide))
-            if not isinstance(result, str):
-                found[name] = trial, compute, result | {"option": name}
-                break
-            reasons[result] += 1
+    found, names, pending = {}, {name for call in calls[:1] for name, _ in optioned(call, narrow)}, calls[:OPTION_CALLS]
+    pending += [other for call in pending for other in longer(call)]
+    while pending and names - found.keys():
+        call = pending.pop(0)
+        for name, trial in optioned(call, narrow):
+            for compute in accept(trial, types, Counter()) if name not in found else ():
+                if not _differ(call, trial, narrow, compute):
+                    reasons[f"same_result:{name}"] += 1
+                    continue
+                result = attempt(design, trial, narrow, compute, (narrow, wide))
+                if not isinstance(result, str):
+                    found[name] = trial, compute, result | {"option": name}
+                    pending.insert(0, trial)
+                    break
+                reasons[f"{result}:{name}"] += 1
     return list(found.values())
 
 
-def _lengthened(design, types, witnesses):
+def _differ(call, other, narrow, compute):
+    """Whether PyTorch gives the two calls different results on the same inputs. Calls with other inputs differ."""
+    import torch
+
+    if [slot.shape for slot in call.slots()] != [slot.shape for slot in other.slots()]:
+        return True
+    try:
+        one, two = (eager(model, tuple(map(torch.from_numpy, arrays)))[0]
+                    for model, arrays in (program(c, narrow, compute) for c in (call, other)))
+    except Exception:
+        return False
+    return not exact(one, two)
+
+
+def _lengthened(design, types, witnesses, reasons):
     """The first witness that still has a mapping with an axis so long that one transfer cannot move a row."""
     from merlin.testgen.support.registry import WORKLOAD_ELEMENTS, resized
 
@@ -416,7 +445,9 @@ def _lengthened(design, types, witnesses):
             if sum(math.prod(slot.shape) for slot in longer.slots()) > WORKLOAD_ELEMENTS:
                 continue
             result = attempt(design, longer, narrow, compute, (narrow, wide), form=record["form"])
-            if not isinstance(result, str) and result["long"]:
+            if isinstance(result, str):
+                reasons[f"{result}:long"] += 1
+            elif result["long"]:
                 return [(longer, compute, result | {k: record[k] for k in ("told",) if k in record})]
     return []
 
@@ -551,7 +582,10 @@ def search(design, overloads=None, *, jobs=None, sites=()):
                for o, found in outcomes.items() if found["witnesses"]]
     emptied = isolated(partial(_probe_empty, design, types), [call for _, call in matched], jobs)
     for (overload, _), result in zip(matched, emptied, strict=True):
-        outcomes[overload]["witnesses"] += [] if isinstance(result, str) else result
+        if isinstance(result, str):
+            outcomes[overload]["reasons"][f"{result}:empty"] += 1
+        else:
+            outcomes[overload]["witnesses"] += result
     return outcomes
 
 
@@ -560,6 +594,7 @@ def limit_witnesses(design, found, jobs=None):
 
     An operator with a tile mapping holds an operand in local memory, so each one of these crosses the limits itself.
     PyTorch crashes on some longer calls, so they run apart, and a group that lost its worker is tried again call by call.
+    Returns the witnesses, and the calls whose worker was lost then too.
     """
     groups = {}
     for call, compute, record in found:
@@ -567,24 +602,30 @@ def limit_witnesses(design, found, jobs=None):
         if call.source != "workload" and "empty" not in record:
             groups.setdefault((record["mapping"], record["exit"], tiled), []).append((call, compute))
     run = partial(isolated, partial(_crossings, design), jobs=jobs or cpu_pool.capacity(), timeout=300)
-    for group, result in zip(groups.items(), run(list(groups.items())), strict=True):
-        if isinstance(result, str):
-            alone = run([(group[0], [call]) for call in group[1]])
-            result = next((rows for rows in alone if rows and not isinstance(rows, str)), [])
-        yield from result
+    witnesses, lost = [], []
+    for (key, calls), result in zip(groups.items(), run(list(groups.items())), strict=True):
+        for call, one in zip(calls, run([(key, [call]) for call in calls])) if isinstance(result, str) else [(None, result)]:
+            if isinstance(one, str):
+                lost.append(str(call[0]))
+                continue
+            crossed, found = one
+            witnesses += found
+            if crossed:
+                break
+    return witnesses, lost
 
 
 def _crossings(design, group):
-    """The longer versions, each past a hardware limit, of the calls of this group up to the first that crosses its own."""
+    """Whether a call of this group crosses its own limit, and the longer versions of the calls up to the first that does,
+    each past a hardware limit."""
     import torch
 
     from merlin.testgen.support.registry import elements
 
     (*mapped, tiled), calls = group
     narrow, wide = (getattr(torch, f"int{b}") for b in probe_types(design))
-    found = []
+    found, crossed = [], False
     for call, compute in calls:
-        crossed = False
         for limited in _limit_calls(design, call):
             if not 0 < elements(limited, compute) <= LIMIT_ELEMENTS:
                 continue
@@ -594,7 +635,7 @@ def _crossings(design, group):
                 found.append((limited, compute, result | {"tiled": tiled}))
         if crossed:
             break
-    return found
+    return crossed, found
 
 
 def fresh_draws(design, outcomes, seed, jobs):

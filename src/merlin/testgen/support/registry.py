@@ -77,6 +77,9 @@ class Call:
     def slots(self):
         return [v for v in _leaves((self.args, [v for _, v in self.kwargs])) if isinstance(v, Slot)]
 
+    def rank(self):
+        return max((len(slot.shape) for slot in self.slots()), default=0)
+
     def __call__(self, *tensors):
         """Run the overload with one tensor per slot, in slot order."""
         tensors = iter(tensors)
@@ -268,7 +271,7 @@ def widened(call):
 
 
 def rescaled(call, scalars=CLASSES):
-    """The same call with one number argument replaced by each scalar."""
+    """``(argument, scalar, call)`` for each number argument, which the call has replaced by each scalar."""
     arguments = resolve(call.overload)._schema.arguments
     numbers = [str(a.real_type) in ("number", "Optional[number]") for a in arguments]
     given = dict(zip((a.name for a in arguments), call.args, strict=False)) | dict(call.kwargs)
@@ -276,8 +279,9 @@ def rescaled(call, scalars=CLASSES):
         if number and argument.name in given:
             for scalar in scalars:
                 values = given | {argument.name: scalar}
-                yield Call(call.overload, tuple(values[a.name] for a in arguments[:len(call.args)]),
-                           tuple((name, values[name]) for name, _ in call.kwargs), "scalar")
+                yield argument.name, scalar, Call(
+                    call.overload, tuple(values[a.name] for a in arguments[:len(call.args)]),
+                    tuple((name, values[name]) for name, _ in call.kwargs), "scalar")
 
 
 def optioned(call, dtype):
@@ -305,19 +309,21 @@ def told_apart(call, accepts, rng=None, only=None):
 
     An integer at zero or at its default gets another value, and a list with equal entries gets different ones, as far as
     ``accepts`` allows. An integer that has to divide an axis, like a number of groups, also makes that axis longer. One
-    that moves a smaller tensor inside a larger one, like a start, also makes an axis shorter.
+    that moves a smaller tensor inside a larger one, like a start, also makes an axis shorter. Integers that have to add
+    up to an axis, like the sizes of a split, also change its length.
     With ``rng`` the values are random, and so are lists of any length. ``only`` changes that argument alone, or only the
     ``shape`` of the tensors.
     """
     arguments = resolve(call.overload)._schema.arguments
     given = dict(zip((a.name for a in arguments), call.args, strict=False)) | dict(call.kwargs)
     values = [given.get(a.name, a.default_value) for a in arguments]
-    rank, lists = max((len(slot.shape) for slot in call.slots()), default=1), 0
+    rank, lists = max(call.rank(), 1), 0
     for i, argument in enumerate(arguments):
         if only in (None, argument.name):
             for choice in _telling_values(argument, values[i], rank, rng, i, lists):
                 trial = _call(call.overload, arguments, [*values[:i], choice, *values[i+1:]])
-                trials = [trial, *(_fitted(trial, choice) if type(choice) is int and choice > 0 else ())]
+                trials = [trial, *(_fitted(trial, choice) if type(choice) is int and choice > 0 else ()),
+                          *([_refilled(trial, sum(values[i]), sum(choice))] if type(choice) is tuple and values[i] else ())]
                 if (found := next(filter(accepts, trials), None)) is not None:
                     call = replace(found, source="told", seed=call.seed)
                     values = [*call.args, *(v for _, v in call.kwargs)]
@@ -331,14 +337,17 @@ def told_apart(call, accepts, rng=None, only=None):
 
 
 def _uneven(call):
-    """Changes of one tensor: a window or image with two different sides, and a second operand that repeats its only row."""
+    """Changes of one tensor: a window or image with two different sides, a window smaller than its image, and a second
+    operand that repeats its only row."""
     def reshaped(index, shape):
         return lambda call: _reshaped(call, [shape if i == index else s.shape for i, s in enumerate(call.slots())])
 
     shapes = [slot.shape for slot in call.slots()]
     for i, shape in enumerate(shapes):
         if len(shape) > 3 and shape[-2] == shape[-1] > 2:
-            yield reshaped(i, (*shape[:-2], shape[-2] - 2, shape[-1]))
+            yield reshaped(i, (*shape[:-2], shape[-2] - 1, shape[-1]))
+        if i and len(shape) > 2 and shape[2:] == shapes[0][2:] and min(shape[2:]) > 3:
+            yield reshaped(i, (*shape[:2], *(max(size // 2 - axis, 1) for axis, size in enumerate(shape[2:]))))
         if i and len(shape) > 1 and shape == shapes[0]:
             yield reshaped(i, shape[-1:])
 
@@ -364,7 +373,8 @@ def _telling_values(argument, value, rank, rng, place=0, lists=0):
         axes = [rng.sample(range(rank), rng.randint(1, rank)) for _ in range(3 * free)]
         return [tuple(v) for v in (*axes, *(rng.sample(range(count + 1), count) for _ in range(3)))]
     if count == 1:
-        return [(v,) for v in (2, 1, 3)] if not value or default in (value, value[0]) else []
+        choices = (3, 2, 1) if value and not lists else (2, 1, 3)
+        return [(v,) for v in choices if (v,) != value] if not value or value[0] in (0, 1, default) else []
     if value and len(set(value)) == count:
         return []
     up, halved = tuple(range(count + 1)), tuple(2 * (i + 1) >> lists for i in range(count))
@@ -381,6 +391,27 @@ def _fitted(call, number):
                 if change(size) > 0:
                     fitted = (*shape[:axis], change(size), *shape[axis+1:])
                     yield _reshaped(call, [*shapes[:i], fitted, *shapes[i+1:]])
+
+
+def _refilled(call, total, other):
+    """The call with each axis of length ``total`` changed to ``other``."""
+    return _reshaped(call, [tuple(other if size == total else size for size in slot.shape) for slot in call.slots()])
+
+
+def changed(call, other):
+    """The names of the arguments that differ between two calls of one overload, and ``shape`` if a tensor's shape does."""
+    arguments = resolve(call.overload)._schema.arguments
+    given, wanted = (dict(zip((a.name for a in arguments), c.args, strict=False)) | dict(c.kwargs) for c in (call, other))
+    names = [a.name for a in arguments if str(a.real_type) not in TENSORS
+             and given.get(a.name, _freeze(a.default_value)) != wanted.get(a.name, _freeze(a.default_value))]
+    return names + ["shape"] * ([s.shape for s in call.slots()] != [s.shape for s in other.slots()])
+
+
+def longer(call):
+    """The call with each axis of its first tensor one longer, one at a time, last axis first."""
+    first, *rest = [slot.shape for slot in call.slots()] or [()]
+    for axis in reversed(range(len(first))):
+        yield _reshaped(call, [(*first[:axis], first[axis] + 1, *first[axis+1:]), *rest])
 
 
 def _reshaped(call, shapes):
@@ -437,7 +468,7 @@ def drawn(call, rng, tile, longest=None):
     if longest and rng.random() < 1 / 3:
         lengths[rng.randrange(3)] += longest
     call = resized(call, dict(zip(tile_axes(tile), lengths, strict=True)))
-    calls = list(rescaled(call, (rng.choice(SCALARS)(rng),))) or [call]
+    calls = [scaled for _, _, scaled in rescaled(call, (rng.choice(SCALARS)(rng),))] or [call]
     return replace(rng.choice(calls), seed=rng.randrange(1 << 32), source="draw")
 
 
