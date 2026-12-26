@@ -1,4 +1,5 @@
 from copy import deepcopy
+import itertools
 import random
 from math import prod
 
@@ -415,3 +416,88 @@ def test_an_imported_call_decodes_to_what_pytorch_computes(name):
     region, = decode(GEMMINI, block)
     assert (matches(GEMMINI, [region], types)[0], region.exit) == admitted
     assert value(region, inputs) == eager.ravel().tolist()
+
+
+def every_pair_or_many_rows(terms):
+    if terms == 2:
+        return np.array(list(itertools.product(range(-128, 128), repeat=2)), np.int8)
+    drawn = np.random.default_rng(terms).integers(-128, 128, (1 << 16, terms))
+    drawn[:1 << 10] = np.random.default_rng(0).choice((-128, -127, -1, 0, 1, 126, 127), (1 << 10, terms))
+    drawn[:2] = [[-128], [127]]
+    return drawn.astype(np.int8)
+
+
+def spread(window, stride=(1, 1), padding=(0, 0), counted=True, divisor=None, gain=1.0):
+    """The gradient of an average pool, which adds each input over its window after dividing it, then a rescale."""
+    def compute(x):
+        import torch
+
+        size = [(n - 1) * s + w - 2 * p for n, s, w, p in zip(x.shape[2:], stride, window, padding)]
+        return narrowed(gain * torch.ops.aten.avg_pool2d_backward.default(
+            x.float(), torch.zeros(*x.shape[:2], *size), window, stride, padding, False, counted, divisor))
+    return compute
+
+
+def differences(function, shape):
+    """The decoded region of one row of inputs, and in how many of many rows PyTorch disagrees with it."""
+    import torch
+
+    x = every_pair_or_many_rows(prod(shape))
+    region, = decode(GEMMINI, captured(function, x[:1].reshape(1, *shape))[0])
+    eager = function(torch.from_numpy(x.reshape(-1, *shape))).numpy().reshape(len(x), -1)
+    totals = np.zeros((len(x), region.linear.rows), np.int64) + region.linear.constant
+    for row, _, column, weight in terms(region):
+        totals[:, row] += weight * x[:, column].astype(np.int64)
+    wrong = 0
+    for row in range(region.linear.rows):
+        sums, at = np.unique(totals[:, row], return_inverse=True)
+        read = [readout.evaluate(GEMMINI, region.exit, int(v), scale=float(region.scale[row])) for v in sums]
+        wrong += int((np.array(read)[at] != eager[:, row]).sum())
+    return region, wrong, eager
+
+
+@pytest.mark.parametrize("count", [2, 3, 4, 9])
+@pytest.mark.parametrize("divisor", [3, 5, 7, 9, 41])
+def test_a_sum_of_rounded_quotients_equals_the_rounded_sum(divisor, count):
+    region, wrong, _ = differences(spread((count, 1), divisor=divisor), (1, count, 1))
+    assert not wrong and np.bincount(region.linear.row).max() == count
+    assert region.exit == "scaled" and set(region.scale.tolist()) == {float(np.float32(1 / divisor))}
+
+
+SUMS = {
+    "divisor_of_the_window": (spread((3, 1)), (1, 2, 1), {1 / 3}),
+    "saturated_at_both_ends": (spread((3, 1), gain=2.0), (1, 3, 1), {2 / 3}),
+    "padding_not_counted": (spread((4, 1), (4, 1), (1, 0), counted=False), (1, 3, 1), {1 / 3, 1 / 4}),
+    "difference": (lambda x: narrowed(x[:, 0].float() / 7 - x[:, 1].float() / 7), (2,), {1 / 7}),
+    "binary64": (lambda x: narrowed((x.double() / 7).sum(1)), (5,), {1 / 7}),
+}
+
+
+@pytest.mark.parametrize("name", SUMS)
+def test_other_sums_of_rounded_terms_equal_the_rounded_sum(name):
+    function, shape, scales = SUMS[name]
+    region, wrong, eager = differences(function, shape)
+    assert not wrong and set(region.scale.tolist()) == {float(np.float32(s)) for s in scales}
+    assert name != "saturated_at_both_ends" or {-128, 127} <= set(eager.ravel().tolist())
+
+
+UNDECIDED = {
+    "tie": ("rounding_decides", spread((3, 2)), (2, 1), 6),
+    "rescale_that_makes_a_tie": ("rounding_decides", spread((3, 1), gain=1.5), (2, 1), 2),
+    "rescale_that_comes_near_a_tie": ("rounding_decides", spread((2, 1), divisor=5, gain=0.7), (2, 1), 1 / 0.14),
+    "different_divisors_in_one_sum": ("unequal_scales", spread((3, 1), padding=(1, 0), counted=False), (3, 1), None),
+}
+
+
+@pytest.mark.parametrize("name", UNDECIDED)
+def test_a_sum_whose_result_rounding_could_change_is_refused(name):
+    import torch
+
+    code, function, shape, divisor = UNDECIDED[name]
+    with pytest.raises(RegionRefused) as refusal:
+        decode(GEMMINI, captured(function, np.ones((1, 1, *shape), np.int8))[0])
+    assert refusal.value.code == code
+    if divisor:  # PyTorch really departs from the rounded quotient of the sum on some pair.
+        x = every_pair_or_many_rows(2)
+        eager = function(torch.from_numpy(x.reshape(-1, 1, *shape))).numpy()[:, 0, 1, 0]
+        assert (np.clip(np.rint(np.float32(x.sum(1, dtype=np.int64)) * np.float32(1 / divisor)), -128, 127) != eager).any()
