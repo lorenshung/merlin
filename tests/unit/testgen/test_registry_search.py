@@ -399,6 +399,12 @@ def test_the_windows_of_a_told_pool_overlap_and_each_option_changes_alone():
                        "divisor_override": (*pool.args[:6], None)}
 
 
+def test_a_told_window_covers_two_axes_even_if_a_simpler_overload_supplies_one_row():
+    overloads = ["aten.avg_pool1d.default", "aten.avg_pool2d.default"]
+    found = search(load_design("examples/designs/gemmini/spec"), overloads, jobs=2)[overloads[1]]["witnesses"]
+    assert any(min(call.args[1]) > 1 for call, _, record in found if "kernel_size" in record.get("told", ()))
+
+
 def test_an_average_whose_divisor_is_no_power_of_two_is_spread_over_overlapping_windows():
     overloads = ["aten.avg_pool2d.default", "aten.avg_pool2d_backward.default"]
     found = search(load_design("examples/designs/gemmini/spec"), overloads, jobs=2)[overloads[1]]["witnesses"]

@@ -354,7 +354,7 @@ def _probe(design, types, item):
             else:
                 found.append((call, compute, result))
     found.sort(key=lambda witness: (witness[2].get("plain", False), bool(witness[2].get("hidden")), witness[2]["small"],
-                                    -_kind(witness[2])[-1], sum(1 in slot.shape for slot in witness[0].slots())))
+                                    sum(1 in slot.shape for slot in witness[0].slots()), -_kind(witness[2])[-1]))
     told = _tell_apart(design, types, found[0][0], reasons) if found else []
     first = found[0][0] if found else None
     for scalars in (CLASSES, *zip(extremes(torch.iinfo(wide).bits))) if found else ():
