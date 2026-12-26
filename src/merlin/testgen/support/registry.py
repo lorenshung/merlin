@@ -263,11 +263,19 @@ def variants(call, result_dtypes):
                 yield _call(call.overload, arguments, [*values[:i], replace(values[i], role=role), *values[i+1:]])
 
 
-def widened(call):
-    """The same call with all its inputs in the wider type, and with only the first or only the second of several."""
+def widened(call, result_types=()):
+    """The same call with all its inputs in the wider type, and with only the first or only the second of several.
+
+    If the call names no result type, it is also yielded with each of ``result_types``.
+    """
+    opened = [a.name for a in resolve(call.overload)._schema.arguments
+              if str(a.real_type) == "Optional[ScalarType]" and dict(call.kwargs).get(a.name) is None]
     data = [i for i, slot in enumerate(call.slots()) if slot.role == "data"]
     for wide in (data, *([i] for i in data[:2] if len(data) > 1)):
-        yield replace(_with_slots(call, [replace(s, wide=i in wide) for i, s in enumerate(call.slots())]), source="wide")
+        typed = replace(_with_slots(call, [replace(s, wide=i in wide) for i, s in enumerate(call.slots())]), source="wide")
+        yield typed
+        for name, result in itertools.product(opened, result_types):
+            yield replace(typed, kwargs=tuple((dict(typed.kwargs) | {name: result}).items()))
 
 
 def rescaled(call, scalars=CLASSES):
