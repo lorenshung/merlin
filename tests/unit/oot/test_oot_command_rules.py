@@ -83,6 +83,9 @@ def test_a_store_of_the_rows_orders_the_loads_around_it():
     first, fence = move(MVIN, OVERWRITE | 32), {"op": "fence", "pc": 0}
     store = move(MVOUT, OVERWRITE | 32) | {"rs1": 0x80500000}
     assert loaded(first, store, move(MVIN, OVERWRITE | 32), fence) is None
+    part = move(MVOUT, OVERWRITE | 32, rows=4) | {"rs1": 0x80500000}
+    assert loaded(first, part, move(MVIN, OVERWRITE | 32), fence) is None
+    assert "earlier load may still be writing" in loaded(first, part, move(MVIN, OVERWRITE | 40), fence)
 
 
 def test_a_failure_shows_no_value_that_the_program_stored():

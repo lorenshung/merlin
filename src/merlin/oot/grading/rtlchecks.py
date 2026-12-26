@@ -788,7 +788,10 @@ def check_fence_before_return(trace: Trace, commands: list[Command], facts: RtlF
 
 
 def check_load_order(commands: list[Command], events: list[dict], facts: RtlFacts, protocol: Protocol) -> Check:
-    """A load waits until earlier loads are issued, not until they are finished, so two loads can swap their writes."""
+    """A load waits until earlier loads are issued, not until they are finished, so two loads can swap their writes.
+
+    A command that uses a row of a load waits for that whole load, and a later load into a row of that command waits for it.
+    """
     cid = "load_order"
     data_bits = max(_row_bits(facts.scratchpad_rows), _row_bits(facts.accumulator_rows))
     by_event = {c.event: c for c in commands}
@@ -807,16 +810,17 @@ def check_load_order(commands: list[Command], events: list[dict], facts: RtlFact
                 continue
             step = stride.get(protocol.strides[c.cls], 0) if operand.blocks == "load" else facts.dim
             space, first = addr >> protocol.acc_bit & 1, addr & (1 << data_bits) - 1
-            rows = [(space, first + block * step + i) for block in range(max(1, math.ceil(cols / facts.dim)))
-                    for i in range(count)]
+            rows = {(space, first + block * step + i) for block in range(max(1, math.ceil(cols / facts.dim)))
+                    for i in range(count)}
+            loads = {id(load): load for row in rows if (load := filling.get(row))}.values()
             if c.cls not in protocol.loads:
-                for row in rows:
-                    filling.pop(row, None)
+                for _, _, used in loads:
+                    used |= rows
                 continue
             adds = bool(space and addr >> protocol.accumulate_bit & 1)
-            if earlier := next((filling[r][0] for r in rows if r in filling and not (adds and filling[r][1])), None):
+            if earlier := next((load for load, added, used in loads if not (adds and added or used & rows)), None):
                 hazards.append((earlier, c))
-            filling.update(dict.fromkeys(rows, (c, adds)))
+            filling.update(dict.fromkeys(rows, (c, adds, set())))
     if hazards:
         earlier, later = hazards[0]
         return Check(cid, "error", "fail", f"{len(hazards)} load(s) write local rows that an earlier load may still be "
