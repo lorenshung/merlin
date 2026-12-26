@@ -17,7 +17,7 @@ from xdsl.rewriter import Rewriter
 from merlin.common.paths import env as config_env
 from merlin.compiler.discovery import discover
 from merlin.compiler.frontend.ir import parse_stage, print_generic
-from merlin.infra.mlir import tensor_to_llvm
+from merlin.infra.mlir import separate_results, tensor_to_llvm
 from merlin.infra.processes import run
 
 from .artifact import assemble_llvm, llvm_tool
@@ -148,9 +148,10 @@ def compile_host(source, directory, count, timeout, *, profile=HostProfile(), st
     widened = widen_strict_exp(module)
     blocked = sum(block_host_contractions(func, lanes=profile.contraction_lanes)
                   for func in module.ops if isinstance(func, FuncOp) and len(func.body.blocks) == 1)
-    if widened or blocked or recurrences:
+    separated = separate_results(module)
+    if widened or blocked or recurrences or separated:
         module.verify()
-        rewritten = directory / ("host-rewritten.mlir" if blocked or recurrences else "widened-math.mlir")
+        rewritten = directory / ("host-rewritten.mlir" if blocked or recurrences or separated else "widened-math.mlir")
         if rewritten == source:
             rewritten = directory / "host-math.mlir"
         rewritten.write_text(ir_text(module))

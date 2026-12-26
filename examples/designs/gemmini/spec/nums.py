@@ -125,6 +125,8 @@ def numerics():
             "raw": {"input": "accumulator", "output": "result", "steps": []},
             "scaled": {"input": "accumulator", "output": "operand",
                        "steps": ["convert_f32_rne", "multiply_f32_rne", "round_even", "saturate"]},
+            "wrapped": {"input": "accumulator", "output": "operand", "steps": ["wrap"]},
+            "rectified": {"input": "accumulator", "output": "result", "steps": ["rectify"]},
         },
         "regression": {"integer": "exact", "default_layer_atol": 0, "default_layer_rtol": 0,
                        "default_quality_regression": 0},

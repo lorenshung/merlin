@@ -15,8 +15,9 @@ Rules (E: refuse, W: report):
            extensions, and the element types declared by bound tiles
     C07 E  the module verifies; printing is deterministic and round-trips
     C08 E  arguments and results match the bundle's bound tensors
-    C09 E  every integer multiply-accumulate is a canonical i8 x i8 -> i32 contraction
-    C10 E  integer contractions match the capture (int8: integerized count; fp32: none)
+    C09 W  integer multiply-accumulates that are not canonical i8 x i8 -> i32 contractions; the host runs them
+    C10 E  integer contractions match the capture (int8: integerized count; fp32: none;
+           as authored: the census count, which includes other i8 x i8 -> i32 products)
     C11 W  integer contraction operands come from a quantize or an i8 weight argument
     C12 E  quantization is admitted, each lowered quantize has the canonical body, and the
            int8 conversions marked prov.int8_conversion are 0..n-1 for the n recorded
@@ -41,7 +42,7 @@ from xdsl.dialects.builtin import ModuleOp, TensorType
 from xdsl.ir import Block, Dialect, SSAValue
 
 from merlin.compiler.frontend import ir, quant
-from merlin.compiler.frontend.bundle import Bundle, Program, _argument_identity_problem
+from merlin.compiler.frontend.bundle import Bundle, Program, _argument_identity_problem, stored_element
 from merlin.infra.artifacts import text_sha256
 
 ALLOWED_DIALECTS = {"builtin", "func", "linalg", "tensor", "arith", "math", "scf", "cf"}
@@ -141,7 +142,8 @@ def _structure_rules(module: ModuleOp, program: Program, checker: _Checker, *, r
     allowed = ALLOWED_DIALECTS | {dialect.name for dialect in dialects}
     if received:
         allowed.add("quant_ext")
-    checker.check("C03", "E", unregistered, "unregistered ops")
+    names = ", ".join(sorted({ir.op_name(op) for op in unregistered}))
+    checker.check("C03", "E", unregistered, f"unregistered ops: {names}")
     checker.check("C04", "E", [op for op in module.walk()
                                if ir.op_name(op) != SOURCE and ir.op_name(op).split(".")[0] not in allowed
                                or (op.name.startswith("cf.") and op.name != "cf.assert")],
@@ -172,8 +174,8 @@ def _structure_rules(module: ModuleOp, program: Program, checker: _Checker, *, r
                    for key in ("static_offsets", "static_sizes", "static_strides")):
                 bad_slices.append(op)
     checker.check("C18", "E", bad_slices, "static slice arrays shorter than the source rank")
-    checker.check("C09", "E", [op for op in module.walk() if ir.integer_reduction(op) and not ir.integer_contraction(op)],
-                  "integer multiply-accumulates that are not canonical i8 x i8 -> i32 contractions")
+    checker.check("C09", "W", [op for op in module.walk() if ir.integer_reduction(op) and not ir.integer_contraction(op)],
+                  "integer multiply-accumulates the host runs: not canonical i8 x i8 -> i32 contractions")
     reductions = Counter()
     for op in module.walk():
         if (op.name == "linalg.generic" and "reduction" in str(op.iterator_types)
@@ -194,7 +196,7 @@ def _signature_rule(module: ModuleOp, program: Program, checker: _Checker, stora
     function = ir.entry_function(module)
     inputs, outputs = function.function_type.inputs.data, function.function_type.outputs.data
     mismatches = []
-    element = storage_type if storage_type is not None else lambda binding: binding.tensor.dtype
+    element = storage_type if storage_type is not None else lambda binding: stored_element(binding.tensor.dtype)
     if len(inputs) != len(program.arguments):
         mismatches.append(f"{len(inputs)} function arguments, {len(program.arguments)} bound")
     for argument, value_type in zip(program.arguments, inputs):
@@ -236,8 +238,9 @@ def _contraction_rules(module: ModuleOp, program: Program, numerics: str, checke
     expected = record.get("integer_contractions", record.get("integerized", 0)) if numerics == "int8" else 0
     if numerics == "as_authored":
         expected = program.record.get("census", {}).get("integer_contractions")
-    checker.check("C10", "E", [f"{len(contractions)} integer contractions, capture records {expected}"]
-                  if len(contractions) != expected else [], "integer contraction count differs from the capture")
+    count = sum(map(ir.byte_product, module.walk())) if numerics == "as_authored" else len(contractions)
+    checker.check("C10", "E", [f"{count} integer contractions, capture records {expected}"]
+                  if count != expected else [], "integer contraction count differs from the capture")
     untraced = [op for op in contractions if {_trace_to_source(v) for v in op.inputs} - {"quantize", "argument"}]
     checker.check("C11", "W", untraced, "integer contraction operands not traced to a quantize or i8 weight")
 
@@ -274,8 +277,9 @@ def prepare_program(program: Program, numerics: str, *, elements: frozenset[str]
     _signature_rule(module, program, received, storage_type)
     quant_ops = [op for op in module.walk() if ir.op_name(op) in quant.RECEIVED_OPS]
     quantizes = [op for op in quant_ops if ir.op_name(op) == quant.QUANTIZE]
-    received.check("C12", "E", [f"{ir.op_name(op)}: {p}" for op in quant_ops for p in quant.admission_problems(op)],
-                   "quantization outside the admitted form")
+    unsigned = frozenset(argument.index for argument in program.arguments if argument.tensor.dtype == "ui8")
+    problems = [f"{ir.op_name(op)}: {p}" for op in quant_ops for p in quant.admission_problems(op, unsigned)]
+    received.check("C12", "E", problems, f"quantization outside the admitted form: {'; '.join(dict.fromkeys(problems))}")
     if numerics == "fp32":
         received.check("C12", "E", quant_ops, "quantization ops in an fp32 program")
     marks = sorted(int(op.attributes["prov.int8_conversion"].value.data) for op in module.walk()
@@ -288,8 +292,9 @@ def prepare_program(program: Program, numerics: str, *, elements: frozenset[str]
         raise FrontendRefusal(program.name, received.findings)
 
     checked = time.perf_counter()
+    dequantized = {"dequantize_per_tensor": quant.lower_tensor_dequantize(module, unsigned),
+                   "dequantize_per_channel": quant.lower_channel_dequantize(module, unsigned)}
     lowered = quant.lower_quantize(module)
-    dequantized = quant.lower_channel_dequantize(module)
     lowered_at = time.perf_counter()
     prepared = _Checker("prepared")
     prepared_text = _round_trip(module, prepared, dialects)
@@ -301,9 +306,9 @@ def prepare_program(program: Program, numerics: str, *, elements: frozenset[str]
     prepared.check("C12", "E", [p for op in bodies for p in quant.lowered_quantize_problems(op)],
                    "lowered quantize body")
     expected_dequantized = len(quant_ops) - len(quantizes)
-    prepared.check("C12", "E", [] if dequantized == expected_dequantized else
-                   [f"{dequantized} lowered channel dequantizes for {expected_dequantized} received"],
-                   "channel dequantization lowering count")
+    prepared.check("C12", "E", [] if sum(dequantized.values()) == expected_dequantized else
+                   [f"{dequantized} lowered dequantizes for {expected_dequantized} received"],
+                   "dequantization lowering count")
     _contraction_rules(module, program, numerics, prepared)
     findings = received.findings + prepared.findings
     if any(f.severity == "E" for f in prepared.findings):
@@ -311,9 +316,7 @@ def prepare_program(program: Program, numerics: str, *, elements: frozenset[str]
     census["prepared"] = ir.census(module)
     timing = {"read_and_parse_s": parsed - clock, "received_checks_s": checked - parsed,
               "quantize_lowering_s": lowered_at - checked, "prepared_checks_s": time.perf_counter() - lowered_at}
-    rewrites = {"quantize_per_tensor": lowered}
-    if dequantized:
-        rewrites["dequantize_per_channel"] = dequantized
+    rewrites = {"quantize_per_tensor": lowered, **{name: count for name, count in dequantized.items() if count}}
     return FrontendProgram(
         name=program.name, entry=program.entry, numerics=numerics,
         received_text=received_text, received_sha256=text_sha256(received_text),

@@ -29,7 +29,7 @@ from merlin.compiler.interface import InterfaceError
 from merlin.compiler.interface.structured import _tensor_map
 from merlin.compiler.lower.quant.anchored import Scalar
 from merlin.contracts.numerics.arithmetic import evaluate_scalar, signed_bounds
-from merlin.contracts.numerics.readout import SCALED
+from merlin.contracts.numerics.readout import RECTIFIED, SCALED, UNSCALED, WRAPPED
 from merlin.contracts.numerics.regions import OPAQUE
 from merlin.verification import reference
 
@@ -110,7 +110,7 @@ class _Value:
     """One sum per row, then a tail.
 
     ``terms`` has four rows: output row, operand, input column and weight. Terms and constant count multiples of
-    2**-shift. ``wraps`` is the accumulator type a sum is modulo, when it is not exact.
+    2**-shift. ``wraps`` is the type a sum is modulo, when it is not exact.
     """
 
     terms: np.ndarray
@@ -323,6 +323,13 @@ def _is_clamp(step):
             and {id(arg) for arg in condition.args} == {id(arg) for arg in chosen})
 
 
+def _breaks_at_zero(step):
+    """Whether a step is the larger or the smaller of the sum itself and zero."""
+    sides = step.args[-2:]
+    clamp = step.op.name in ("arith.maxsi", "arith.minsi") or step.op.name == "arith.select" and _is_clamp(step)
+    return clamp and all(side is None or isinstance(side, np.ndarray) and not side.any() for side in sides)
+
+
 def _is_monotone(value, ends):
     """Whether every step of the tail is monotone in the sum between its two extreme values."""
     values = _run(value, ends)
@@ -397,7 +404,12 @@ def _wrapping(design):
 class _Decoder:
     def __init__(self, design, block):
         self.design = design
-        self.wrapping = set(_wrapping(design))
+        self.exits = {name: binding for mapping in design.software.get("region_mappings", {})
+                      for name, binding in design.software.get("readout_bindings", {}).get(mapping, {}).items()}
+        self.sums = set(_wrapping(design))
+        residues = [design.numerics["readouts"][name] for name in self.exits if self.sums]
+        self.wrapping = self.sums | {IntegerType(_bits(design, readout["output"])) for readout in residues
+                                     if readout["steps"] == WRAPPED}
         self.inputs = [_element(arg.type) for arg in block.args]
         bounds = [signed_bounds(e.width.data) if isinstance(e, IntegerType) and e != i1 else (np.nan, np.nan)
                   for e in self.inputs]
@@ -440,6 +452,8 @@ class _Decoder:
         base, *others = (arg for arg in args if not arg.known)
         if not all(_same_sum(arg, base) for arg in others):
             raise RegionRefused("not_linear", op)
+        if base.wraps and base.wraps not in self.sums:
+            raise RegionRefused("may_wrap", op)
         return replace(base, tail=_Step(op, tuple(arg.constant if arg.known else arg.tail for arg in args)))
 
     def summed(self, op, args):
@@ -447,6 +461,8 @@ class _Decoder:
         name, element = op.name, _element(op.results[0].type)
         if name in _CONVERSIONS:
             value, = args
+            if name == "arith.trunci" and not value.shift and not self.fits(value, element) and element in self.wrapping:
+                return replace(value, wraps=element)
             whole = not value.shift or name in ("arith.extf", "arith.truncf")
             return value if whole and not value.wraps and self.fits(value, element) else None
         if name == "arith.select":
@@ -668,6 +684,8 @@ class _Decoder:
             sums = np.arange(low, high + 1)
         elif value.tail is None:
             sums = np.array([low, high])
+        elif _breaks_at_zero(shared.tail):
+            sums = np.unique(np.clip([low, -1, 0, 1, high], low, high))
         elif _is_monotone(shared, unit * np.array([low, high])):
             sums = _run_ends(result, low, high)
         else:
@@ -686,23 +704,21 @@ class _Decoder:
         if self.copies(value, element):
             constant = value.constant.astype(_storage(element))
             return Region(Linear(constant.size, *value.terms, constant), result, COPY, None, False)
-        exits = {name: binding for mapping in self.design.software.get("region_mappings", {})
-                 for name, binding in self.design.software.get("readout_bindings", {}).get(mapping, {}).items()}
         code = "no_readout"
-        for name, binding in exits.items():
+        for name, binding in self.exits.items():
             readout = self.design.numerics["readouts"][name]
             bits = _bits(self.design, readout["output"])
             widened = (not readout["steps"] and isinstance(element, IntegerType) and element.width.data > bits
                        and not value.wraps and self.fits(value, IntegerType(bits)))
-            if not (element == IntegerType(bits) or widened) or readout["steps"] not in ([], SCALED):
+            if not (element == IntegerType(bits) or widened) or readout["steps"] not in (*UNSCALED, SCALED):
                 continue
             row, operand, column, weight = value.terms
             constant = _integers(value.constant)
-            if not readout["steps"]:
-                if value.tail is None:
+            if readout["steps"] in UNSCALED:
+                if self.reads(value, cases, readout["steps"]):
                     linear = Linear(constant.size, row, operand, column, weight, constant)
                     return Region(linear, result, name, None, False)
-            else:
+            elif not value.wraps or value.wraps in self.sums:
                 cases = cases or self.cases(value)
                 for relu in (False, True)[:1 + ("relu_after_narrow" in binding)]:
                     found = [_scale(case, bits, relu) for case in cases]
@@ -715,6 +731,13 @@ class _Decoder:
                     return Region(linear, result, name, scale, relu)
             code = "tail_mismatch"
         raise RegionRefused(code, getattr(value.tail, "op", None), element)
+
+    def reads(self, value, cases, steps):
+        """Whether an exit without a scale returns this value."""
+        if steps == RECTIFIED:
+            return cases is not None and not value.shift and all(
+                np.array_equal(np.maximum(case.unit * case.sums, 0), case.values) for case in cases)
+        return value.tail is None and (steps == WRAPPED) == (value.wraps not in (None, *self.sums))
 
     def copies(self, value, element):
         """Whether every row is one unchanged input element, or a constant of the result's own type."""
@@ -783,7 +806,7 @@ def emit(design, result_shape, taps, accesses, input_types, *, constant=0, exit=
     """Build a body from affine accesses.
 
     A copy overlays its accesses in order on ``constant``. Any other exit adds them to ``constant`` over every tap and
-    applies the declared readout. A copy without inputs is a byte tensor. ``widened`` returns the sums as i64.
+    applies the declared readout. A copy without inputs is a byte tensor. ``widened`` returns raw sums as i64.
     """
     copied = exit == COPY
     if copied:
@@ -823,17 +846,29 @@ def emit(design, result_shape, taps, accesses, input_types, *, constant=0, exit=
     result = outer.emit(
         GenericOp, window, [result], Body(body), [AffineMapAttr(AffineMap(len(dims), 0, tuple(m))) for m in maps],
         [IteratorTypeAttr.parallel()] * len(result_shape) + [IteratorTypeAttr.reduction()] * len(taps), [result.type])
+    identity = AffineMap.identity(len(result_shape))
     if scale is not None:
         result = _scaled(block, result, scale, _bits(design, readout["output"]), relu)
+    elif not copied and readout["steps"] == WRAPPED:
+        narrow = IntegerType(_bits(design, readout["output"]))
+        result = _tensor_map(block, [result], narrow, _converted(arith.TruncIOp, narrow), input_maps=[identity])
+    elif not copied and readout["steps"] == RECTIFIED:
+        result = _tensor_map(block, [result], element, _rectified, input_maps=[identity])
     if widened:
-        identity = AffineMap.identity(len(result_shape))
-        result = _tensor_map(block, [result], i64, _extend, input_maps=[identity])
+        result = _tensor_map(block, [result], i64, _converted(arith.ExtSIOp, i64), input_maps=[identity])
     block.add_op(func.ReturnOp(result))
     return block
 
 
-def _extend(body):
-    body.add_op(YieldOp(Scalar(body).emit(arith.ExtSIOp, body.args[0], i64)))
+def _converted(op, to):
+    def compute(body):
+        body.add_op(YieldOp(Scalar(body).emit(op, body.args[0], to)))
+    return compute
+
+
+def _rectified(body):
+    b, value = Scalar(body), body.args[0]
+    body.add_op(YieldOp(b.emit(arith.MaxSIOp, value, b.constant(0, value.type))))
 
 
 def _read(b, source, access, dims, index):
@@ -897,9 +932,10 @@ def draw(design, name, exit, rng, max_dim):
             element = shared if copied else IntegerType(_bits(design, rng.choice(row["inputs"])))
             types.append(TensorType(element, extents))
         options = {"constant": rng.choice((0, rng.randint(-128, 127))), "exit": exit}
-        if not copied and design.numerics["readouts"][exit]["steps"]:
+        steps = None if copied else design.numerics["readouts"][exit]["steps"]
+        if steps == SCALED:
             options |= _drawn_readout(design, name, exit, rng, shape, taps, accesses, types)
-        elif not copied:
+        elif steps == []:
             options["widened"] = rng.random() < 1 / 4
         block = _drawn_fill(rng, shape, shared) if filled else emit(design, shape, taps, accesses, types, **options)
         try:

@@ -237,10 +237,16 @@ def float_contraction(op: Any) -> bool:
 
 
 def integer_reduction(op: Any) -> bool:
-    """A reduction generic accumulating with integer multiplication (must be a contraction)."""
+    """A reduction generic accumulating with integer multiplication."""
     if op.name != "linalg.generic" or "reduction" not in _iterators(op):
         return False
     return "arith.muli" in {o.name for o in op.body.block.ops}
+
+
+def byte_product(op: Any) -> bool:
+    """An ``i8 x i8 -> i32`` multiply-accumulate of any sign, map or start: what a capture's census counts."""
+    return (integer_reduction(op) and "arith.addi" in {o.name for o in op.body.block.ops}
+            and {element_type(v.type) for v in op.inputs} == {"i8"} and element_type(op.outputs[0].type) == "i32")
 
 
 def census(module: ModuleOp) -> dict[str, Any]:

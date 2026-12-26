@@ -17,6 +17,7 @@ import numpy as np
 from merlin.common import cpu_pool
 from merlin.common.digest import sha256_file
 from merlin.common.text import hexadecimal
+from merlin.compiler.frontend.bundle import stored_element
 from merlin.oot.engines import MARKER
 from merlin.verification.numerical import read_npz, read_safetensors
 from merlin.verification.reference import storage_dtype
@@ -243,7 +244,7 @@ def write_harness(out, bundle, repeats, inputs, phases, *, cycle_reader: Path | 
 
     def matches_storage(param, binding):
         stored = binding.tensor.dtype
-        authored = storage_type(binding) if storage_type is not None else stored
+        authored = storage_type(binding) if storage_type is not None else stored_element(stored)
         return (param.element == authored and (authored == stored
                 or np.dtype(storage_dtype(authored)).itemsize == np.dtype(storage_dtype(stored)).itemsize))
 

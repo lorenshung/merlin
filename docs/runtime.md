@@ -105,8 +105,9 @@ Both session commands write `assembly.json` after linking. It gives relative pat
 A compiler repository may supply `runtime/host.json` for the native session.
 Its `target_triple`, `compatible_triples` and `object_flags` apply to LLVM
 emission for both host and OOT phases. `expand_bf16` enables the MLIR cast
-expansion for host phases. Set `optimize_host_ir` to opt into upstream LLVM's
-`default<O2>` pipeline before host object generation. It preserves the selected
+expansion for host phases. Without it, the built-in runtime supplies the bf16
+conversions. Set `optimize_host_ir` to opt into upstream LLVM's `default<O2>`
+pipeline before host object generation. It preserves the selected
 target and IR arithmetic flags. `contraction_lanes` selects scalar output blocking
 for host contractions with an explicit ordered FMA loop, a contiguous output axis,
 and a shared input load. Each output keeps its own accumulator and reduction order.

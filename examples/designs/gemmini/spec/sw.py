@@ -59,6 +59,14 @@ class GemminiTarget:
                 "inputs": ["operand"], "terms": None, "weights": [-limit, limit - 1], "result": "accumulator",
                 "stages": self.stages(),
             },
+            "weighted_wide": {
+                "inputs": ["operand", "accumulator"], "terms": None, "weights": [-limit, limit - 1],
+                "result": "accumulator",
+                "stages": [_stage("load", "MVIN", "move_in", destination_is_accumulator=0), *self.stages()[:-1],
+                           _stage("reload", "MVIN", "move_in", destination_accumulate="accumulate_destination",
+                                  destination_is_accumulator=1),
+                           _stage("readout", "MVOUT", "mvout", source_is_accumulator=1)],
+            },
         }
 
     def readouts(self):
@@ -71,6 +79,11 @@ class GemminiTarget:
                        "scale": ["CONFIG", "store", "rs2", "accumulator_scale_bits"],
                        "scale_columns": self.cfg.mesh_dim},
         }
+
+    def wide_readouts(self):
+        """The exits of sums that may read accumulator values."""
+        narrow = {"control": ["MVOUT", "mvout", "rs2", "source_read_full", 0]}
+        return {"raw": self.readouts()["raw"], "wrapped": narrow, "rectified": narrow}
 
     def software(self, parameters):
         cfg = self.cfg
@@ -93,7 +106,8 @@ class GemminiTarget:
                 "stages": self.stages(), "transpose_weights": False, "weight_slots": 1, "result": RESULT,
             }},
             "region_mappings": self.regions(),
-            "readout_bindings": {name: self.readouts() for name in ("matmul", "accumulate", "weighted")},
+            "readout_bindings": {name: self.readouts() for name in ("matmul", "accumulate", "weighted")}
+            | {"weighted_wide": self.wide_readouts()},
             "programming": {
                 "ingress": "rocc_ready_valid", "issue_order": "dependency_ready_per_queue",
                 "hazard_policy": "hardware_reservation_station", "retirement": "reservation_tag_completion",
