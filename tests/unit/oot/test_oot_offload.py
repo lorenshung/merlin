@@ -3,9 +3,11 @@
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from oot_fixtures import make_compiler
 
 from tests.assertions import raises
 
@@ -14,8 +16,9 @@ from merlin.agent.config import load_config
 from merlin.oot import cli
 from merlin.oot.grading import offload
 from merlin.oot.grading.families import FAMILIES
-from merlin.oot.grading.probe import Program
+from merlin.oot.grading.probe import Program, draw
 from merlin.oot.grading.run import Param, inputs_for, signature
+from merlin.oot.repository.manifest import load
 from merlin.verification import reference
 
 EXPERIMENT = Path(__file__).resolve().parents[3] / "examples" / "designs" / "gemmini" / "experiments" / "compiler"
@@ -36,6 +39,10 @@ def test_outputs_right_without_the_accelerator_fail():
     assert (result.commands, result.right, result.total) == (12, 3, 4)
 
 
+def test_a_program_without_an_output_that_needs_a_product_fails():
+    assert not _judge("merlin-oot-offload commands=12 right=0 total=0\n").passed
+
+
 def test_outputs_that_need_the_accelerator_pass():
     result = _judge("merlin-oot-offload commands=12 right=1 total=4\n")
     assert result.passed and result.right == 1
@@ -48,7 +55,7 @@ def test_only_outputs_that_need_a_product_count(tmp_path, produced, passed):
 
     (tmp_path / "count.c").write_text(
         "#include <stdio.h>\n" + array("out", produced) + array("out_expected", [0, 5, 0, 3])
-        + array("out_idle", [0, 5, 0, 0]) + "int main(void) { long right = 0, total = 0;\n"
+        + array("out_idle", [0, 5, 4, 0]) + "int main(void) { long right = 0, total = 0;\n"
         + offload.COUNT.format(size=4, name="out")
         + f'printf("{offload.MARKER} commands=12 right=%ld total=%ld\\n", right, total); }}')
     subprocess.run(["cc", str(tmp_path / "count.c"), "-o", str(tmp_path / "count")], check=True)
@@ -72,6 +79,34 @@ def test_a_shortcut_and_a_bias_reach_the_output_when_every_product_is_zero():
 def test_a_pool_has_no_weights_so_all_its_nonzero_outputs_count():
     _, (idle,) = _idle("pool", {"pool": "avg", "c": 3, "h": 2, "w": 2})
     assert not idle.any()
+
+
+def _graded(monkeypatch, tmp_path, families: str, count: int, seed: int) -> tuple[list[dict], list[dict]]:
+    """The programs ``offload`` grades and the ones ``draw`` gives for the same seed."""
+    repo = tmp_path / "repo"
+    if not repo.exists():
+        make_compiler(repo)
+        (tmp_path / "spike").touch()
+    monkeypatch.setattr(offload, "_link", lambda *_, **__: "not linked")
+    tools = SimpleNamespace(bin=tmp_path, compile_env=dict)
+    kinds = tuple(families.split(","))
+    report = offload.offload(repo, count=count, seed=seed, families=kinds, out=tmp_path / "out", tools=tools)
+    manifest = load(repo)
+    drawn = draw(count, seed, kinds=kinds, max_dim=16, unit=manifest.target, manifest=manifest)
+    return report.programs, [p.describe() for p in drawn]
+
+
+@pytest.mark.parametrize(("family", "seed"), [("conv", 88), ("residual", 114), ("block", 240)])
+def test_a_program_without_an_output_that_needs_a_product_is_redrawn(monkeypatch, tmp_path, family, seed):
+    graded, drawn = _graded(monkeypatch, tmp_path, family, 2, seed)
+    assert graded[0]["sha256"] != drawn[0]["sha256"] and graded[1] == drawn[1]
+    assert [p["family"] for p in graded] == [family, family]
+    assert _graded(monkeypatch, tmp_path, family, 2, seed)[0] == graded
+
+
+def test_programs_with_outputs_that_need_a_product_stay_as_drawn(monkeypatch, tmp_path):
+    graded, drawn = _graded(monkeypatch, tmp_path, "matmul,matmul_bias,matmul_chain,dispatch_batched", 8, 9001)
+    assert graded == drawn
 
 
 def test_the_threshold_is_configurable():
