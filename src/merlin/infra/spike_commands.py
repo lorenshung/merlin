@@ -10,7 +10,7 @@ import sys
 from merlin.infra.spike_log import ACCESS, SIZES, commit_body, record_body, register_writes
 
 
-def read(lines, entry: int, opcode: int) -> list[dict]:
+def read(lines, entry: int, opcode: int) -> list[dict] | None:
     """The events of the call at ``entry``, in the form of :class:`merlin.oot.grading.rtlchecks.Trace`.
 
     A host access is kept only while a command may be unfinished, that is after a command and before the next fence.
@@ -52,7 +52,7 @@ def read(lines, entry: int, opcode: int) -> list[dict]:
                 events[seen[key]] = None
             seen[key] = len(events)
             events.append(event)
-    raise ValueError("the program did not return")
+    return None
 
 
 if __name__ == "__main__":

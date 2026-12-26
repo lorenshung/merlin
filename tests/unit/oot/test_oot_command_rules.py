@@ -76,8 +76,7 @@ def test_the_log_gives_the_commands_and_the_host_accesses_before_a_fence():
     events = read(log(*steps), ENTRY, 0x7B)
     assert [event["op"] for event in events] == ["rocc", "store", "load", "fence"]
     assert (events[0]["rs1"], events[1]["addr"], events[1]["size"], events[2]["size"]) == (5, STACK, 8, 4)
-    with pytest.raises(ValueError, match="did not return"):
-        read(log(*steps)[:-1], ENTRY, 0x7B)
+    assert read(log(*steps)[:-1], ENTRY, 0x7B) is None
 
 
 @pytest.mark.parametrize("found,passed,said", [

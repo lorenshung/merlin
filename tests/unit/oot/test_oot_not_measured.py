@@ -202,6 +202,13 @@ def test_the_host_work_limit_tells_a_stopped_count_from_a_program_that_ended(tmp
     assert outcome.passed is passed and detail in outcome.detail
 
 
+def test_a_program_that_ends_early_in_the_command_check_fails_alone(tmp_path, toolchain):
+    outcome = execution.Outcome("p", "whole_phase", {}, True, elf=str(tmp_path / "p.elf"))
+    rules = None, SimpleNamespace(opcode=0x7B)
+    phase._check_commands(outcome, rules, _engine(toolchain.script("spike", "exit 0")), toolchain, 5, None)
+    assert outcome.passed is False and "did not return" in outcome.detail
+
+
 @pytest.mark.parametrize("body,measured", [(HANG, False), ("exit 0", True)])
 def test_a_command_replay_tells_the_clock_from_a_program_that_ended(tmp_path, toolchain, body, measured):
     elf = tmp_path / "p.elf"

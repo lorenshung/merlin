@@ -53,5 +53,5 @@ def measure(engine, tools, elf: Path, rules, *, timeout: float, isa=None) -> str
     """Rerun a linked whole-phase ELF on functional Spike and return the :func:`problem` with its commands."""
     symbols = subprocess.run([tools.bin / rtlchecks.NM, elf], capture_output=True, text=True, check=True).stdout
     entry = next(int(row[0], 16) for row in map(str.split, symbols.splitlines()) if row[-1] == "forward")
-    return problem(replay(engine, tools, elf, spike_commands.__name__, [entry, rules[1].opcode], timeout=timeout,
-                          isa=isa), rules)
+    events = replay(engine, tools, elf, spike_commands.__name__, [entry, rules[1].opcode], timeout=timeout, isa=isa)
+    return "the program did not return" if events is None else problem(events, rules)
