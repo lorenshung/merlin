@@ -65,6 +65,7 @@ def test_doctor_refuses_an_input_that_the_author_cannot_read(tmp_path):
     assert _readable("DESIGN", spec, (tmp_path / "other",)).status == "ok"
     assert _readable("DESIGN", spec, (tmp_path / "design",)).status == "fail"
     assert _readable("DESIGN", tmp_path / "missing", ()).status == "fail"
+    assert _readable("DESIGN", tmp_path, (spec,)).status == "fail"  # part of the input is hidden
 
 
 def test_doctor_proves_the_helper_setting_and_the_cli_pin(tmp_path):

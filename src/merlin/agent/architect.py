@@ -259,6 +259,16 @@ def resolve_grant(config: RunConfig) -> Grant:
         raise RunError(str(exc)) from exc
 
 
+def input_problem(path: Path, deny: Sequence[Path]) -> str | None:
+    """Why the author cannot read all of an input that the task tells it to read."""
+    path = path.resolve()
+    if hidden := next((p for p in deny if p == path or p in path.parents), None):
+        return f"{path} is hidden by {hidden}"
+    if inside := next((p for p in deny if path in p.parents), None):  # The author's shell hides it, its Read tool may not.
+        return f"{path} holds {inside}, which is hidden"
+    return None if path.exists() else f"{path} does not exist"
+
+
 def _draw_problems(config: RunConfig) -> Iterator[str]:
     """Why the private operator programs are not a second, seeded draw. No message names the seed."""
     draw, public = config.operator_draw, config.operator_programs
@@ -352,6 +362,9 @@ class Architect:
             raise RunError("; ".join(problems))
         self.deny = hidden_paths(config, extra_deny)
         self.answers = answer_paths(config, extra_deny)
+        if problems := [f"the author cannot read {name}: {problem}" for name, path in config.inputs.items()
+                        if (problem := input_problem(path, self.deny))]:
+            raise RunError("; ".join(problems))
         # Inputs the broker supplies to granted tools (task.tool_inputs); hidden from the agent in every arm.
         self.bindings = bindings(config, self.grant)
         self.tool_inputs: dict | None = None

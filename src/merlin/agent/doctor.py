@@ -253,12 +253,10 @@ PROBES: dict[str, Callable[[dict[str, Path], tuple[Path, ...]], Check]] = {
 
 
 def _readable(name: str, path: Path, deny: tuple[Path, ...]) -> Check:
-    """The task tells the author to read this input, so it has to exist and nothing may hide it."""
-    path = path.resolve()
-    hidden = next((p for p in deny if p == path or p in path.parents), None)
-    problem = "" if path.exists() else "does not exist"
-    return Check(f"the author can read {name}", "fail" if hidden or problem else "ok",
-                 f"{path} is hidden by {hidden}" if hidden else f"{path} {problem}".strip())
+    from merlin.agent.architect import input_problem
+
+    problem = input_problem(path, deny)
+    return Check(f"the author can read {name}", "fail" if problem else "ok", problem or str(path))
 
 
 def _claude_confined(config, deny: tuple[Path, ...], paths: Sequence[str]) -> tuple[str, str]:
