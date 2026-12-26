@@ -20,8 +20,8 @@ TRACED = 6
 LAYOUTS = 64
 VARIED = 12
 WORKLOAD_ELEMENTS = 1 << 16  # A larger recorded call shows nothing that a smaller one or a hardware limit does not.
-ROUNDING = (3, 0.1)  # Neither is a power of two, so a product with one or a quotient by it has to round.
-EXTREMES = (1e-20, 1e20)  # A nonzero integer divided by the first or multiplied by the second fits in no integer type.
+FACTORS = (-3, 5, 7)
+OTHER_LISTS = 3  # A longer list names axes or repeats a tensor, so larger numbers in it only make the call larger.
 SCALARS = (  # Negative, whole, fractional, tiny and huge.
     lambda rng: rng.choice((-rng.randint(1, 100), -rng.uniform(0.01, 100))),
     lambda rng: rng.randint(2, 127),
@@ -29,6 +29,23 @@ SCALARS = (  # Negative, whole, fractional, tiny and huge.
     lambda rng: rng.choice((-1, 1)) * 10 ** rng.uniform(-30, -6),
     lambda rng: rng.choice((rng.randint(1 << 20, (1 << 31) - 1), 10 ** rng.uniform(5, 30))),
 )
+
+
+def _below_one():
+    """The least whole number whose product with its own binary32 inverse is just below one, not one."""
+    return next(n for n in itertools.count(2) if torch.tensor(1 / n, dtype=torch.float32) * n < 1)
+
+
+CLASSES = (-_below_one(), 0.1, 0)  # Negative and whole, a fraction, and zero. A quotient by the first two has to round.
+
+
+def extremes(bits):
+    """A tiny and a huge scalar by which a ``bits``-bit integer can be divided and multiplied in binary32.
+
+    The result is finite and fits in no integer type, or rounds to zero. Neither is a power of two, whose inverse is exact.
+    """
+    far = 1.5 * 2.0 ** (127 - bits)
+    return -1 / far, far
 
 
 @dataclass(frozen=True)
@@ -74,6 +91,7 @@ class Screen:
     calls: list[Call] = field(default_factory=list)
     refusals: Counter = field(default_factory=Counter)
     traced: list[Call] = field(default_factory=list)
+    telling: list[Call] = field(default_factory=list)  # Traced from a call whose arguments a lowering cannot ignore or swap.
 
 
 class Unfillable(ValueError):
@@ -249,17 +267,37 @@ def widened(call):
         yield replace(_with_slots(call, [replace(s, wide=i in wide) for i, s in enumerate(call.slots())]), source="wide")
 
 
-def rescaled(call, scalars=ROUNDING):
+def rescaled(call, scalars=CLASSES):
     """The same call with one number argument replaced by each scalar."""
     arguments = resolve(call.overload)._schema.arguments
     numbers = [str(a.real_type) in ("number", "Optional[number]") for a in arguments]
     given = dict(zip((a.name for a in arguments), call.args, strict=False)) | dict(call.kwargs)
     for argument, number in zip(arguments, numbers, strict=True):
-        if number and given.get(argument.name) is not None:
+        if number and argument.name in given:
             for scalar in scalars:
                 values = given | {argument.name: scalar}
                 yield Call(call.overload, tuple(values[a.name] for a in arguments[:len(call.args)]),
                            tuple((name, values[name]) for name, _ in call.kwargs), "scalar")
+
+
+def optioned(call, dtype):
+    """``(argument, call)`` for each option that a program can show on its own, set to its other value.
+
+    A flag is flipped, a number that replaces a computed one is left out, a result type becomes ``dtype``, and a tensor
+    that may be absent is present.
+    """
+    arguments = resolve(call.overload)._schema.arguments
+    given = dict(zip((a.name for a in arguments), call.args, strict=False)) | dict(call.kwargs)
+    values = [given.get(a.name, a.default_value) for a in arguments]
+    extents = sorted({size for slot in call.slots() for size in slot.shape})
+    for i, argument in enumerate(arguments):
+        kind, value = str(argument.real_type), values[i]
+        others = [not value] if kind == "bool" else []
+        if kind.startswith("Optional["):
+            others = [None] if value is not None else {
+                "Optional[ScalarType]": [dtype], "Optional[Tensor]": [Slot((n,)) for n in extents]}.get(kind, [])
+        for other in others:
+            yield argument.name, replace(_call(call.overload, arguments, [*values[:i], other, *values[i+1:]]), source="option")
 
 
 def told_apart(call, accepts, rng=None, only=None):
@@ -268,31 +306,57 @@ def told_apart(call, accepts, rng=None, only=None):
     An integer at zero or at its default gets another value, and a list with equal entries gets different ones, as far as
     ``accepts`` allows. An integer that has to divide an axis, like a number of groups, also makes that axis longer. One
     that moves a smaller tensor inside a larger one, like a start, also makes an axis shorter.
-    With ``rng`` the values are random, and so are lists of any length. ``only`` changes that argument alone.
+    With ``rng`` the values are random, and so are lists of any length. ``only`` changes that argument alone, or only the
+    ``shape`` of the tensors.
     """
     arguments = resolve(call.overload)._schema.arguments
     given = dict(zip((a.name for a in arguments), call.args, strict=False)) | dict(call.kwargs)
     values = [given.get(a.name, a.default_value) for a in arguments]
-    rank = max((len(slot.shape) for slot in call.slots()), default=1)
+    rank, lists = max((len(slot.shape) for slot in call.slots()), default=1), 0
     for i, argument in enumerate(arguments):
         if only in (None, argument.name):
-            for choice in _telling_values(argument, values[i], rank, rng):
+            for choice in _telling_values(argument, values[i], rank, rng, i, lists):
                 trial = _call(call.overload, arguments, [*values[:i], choice, *values[i+1:]])
                 trials = [trial, *(_fitted(trial, choice) if type(choice) is int and choice > 0 else ())]
                 if (found := next(filter(accepts, trials), None)) is not None:
                     call = replace(found, source="told", seed=call.seed)
                     values = [*call.args, *(v for _, v in call.kwargs)]
                     break
+        lists += str(argument.real_type) == "List[int]"
+    if not rng and only in (None, "shape"):
+        for trial in _uneven(call):
+            if accepts(trial := trial(call)):
+                call = replace(trial, source="told")
     return call
 
 
-def _telling_values(argument, value, rank, rng):
+def _uneven(call):
+    """Changes of one tensor: a window or image with two different sides, and a second operand that repeats its only row."""
+    def reshaped(index, shape):
+        return lambda call: _reshaped(call, [shape if i == index else s.shape for i, s in enumerate(call.slots())])
+
+    shapes = [slot.shape for slot in call.slots()]
+    for i, shape in enumerate(shapes):
+        if len(shape) > 3 and shape[-2] == shape[-1] > 2:
+            yield reshaped(i, (*shape[:-2], shape[-2] - 2, shape[-1]))
+        if i and len(shape) > 1 and shape == shapes[0]:
+            yield reshaped(i, shape[-1:])
+
+
+def _telling_values(argument, value, rank, rng, place=0, lists=0):
+    """Other values for one argument, the ``place``-th of its call and preceded by ``lists`` lists of integers.
+
+    Numbers fall by half from one list to the next, so that a window is larger than its stride, and that than its padding.
+    """
     kind, default = str(argument.real_type), _freeze(argument.default_value if argument.has_default_value() else None)
     if kind.startswith("Optional["):
         kind = kind[len("Optional["):-1]
     if kind == "int" and value in (0, None, default):
-        choices = [v for v in (1, 2, -1, 3) if v != value]
+        choices = [v for v in ((3, 2, 1, -1) if value is None else (1, 2, -1, 3)) if v != value]
         return rng.sample(choices, len(choices)) if rng else choices
+    if kind == "number" and value in (0, 1, None, default):
+        first = rng.randrange(len(FACTORS)) if rng else place % len(FACTORS)
+        return [*FACTORS[first:], *FACTORS[:first]]
     if kind != "List[int]":
         return []
     count, free = len(value or ()) or argument.N or 1, argument.N in (None, 1)
@@ -303,8 +367,9 @@ def _telling_values(argument, value, rank, rng):
         return [(v,) for v in (2, 1, 3)] if not value or default in (value, value[0]) else []
     if value and len(set(value)) == count:
         return []
-    up = tuple(range(count + 1))
-    return [up[1:], up[1:][::-1], up[:-1], up[:-1][::-1]]
+    up, halved = tuple(range(count + 1)), tuple(2 * (i + 1) >> lists for i in range(count))
+    falling = [halved, halved[::-1]] if count <= OTHER_LISTS and lists < OTHER_LISTS else []
+    return [*falling, up[1:], up[1:][::-1], up[:-1], up[:-1][::-1]]
 
 
 def _fitted(call, number):
@@ -550,6 +615,9 @@ def screen(overload, shapes, dtypes, result_dtypes):
         seen.add(geometry)
         found.calls.append(call)
         found.traced += _trace(call)
+        if len(found.calls) == 1:  # A gradient has the arguments of its call, so tell those apart too.
+            apart = told_apart(call, lambda c: runs(c, dtypes))
+            found.telling += [traced for c in (apart, *(c for _, c in optioned(apart, dtypes[0]))) for traced in _trace(c)]
         return True
 
     try:
@@ -565,14 +633,17 @@ def screen(overload, shapes, dtypes, result_dtypes):
 
 
 def join_traced(screens):
-    """Calls to try per overload. Recorded calls lead."""
-    traced = {overload: {} for overload in screens}
-    for found in screens.values():
-        for call in found.traced:
-            if call.overload in traced:
-                traced[call.overload].setdefault(_geometry(call), call)
-    return {overload: [*itertools.islice(traced[overload].values(), TRACED), *found.calls]
-            for overload, found in screens.items()}
+    """Calls to try per overload. Recorded calls lead, those with telling arguments first."""
+    def recorded(kind):
+        calls = {overload: {} for overload in screens}
+        for found in screens.values():
+            for call in getattr(found, kind):
+                if call.overload in calls:
+                    calls[call.overload].setdefault(_geometry(call), call)
+        return {overload: list(found.values())[:TRACED] for overload, found in calls.items()}
+
+    telling, traced = recorded("telling"), recorded("traced")
+    return {overload: [*telling[overload], *traced[overload], *found.calls] for overload, found in screens.items()}
 
 
 def matrix_calls(overloads, shape, batched, input_dtype, result_dtype):
@@ -642,14 +713,6 @@ def _constant(slot, bound):
     return values < (count + 1) // 2 if slot.role == "mask" else values.clamp(max=bound - 1)
 
 
-class Returned(Program):
-    """One call on ``compute`` inputs, with the results that PyTorch returns."""
-
-    def forward(self, *inputs):
-        results = self.results(*inputs)
-        return results[0] if len(results) == 1 else tuple(results)
-
-
 class Typed(torch.nn.Module):
     """One call on inputs that each have their own type, with the results that PyTorch returns."""
 
@@ -713,7 +776,7 @@ class Witness(torch.nn.Module):
             return raw
         if self.form == "bias":
             return raw + extra[0]
-        acc = raw.relu() if self.form == "relu_scaled" else raw
+        acc = raw.relu() if self.form == "relu_scaled" else raw + extra[0] if self.form == "bias_scaled" else raw
         scaled = acc.float() * 0.5
         if self.form.startswith("readout."):
             for stage in self.form.split(".")[1:]:

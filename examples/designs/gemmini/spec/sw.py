@@ -97,7 +97,7 @@ class GemminiTarget:
                                 "row_elements": cfg.mesh_dim, "format": "accumulator",
                                 "address_unit": {"kind": "local_row", "bytes": self.accumulator_row_bytes}},
             },
-            "address_spaces": {"host": {"unit": "byte", "bytes_per_unit": 1},
+            "address_spaces": {"host": {"unit": "byte", "bytes_per_unit": 1, "transfer_bytes": cfg.dma_max_bytes},
                                "scratchpad": {"unit": "local_row", "bytes_per_unit": self.scratchpad_row_bytes},
                                "accumulator": {"unit": "local_row", "bytes_per_unit": self.accumulator_row_bytes}},
             "mappings": {"matmul": {

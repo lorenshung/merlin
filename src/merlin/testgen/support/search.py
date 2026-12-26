@@ -32,6 +32,7 @@ MEMORY_BYTES = 8 << 30  # Of one worker. Some PyTorch kernels fill any size that
 LIMIT_ELEMENTS = 1 << 21  # Of all the inputs and results of a call that crosses a hardware limit.
 DRAWN = 3
 DRAWN_TRIES = 24
+SMALL = (5, 3, 4)  # Three different extents, all shorter than a row of any local memory here.
 TIMEOUT_S = 60
 
 
@@ -49,14 +50,15 @@ def tile_edge(design):
 
 def longest_transfer(design):
     """The most narrow elements that one move between host and local memory carries, when the design states it."""
-    size = ((design.configuration or {}).get("constants") or {}).get("DMA_MAX_BYTES")
+    size = design.software["address_spaces"].get("host", {}).get("transfer_bytes")
     return size and size * 8 // probe_types(design)[0]
 
 
 def inputs(call, bits, wide=None):
     """Full-range values that differ between slots, or the smallest value everywhere. A wide slot has ``wide`` bits.
 
-    An input with room for every value of its type holds each one.
+    An input with room for every value of its type holds each one. Any other with some room holds both ends of the range,
+    the values around zero, and as many values of ``bits`` bits as a quarter of its elements.
     """
     rng = np.random.default_rng(call.seed)
     slots = [(s.shape, wide if s.wide else bits) for s in call.slots() if s.role == "data"]
@@ -66,7 +68,13 @@ def inputs(call, bits, wide=None):
     def drawn(shape, width):
         low, high, size = -1 << (width - 1), 1 << (width - 1), math.prod(shape)
         if size < high - low:
-            return rng.integers(low, high, size=shape, dtype=f"int{width}")
+            values, places = rng.integers(low, high, size=shape, dtype=f"int{width}"), rng.permutation(size)
+            ends = low, high - 1, -1, 0, 1
+            if size >= 4 * len(ends):
+                values.flat[places[:len(ends)]] = ends
+                near = places[len(ends):len(ends) + size // 4]
+                values.flat[near] = rng.integers(-1 << (bits - 1), 1 << (bits - 1), size=near.size)
+            return values
         return rng.permutation(np.resize(np.arange(low, high, dtype=f"int{width}"), size)).reshape(shape)
 
     return [drawn(*slot) for slot in slots]
@@ -185,7 +193,7 @@ def program(call, narrow, compute, form="raw"):
     """
     import torch
 
-    from merlin.testgen.support.registry import FloatBoundary, Program, Returned, Typed
+    from merlin.testgen.support.registry import FloatBoundary, Program, Typed
 
     if form == "wide":
         return Typed(call), inputs(call, torch.iinfo(narrow).bits, torch.iinfo(compute).bits)
@@ -193,7 +201,7 @@ def program(call, narrow, compute, form="raw"):
         model = FloatBoundary(call, narrow)
         return model, float_inputs(call, model.step)
     if form == "returned":
-        return Returned(call, narrow, compute), inputs(call, torch.iinfo(compute).bits)
+        return Typed(call), inputs(call, torch.iinfo(compute).bits)
     return Program(call, narrow, compute), inputs(call, torch.iinfo(narrow).bits)
 
 
@@ -301,11 +309,13 @@ def _probe(design, types, item):
     """Try the calls of one overload every way until enough have a mapping or their kind keeps being refused.
 
     A plain call returns its input unchanged or reads none. Enough means two calls that are not plain, that read every
-    input, and that together show two kinds of computation. The most telling call is tried again with integers that a
-    lowering cannot ignore or swap, with a row longer than one transfer, with wide inputs, and with each scalar that rounds
-    or that is tiny or huge.
+    input, and that together show two kinds of computation. The most telling call is tried again with arguments that a
+    lowering cannot ignore or swap, with each option on its own, with a row longer than one transfer, with fewer elements
+    than a local row, with wide inputs, and with each class of scalar.
     """
-    from merlin.testgen.support.registry import EXTREMES, ROUNDING, accept, rescaled, widened
+    from merlin.testgen.support.registry import CLASSES, accept, extremes, rescaled, resized, tile_axes, widened
+
+    import torch
 
     _, calls = item
     narrow, wide, _ = types
@@ -329,14 +339,14 @@ def _probe(design, types, item):
                                     -_kind(witness[2])[-1]))
     told = _tell_apart(design, types, found[0][0], reasons) if found else []
     first = found[0][0] if found else None
-    for scalars in (ROUNDING, *zip(EXTREMES)) if found else ():
+    for scalars in (CLASSES, *zip(extremes(torch.iinfo(wide).bits))) if found else ():
         for call in rescaled(first, scalars):
             for compute in accept(call, types, Counter()):
                 result = attempt(design, call, narrow, compute, (narrow, wide))
                 if isinstance(result, str):
                     reasons[result] += 1
                 else:
-                    found.append((call, compute, result | ({"extreme": scalars[0]} if scalars is not ROUNDING else {})))
+                    found.append((call, compute, result | ({"extreme": scalars[0]} if scalars is not CLASSES else {})))
     typed = []
     for call in widened(first) if found else ():
         result = attempt(design, call, narrow, wide, (narrow, wide), form="wide")
@@ -344,7 +354,14 @@ def _probe(design, types, item):
             reasons[result] += 1
         else:
             typed.append((call, wide, result))
-    found = [*told, *found, *typed, *_lengthened(design, types, [*told, *found])]
+    small = []
+    for call, compute, record in [*typed, *found][:1]:
+        call = resized(call, dict(zip(tile_axes(tile_edge(design)), SMALL, strict=True)))
+        result = attempt(design, call, narrow, compute, (narrow, wide), form=record["form"])
+        small += [(call, compute, result)] if not isinstance(result, str) else []
+    options = _options(design, types, (told or found)[0][0], reasons) if found else []
+    found = [*told, *found, *options, *typed, *small, *_lengthened(design, types, [*told, *found]),
+             *_lengthened(design, types, typed)]
     return [*found, *_float_forms(design, narrow, wide, found)], reasons
 
 
@@ -355,7 +372,7 @@ def _tell_apart(design, types, call, reasons):
     narrow, wide, _ = types
     names = [argument.name for argument in resolve(call.overload)._schema.arguments]
     found = []
-    for only in (None, *names):
+    for only in (None, *names, "shape"):
         if only and found and found[0][2]["told"] == names:
             break
         apart = told_apart(call, lambda c: runs(c, types), only=only)
@@ -366,6 +383,22 @@ def _tell_apart(design, types, call, reasons):
                 break
             reasons[result] += 1
     return found
+
+
+def _options(design, types, call, reasons):
+    """This call with each option on its own set to its other value, for the first type that has a mapping."""
+    from merlin.testgen.support.registry import accept, optioned
+
+    narrow, wide, _ = types
+    found = {}
+    for name, trial in optioned(call, narrow):
+        for compute in accept(trial, types, Counter()) if name not in found else ():
+            result = attempt(design, trial, narrow, compute, (narrow, wide))
+            if not isinstance(result, str):
+                found[name] = trial, compute, result | {"option": name}
+                break
+            reasons[result] += 1
+    return list(found.values())
 
 
 def _lengthened(design, types, witnesses):
@@ -379,7 +412,7 @@ def _lengthened(design, types, witnesses):
             longer = resized(call, {size: longest + size})
             if sum(math.prod(slot.shape) for slot in longer.slots()) > WORKLOAD_ELEMENTS:
                 continue
-            result = attempt(design, longer, narrow, compute, (narrow, wide))
+            result = attempt(design, longer, narrow, compute, (narrow, wide), form=record["form"])
             if not isinstance(result, str) and result["long"]:
                 return [(longer, compute, result | {k: record[k] for k in ("told",) if k in record})]
     return []
@@ -519,32 +552,46 @@ def search(design, overloads=None, *, jobs=None, sites=()):
     return outcomes
 
 
-def limit_witnesses(design, found):
+def limit_witnesses(design, found, jobs=None):
     """For each mapping and exit, the ways that the first probed call able to crosses a hardware limit.
 
     An operator with a tile mapping holds an operand in local memory, so each one of these crosses the limits itself.
+    PyTorch crashes on some longer calls, so they run apart, and a group that lost its worker is tried again call by call.
     """
+    groups = {}
+    for call, compute, record in found:
+        tiled = call.overload if record["mapping"] in design.software["mappings"] else None
+        if call.source != "workload" and "empty" not in record:
+            groups.setdefault((record["mapping"], record["exit"], tiled), []).append((call, compute))
+    run = partial(isolated, partial(_crossings, design), jobs=jobs or cpu_pool.capacity(), timeout=300)
+    for group, result in zip(groups.items(), run(list(groups.items())), strict=True):
+        if isinstance(result, str):
+            alone = run([(group[0], [call]) for call in group[1]])
+            result = next((rows for rows in alone if rows and not isinstance(rows, str)), [])
+        yield from result
+
+
+def _crossings(design, group):
+    """The longer versions, each past a hardware limit, of the calls of this group up to the first that crosses its own."""
     import torch
 
     from merlin.testgen.support.registry import elements
 
-    if not found:
-        return
+    (*mapped, tiled), calls = group
     narrow, wide = (getattr(torch, f"int{b}") for b in probe_types(design))
-    crossed = set()
-    for call, compute, record in found:
-        mapped = record["mapping"], record["exit"]
-        tiled = call.overload if record["mapping"] in design.software["mappings"] else None
-        if (*mapped, tiled) in crossed or call.source == "workload" or "empty" in record:
-            continue
+    found = []
+    for call, compute in calls:
+        crossed = False
         for limited in _limit_calls(design, call):
             if not 0 < elements(limited, compute) <= LIMIT_ELEMENTS:
                 continue
             result = attempt(design, limited, narrow, compute, (narrow, wide))
-            if not isinstance(result, str) and result["past"] and (result["mapping"], result["exit"]) == mapped:
-                if not tiled or any(":input" in limit for limit in result["past"]):
-                    crossed.add((*mapped, tiled))
-                yield limited, compute, result | {"tiled": tiled}
+            if not isinstance(result, str) and result["past"] and [result["mapping"], result["exit"]] == mapped:
+                crossed |= not tiled or any(":input" in limit for limit in result["past"])
+                found.append((limited, compute, result | {"tiled": tiled}))
+        if crossed:
+            break
+    return found
 
 
 def fresh_draws(design, outcomes, seed, jobs):

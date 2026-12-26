@@ -7,8 +7,8 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from merlin.testgen.support.registry import (  # noqa: E402
-    Call, Chained, FloatBoundary, Program, Returned, Slot, candidate_calls, drawn, elements, emptied, fitted, join_traced, matrix_calls,
-    probe_shapes, rescaled, resized, runs, screen, told_apart, widened, workload_calls,
+    CLASSES, Call, Chained, FloatBoundary, Program, Slot, Typed, candidate_calls, drawn, elements, emptied, fitted, join_traced, matrix_calls,
+    optioned, probe_shapes, rescaled, resized, runs, screen, told_apart, widened, workload_calls,
 )
 from merlin.contracts import load_design  # noqa: E402
 from merlin.testgen.support.generate import _telling  # noqa: E402
@@ -90,14 +90,18 @@ def test_matrix_calls_need_the_product_shape_and_type():
     assert refusals == {"meta_refused:RuntimeError": 1}
 
 
-def test_every_number_argument_also_takes_a_scalar_that_rounds():
+def test_every_number_argument_also_takes_each_class_of_scalar():
     call = Call("aten.add.Scalar", (Slot((4,)), 2, 1))
-    assert [c.args[1:] for c in rescaled(call)] == [(3, 1), (0.1, 1), (2, 3), (2, 0.1)]
+    assert [c.args[1:] for c in rescaled(call)] == [*((v, 1) for v in CLASSES), *((2, v) for v in CLASSES)]
+    whole = np.float32(-CLASSES[0])
+    assert whole * (np.float32(1) / whole) < 1 and whole / whole == 1
+    limited = Call("aten.clamp.default", (Slot((4,)), None, 5))
+    assert {c.args[1] for c in rescaled(limited)} == {None, *CLASSES}
     assert not list(rescaled(Call("aten.permute.default", (Slot((4, 3)), (1, 0)))))
 
 
 def test_a_traced_call_that_omits_its_defaults_is_rescaled():
-    assert [c.args for c in rescaled(Call("aten.add.Scalar", (Slot((4,)), 2)))] == [(Slot((4,)), 3), (Slot((4,)), 0.1)]
+    assert [c.args for c in rescaled(Call("aten.add.Scalar", (Slot((4,)), 2)))] == [(Slot((4,)), v) for v in CLASSES]
 
 
 def test_a_resized_call_keeps_equal_axes_equal():
@@ -176,6 +180,14 @@ def test_an_input_with_room_for_every_value_of_its_type_holds_each_one():
     assert np.unique(small).size > 20 and small.min() < 0 < small.max()
 
 
+def test_a_wide_input_holds_both_ends_of_its_type_and_the_values_around_zero():
+    values, tiny = inputs(Call("aten.stack.default", ((Slot((17, 18), wide=True), Slot((3,), wide=True)), 0)), 8, 32)
+    limits = np.iinfo(np.int32)
+    assert {limits.min, limits.max, -1, 0, 1} <= set(values.flat) and values.dtype == np.int32 and tiny.shape == (3,)
+    narrow = np.abs(values.astype(np.int64)) <= 128
+    assert 1 / 5 < narrow.mean() < 1 / 2
+
+
 def test_every_input_is_emptied_together_and_alone():
     call = Call("aten.cat.default", ((Slot((17, 18)), Slot((17, 18))), 0))
     shapes = [tuple(slot.shape for slot in empty.slots()) for empty in emptied(call)]
@@ -184,10 +196,10 @@ def test_every_input_is_emptied_together_and_alone():
 
 
 def test_a_returned_program_keeps_the_type_that_pytorch_chooses():
-    total = Returned(Call("aten.sum.default", (Slot((3,)),), (("dtype", None),)), torch.int8, torch.int8)
+    total = Typed(Call("aten.sum.default", (Slot((3,)),), (("dtype", None),)))
     result = total(torch.tensor([127, 127, 127], dtype=torch.int8))
     assert result.dtype == torch.int64 and result.item() == 381
-    ratio = Returned(Call("aten.div.Scalar", (Slot((2,)), 2)), torch.int8, torch.int32)
+    ratio = Typed(Call("aten.div.Scalar", (Slot((2,)), 2)))
     result = ratio(torch.tensor([3, 1 << 30], dtype=torch.int32))
     assert result.dtype == torch.float32 and result.tolist() == [1.5, 2.0**29]
 
@@ -225,12 +237,13 @@ def test_the_suite_holds_a_tiny_and_a_huge_scalar_whose_result_saturates():
     for overload in outcomes:
         saturated = {}
         for call, compute, record in _telling(design, outcomes):
-            if call.overload == overload and record["form"] == "raw":
+            if call.overload == overload and "extreme" in record:
                 model, arrays = program(call, torch.int8, compute)
                 (result,), _ = eager(model, tuple(map(torch.from_numpy, arrays)))
                 saturated[call.args[1]] = set(np.unique(result)) == {-128, 0, 127}
-        assert saturated[min(saturated)] != saturated[max(saturated)]
-        assert min(saturated) * held < 1 and max(saturated) > held
+        tiny, huge = sorted(saturated, key=abs)
+        assert saturated[tiny] != saturated[huge] and tiny < 0 < huge
+        assert abs(tiny) * held < 1 and huge > held
 
 
 def test_a_float_program_with_wrong_values_is_refused(monkeypatch):
@@ -304,11 +317,43 @@ def test_integers_that_a_lowering_could_ignore_are_changed(call, changed):
     assert (apart is call) == (call.args[1:] == ((8, 9), (0, 1)))
 
 
-def test_groups_make_the_axis_that_they_divide_longer():
+def test_a_convolution_gets_groups_and_two_different_numbers_and_sides_everywhere():
     call = Call("aten.conv2d.default", (Slot((2, 17, 7, 7)), Slot((18, 17, 3, 3)), None, (1, 1), (0, 0), (1, 1), 1))
     source, weight, _, stride, padding, dilation, groups = told_apart(call, accepts).args
     assert groups == 2 and source.shape[1] == 2 * weight.shape[1]
-    assert all(first != second for first, second in (stride, padding, dilation))
+    assert all(first != second for first, second in (stride, padding, dilation, source.shape[2:], weight.shape[2:]))
+    assert dict(optioned(told_apart(call, accepts), torch.int8))["bias"].args[2] in {Slot((n,)) for n in range(40)}
+
+
+def test_the_windows_of_a_told_pool_overlap_and_each_option_changes_alone():
+    pool = told_apart(Call("aten.avg_pool2d.default", (Slot((2, 17, 7, 7)), (1, 1))), accepts)
+    _, window, stride, padding, ceil, counted, divisor = pool.args
+    assert all(w > s > p >= 0 for w, s, p in zip(window, stride, padding, strict=True)) and any(padding) and divisor
+    changed = {name: call.args for name, call in optioned(pool, torch.int8)}
+    assert changed == {"ceil_mode": (*pool.args[:4], not ceil, counted, divisor),
+                       "count_include_pad": (*pool.args[:5], not counted, divisor),
+                       "divisor_override": (*pool.args[:6], None)}
+
+
+def test_every_factor_of_a_told_call_is_different_and_its_second_operand_repeats():
+    product = told_apart(Call("aten.addmm.default", (Slot((4, 6)), Slot((4, 5)), Slot((5, 6)))), accepts)
+    beta, alpha = (dict(product.kwargs)[name] for name in ("beta", "alpha"))
+    assert beta != alpha and not {beta, alpha} & {0, 1}
+    assert told_apart(Call("aten.add.Tensor", (Slot((4, 5)), Slot((4, 5)))), accepts).args == (Slot((4, 5)), Slot((5,)))
+
+
+def test_a_sum_is_also_kept_in_a_type_that_it_leaves():
+    design = load_design("examples/designs/gemmini/spec")
+    witnesses = search(design, ["aten.sum.dim_IntList"], jobs=1)["aten.sum.dim_IntList"]["witnesses"]
+    (call, compute, record), = [w for w in witnesses if w[2].get("option") == "dtype"]
+    assert dict(call.kwargs)["dtype"] == torch.int8 and record["exit"] == "wrapped"
+    assert any(record["small"] for *_, record in witnesses)
+
+
+def test_a_gradient_is_traced_from_a_call_with_telling_arguments_first():
+    screens = {name: found(name) for name in ("aten.avg_pool2d.default", "aten.avg_pool2d_backward.default")}
+    first = join_traced(screens)["aten.avg_pool2d_backward.default"][0]
+    assert first.source == "aten.avg_pool2d.default" and first.args[2] > first.args[3]
 
 
 def test_a_start_moves_a_smaller_tensor_inside_the_larger_one():

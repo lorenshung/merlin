@@ -150,9 +150,10 @@ class Design:
                 raise ValueError("scalar function name differs from its dictionary key")
         memories = self.software["memories"]
         for name, address in self.software["address_spaces"].items():
-            if set(address) != {"unit", "bytes_per_unit"} or not isinstance(address["unit"], str) or not address["unit"]:
+            if set(address) - {"transfer_bytes"} != {"unit", "bytes_per_unit"} or not isinstance(address["unit"], str) or not address["unit"]:
                 raise ValueError(f"{name}: address spaces require a named unit and its size")
             _positive(address["bytes_per_unit"], "address-unit size")
+            _positive(address.get("transfer_bytes", 1), "longest transfer")
         for name, memory in memories.items():
             if set(memory) != {"bytes", "banks", "row_elements", "format", "address_unit"}:
                 raise ValueError(f"{name}: invalid memory fields")

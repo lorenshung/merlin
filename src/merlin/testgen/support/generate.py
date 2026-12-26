@@ -27,7 +27,7 @@ from merlin.verification.design_reference import matmul
 from merlin.verification.design_reference import region as region_reference
 from merlin.testgen.support.programs import share_programs, write_programs
 from merlin.testgen.support.search import (
-    classify_region, eager, exact as _exact, fresh_draws, isolated, limit_witnesses, probe_types, program, search,
+    classify_region, eager, exact as _exact, fresh_draws, isolated, limit_witnesses, longest_transfer, probe_types, program, search,
 )
 
 STAGES = [
@@ -64,7 +64,7 @@ def _inputs(shape, batched, form):
         return [lhs, rhs, draw(m, k)]
     if form == "shared_lhs":
         return [lhs, rhs, draw(k, n)]
-    if form == "bias":
+    if form in ("bias", "bias_scaled"):
         return [lhs, rhs, np.arange(n, dtype=np.int32)]
     return [lhs, rhs]
 
@@ -91,7 +91,7 @@ def _expected(design, mapping, exit_name, form, args):
         return [raw, dot(lhs, extra[0])]
     if form == "floor":
         return [np.floor(raw.astype(np.float32) * 0.5).clip(-128, 127).astype(np.int8)]
-    acc = np.maximum(raw, 0) if form == "relu_scaled" else raw
+    acc = np.maximum(raw, 0) if form == "relu_scaled" else raw + extra[0] if form == "bias_scaled" else raw
     narrow = [evaluate(design, exit_name, int(x), scale=0.5) for x in acc.flat]
     result = np.array(narrow, dtype=np.int8).reshape(acc.shape)
     return [raw, result] if form == "live_raw" else [result]
@@ -375,7 +375,9 @@ def _proves(overload, record):
             *(("past", *mapped, record.get("tiled"), limit) for limit in record["past"]), *([("empty", overload)] if "empty" in record else ()),
             *(("told", overload, name) for name in record.get("told", ())),
             *([("wide", overload, record["written_as"])] if record["form"] == "wide" else ()),
-            *([("long", overload)] if record["long"] else ())}
+            *([("option", overload, record["option"])] if "option" in record else ()),
+            *([("small", overload)] if record["small"] else ()),
+            *([("long", overload, record["form"] == "wide")] if record["long"] else ())}
 
 
 def _obligations(design, mapping, raw, bindings):
@@ -405,6 +407,8 @@ def _obligations(design, mapping, raw, bindings):
             if bits == 8:
                 for order in equivalent_round_clamp_orders(*signed_bounds(bits)):
                     obligations.append(("readout." + ".".join(order), name, True, "tail"))
+            if any("bias_preload" in b for b in bindings.values()):
+                obligations.append(("bias_scaled", name, True, "tail"))
             if "relu_after_narrow" in binding:
                 obligations.append(("relu_scaled", name, True, "tail"))
     retained = design.software["mappings"][mapping].get("retained_inputs", ())
@@ -434,7 +438,7 @@ def _region_matches(row, form, exit_name):
         if r["exit"] != exit_name:
             continue
         params = r["parameters"]
-        if form == "bias" and "bias_argument" not in params:
+        if form in ("bias", "bias_scaled") and "bias_argument" not in params:
             continue
         if form == "relu_scaled" and not params.get("relu"):
             continue
@@ -690,6 +694,8 @@ def _index(report):
                            ("Bound exits requiring a witness generator", "unmodeled_bound_readouts")):
             if mapping.get(key):
                 lines += ["", f"{title}: {', '.join(mapping[key])}"]
+    if report.get("undeclared"):
+        lines += ["", f"No case crosses a limit that the design does not declare: {', '.join(report['undeclared'])}"]
     if "observations" in report:
         lines += [
             "",
@@ -765,12 +771,15 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
             "refused_draws": refused,
             "refused_chains": [row for row in chains if "directory" not in row],
             "untried_workload_calls": workload_calls(sites)[1],
+            "undeclared": [] if longest_transfer(design) else ["sw.address_spaces.host.transfer_bytes"],
             "cases": rows,
         }
         if bundles:
             report["observations"] = _observations(design, bundles, root)
         share_programs(root, rows)
         report["mlir_verified"] = write_programs(root, rows)
+        for item in (item for mapping in mappings for item in mapping["obligations"] if "case" in item):
+            item["graded"] = not rows[item["case"]].get("frontend_refusal")  # Else only the design's own rows were checked.
         _write(root / "support.json", report)
         (root / "README.md").write_text(_index(report))
         shutil.copyfile(
