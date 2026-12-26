@@ -174,6 +174,76 @@ def test_compute_before_any_preload_is_found(facts):
     assert failing(trace, facts)["preload_before_compute"].status == "fail"
 
 
+UNIT0 = {
+    "schema": R.PROTOCOL_SCHEMA, "target": "unit0", "opcode": 0x2B,
+    "classes": {"SET": "SETUP", "IN_A": "FILL", "IN_B": "FILL_WIDE", "OUT": "DRAIN", "STAGE": "HOLD", "GO": "RUN"},
+    "config_class": "SETUP", "config_types": {"0": "SETUP_OUT", "2": "SETUP_IN", "3": "SETUP_RUN"},
+    "transfers": {"FILL": [{"register": "rs2", "blocks": "load"}], "FILL_WIDE": [{"register": "rs2", "blocks": "load"}],
+                  "DRAIN": [{"register": "rs2", "blocks": "store"}], "HOLD": [{"register": "rs1"}]},
+    "uses": {"FILL": ["SETUP_IN#0"], "FILL_WIDE": ["SETUP_IN#3"], "DRAIN": ["SETUP_OUT"], "RUN": ["SETUP_RUN"]},
+    "preloads": {"RUN": "HOLD"}, "stores": ["DRAIN"],
+}  # fmt: skip
+FUNCTS = {9: "SET", 4: "IN_A", 5: "IN_B", 6: "OUT", 7: "STAGE", 8: "GO"}
+OUTPUT = 0x9000
+
+
+def unit0_checks(tmp_path, *steps, protocol=UNIT0):
+    """Screen (decoder name, rs1, rs2) commands of a target with an 8x8 mesh and 64 local rows; an 8x8 i8 output."""
+    path = tmp_path / "unit0.json"
+    path.write_text(json.dumps(protocol))
+    functs = {name: funct for funct, name in FUNCTS.items()}
+    events = [{"op": "rocc", "pc": 4 * i, "insn": functs[name] << 25 | 3 << 12 | 0x2B, "rs1": rs1, "rs2": rs2}
+              for i, (name, rs1, rs2) in enumerate(steps)]  # fmt: skip
+    output = {"name": "out", "element": "i8", "shape": [8, 8], "output": True, "address": OUTPUT}
+    trace = R.Trace("p", [output], [*events, {"op": "fence", "pc": 0x100}], True)
+    return {c.id: c for c in R.screen(trace, R.RtlFacts("", "", FUNCTS, 64, 64, 8, 1, 4), R.Protocol.read(path))}
+
+
+def tile(row, columns=8):
+    return row | columns << 32 | 8 << 48
+
+
+def set_in(state, stride):
+    return "SET", 2 | state << 3 | stride << 16, 0
+
+
+PROGRAM = [set_in(3, 8), ("IN_B", 0x8000, tile(0, 32)), ("SET", 3, 0), ("STAGE", tile(0), 0), ("GO", 0, 0),
+           ("SET", 0, 8), ("OUT", OUTPUT, tile(32))]  # fmt: skip
+
+
+def test_another_targets_classes_come_from_its_protocol(tmp_path):
+    checks = unit0_checks(tmp_path, *PROGRAM)
+    assert {c.status for c in checks.values()} == {"pass"}, checks
+    assert checks["local_address_bounds"].evidence["scratchpad_max_row_exclusive"] == 40
+
+
+def test_another_targets_block_move_uses_the_stride_of_its_own_state(tmp_path):
+    over = unit0_checks(tmp_path, set_in(0, 8), set_in(3, 24), *PROGRAM[1:])["local_address_bounds"]
+    assert over.status == "fail" and "scratchpad access reaches row 80 of 64" in over.message
+    unknown = unit0_checks(tmp_path, set_in(0, 8), *PROGRAM[1:])
+    assert unknown["local_address_bounds"].status == "not_run"
+    assert "FILL_WIDE #1 reads configuration no SETUP_IN state 3" in unknown["config_before_use"].message
+
+
+def test_a_target_can_have_one_load_configuration_without_states(tmp_path):
+    protocol = {**UNIT0, "uses": {**UNIT0["uses"], "FILL": ["SETUP_IN"], "FILL_WIDE": ["SETUP_IN"]}}
+    assert unit0_checks(tmp_path, *PROGRAM, protocol=protocol)["local_address_bounds"].status == "pass"
+
+
+def test_another_targets_preload_rule_names_its_own_classes(tmp_path):
+    missing = unit0_checks(tmp_path, *(step for step in PROGRAM if step[0] != "STAGE"))["preload_before_compute"]
+    assert missing.status == "fail" and missing.message == "RUN #3 is not preceded by a HOLD (none is issued)"
+    undeclared = {key: value for key, value in UNIT0.items() if key != "preloads"}
+    assert unit0_checks(tmp_path, *PROGRAM, protocol=undeclared)["preload_before_compute"].status == "not_run"
+
+
+@pytest.mark.parametrize("uses", [[], ["SETUP_IN#0", "SETUP_RUN"]])
+def test_a_block_move_without_one_configuration_is_refused(tmp_path, uses):
+    protocol = {**UNIT0, "uses": {**UNIT0["uses"], "FILL": uses}}
+    with raises(R.FactsMissing, contains="the row stride of FILL"):
+        unit0_checks(tmp_path, *PROGRAM, protocol=protocol)
+
+
 def test_uncovered_outputs_are_found(facts):
     trace = recorded("matmul_0_40x17x23")
     trace.events.remove(commands(trace, facts, "MVOUT")[-1])

@@ -186,10 +186,60 @@ def program_inputs(program: Program, params: list[Param], target: str, env, seed
     return inputs_for(params, seed, index)
 
 
+#: After the call, the harness checks a digest of each input and the guard bytes around each input and output.
+GUARD = 0xA5
+DIGEST_BASE = 0x9E3779B97F4A7C15
+MEMORY = f"""typedef uint64_t __attribute__((may_alias)) merlin_word;
+static inline uint64_t merlin_mix(uint64_t digest, uint64_t word) {{
+  return digest * {DIGEST_BASE:#x}u + (word ^ word >> 29);
+}}
+static uint64_t merlin_digest(const void *data, size_t size) {{
+  const merlin_word *words = data;
+  uint64_t digest = 0, rest = 0;
+  for (size_t i = 0; i < size / 8; ++i) digest = merlin_mix(digest, words[i]);
+  for (size_t i = size / 8 * 8; i < size; ++i) rest |= (uint64_t)((const unsigned char *)data)[i] << i % 8 * 8;
+  return size % 8 ? merlin_mix(digest, rest) : digest;
+}}
+static int merlin_damaged(const unsigned char *guard, size_t size) {{
+  for (size_t i = 0; i < size; ++i) if (guard[i] != {GUARD:#x}) return 1;
+  return 0;
+}}
+"""
+
+
+def digest(value: np.ndarray) -> int:
+    """What ``merlin_digest`` returns for the bytes of ``value``: a polynomial in its mixed 64-bit words."""
+    data = value.tobytes()
+    words = np.frombuffer(data + bytes(-len(data) % 8), "<u8")
+    powers = np.full(words.size, DIGEST_BASE, np.uint64)
+    powers[:1] = 1
+    return int(((words ^ words >> np.uint64(29)) * np.multiply.accumulate(powers)[::-1]).sum(dtype=np.uint64))
+
+
+def guard_bytes(value: np.ndarray) -> int:
+    """The size of the zone on each side of a tensor: more than one row of it, in whole 64-byte lines."""
+    row = value.itemsize * (value.shape[-1] if value.ndim else 1)
+    return (row // 64 + 2) * 64
+
+
+def memory_checks(inputs, zoned) -> str:
+    """C that reports an input that changed, from ``(name, value)``, and a write around a tensor, from
+    ``(what, zones, bytes)`` with the C expressions of its two zones."""
+    report = '{{ ++bad; printf("{marker} damage: {what}\\n"); }}\n'
+    lines = [f"  if (merlin_digest({name}, {value.nbytes}) != {digest(value):#x}u) "
+             + report.format(marker=MARKER, what=f"changed its input {name}") for name, value in inputs]
+    lines += [f"  if (merlin_damaged({zone}, {size})) "
+              + report.format(marker=MARKER, what=f"wrote outside its {what}")
+              for what, zones, size in zoned for zone in zones]
+    return "".join(lines)
+
+
 HARNESS = """/* merlin oot run: {name}. Calls forward() once, timed with rdcycle, and checks every output element. */
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
+{memory}
 {prototype};
 
 {arrays}
@@ -234,7 +284,7 @@ def _float_literal(value: float, ctype: str) -> str:
     return value.hex() + suffix
 
 
-def _array(ctype: str, name: str, values: np.ndarray, *, const: bool = True) -> str:
+def _literals(ctype: str, values: np.ndarray) -> tuple[int, str]:
     values = np.asarray(values)
     if values.dtype.kind == "V":  # a storage-only float (bf16, f8E4M3FN): the C ABI carries its raw words
         values = values.view(f"<u{values.dtype.itemsize}")
@@ -242,9 +292,28 @@ def _array(ctype: str, name: str, values: np.ndarray, *, const: bool = True) -> 
         numbers = [_float_literal(float(v), ctype) for v in values.ravel()]
     else:
         numbers = [str(int(v)) for v in values.ravel()]
-    rows = ",\n  ".join(", ".join(numbers[i : i + 24]) for i in range(0, len(numbers), 24))
+    return len(numbers), ",\n  ".join(", ".join(numbers[i : i + 24]) for i in range(0, len(numbers), 24))
+
+
+def _array(ctype: str, name: str, values: np.ndarray, *, const: bool = True) -> str:
+    size, rows = _literals(ctype, values)
     qualifier = "static const " if const else ""
-    return f"{qualifier}{ctype} {name}[{len(numbers)}] __attribute__((aligned(64))) = {{\n  {rows}\n}};\n"
+    return f"{qualifier}{ctype} {name}[{size}] __attribute__((aligned(64))) = {{\n  {rows}\n}};\n"
+
+
+def _guarded(ctype: str, name: str, size: int, fill: str, zone: int, *, const: str = "") -> str:
+    """An array ``name`` between two guard zones, ``<name>_held.before`` and ``<name>_held.after``."""
+    guard = f"{{[0 ... {zone - 1}] = {GUARD:#x}}}"
+    return (
+        f"static {const}struct {{ unsigned char before[{zone}]; {ctype} values[{size}] __attribute__((aligned(64))); "
+        f"unsigned char after[{zone}]; }} {name}_held __attribute__((aligned(64))) = {{{guard}, {{{fill}}}, {guard}}};\n"
+        f"{const}{ctype} *const {name} = {name}_held.values;\n")
+
+
+def _stored(param: Param, values: np.ndarray) -> np.ndarray:
+    """The bytes that :func:`_array`'s literals give an input. Every NaN is written as the same one."""
+    values = np.asarray(values, reference.storage_dtype(param.element))
+    return np.where(np.isnan(values), values.dtype.type(np.nan), values) if values.dtype.kind == "f" else values
 
 
 def harness(name: str, params: list[Param], inputs: list[np.ndarray], expected: list[np.ndarray], *,
@@ -259,21 +328,28 @@ def harness(name: str, params: list[Param], inputs: list[np.ndarray], expected: 
     from merlin.oot.grading.phase import float_check
     from merlin.verification.numerical import FloatPolicy
 
-    arrays = [_array(p.ctype, p.name, x) for p, x in zip([p for p in params if not p.output], inputs, strict=True)]
-    checks = []
+    arrays, checks, zoned = [], [], []
+
+    def guarded(kind, param, value, fill, const=""):
+        zone = guard_bytes(value)
+        arrays.append(_guarded(param.ctype, param.name, param.size, fill, zone, const=const))
+        zoned.append((f"{kind} {param.name}", (f"{param.name}_held.before", f"{param.name}_held.after"), zone))
+
+    for p, x in zip([p for p in params if not p.output], inputs, strict=True):
+        guarded("input", p, np.asarray(x), _literals(p.ctype, x)[1], "const ")
     for p, want in zip([p for p in params if p.output], expected, strict=True):
         arrays.append(_array(p.ctype, f"{p.name}_expected", want))
         # A sentinel, not zeros, so a forward() that writes nothing cannot pass on an all-zero result.
-        fill = f"{{[0 ... {p.size - 1}] = ({p.ctype}){UNWRITTEN:#x}}}"
-        arrays.append(f"{p.ctype} {p.name}[{p.size}] __attribute__((aligned(64))) = {fill};\n")
+        guarded("result", p, want, f"[0 ... {p.size - 1}] = ({p.ctype}){UNWRITTEN:#x}")
         if p.element in FLOATS and not exact_float:
             check = float_check(p.name, np.asarray(want, reference.storage_dtype(p.element)), FloatPolicy())
             checks.append(FLOAT_CHECK.format(check=check, name=p.name, marker=MARKER))
         else:
             checks.append(CHECK.format(size=p.size, name=p.name, marker=MARKER))
+    held = [(p.name, _stored(p, x)) for p, x in zip([p for p in params if not p.output], inputs, strict=True)]
     return HARNESS.format(
         name=name, prototype=prototype(params), arrays="\n".join(arrays), call=", ".join(p.name for p in params),
-        checks="".join(checks), marker=MARKER,
+        checks="".join(checks) + memory_checks(held, zoned), marker=MARKER, memory=MEMORY,
     )  # fmt: skip
 
 
@@ -306,7 +382,8 @@ class RunReport:
         return self.build_error is None and bool(self.results) and all(r.passed for r in self.results)
 
     def to_dict(self) -> dict:
-        return {**asdict(self), "passed": self.passed}
+        return {**asdict(self), "passed": self.passed,
+                **tally([{"name": r.program, "passed": r.passed} for r in self.results])}  # fmt: skip
 
 
 def run(
@@ -400,15 +477,17 @@ def run(
     return prune(report, out, keep=keep)
 
 
-#: How an engine run that read no result reads (merlin.oot.engines.base.read_result, Engine.run_one).
-NO_RESULT = ("with no result (a trap, hang or crash)", "timed out after")
+def gave_no_result(outcome: Outcome) -> bool:
+    """Whether the engine crashed on the program or the clock stopped it: another engine may still judge it."""
+    crashed = not outcome.passed and outcome.cycles is None and "with no result (a trap, hang or crash)" in outcome.detail
+    return outcome.passed is None or crashed
 
 
 def escalate(repo: Path, report: RunReport, *, fidelity: str, count: int, families: tuple[str, ...] | None = None,
              max_dim: int = 96, sandbox: bool = False, timeout_s: float = 300.0, isa: str | None = None,
              tools: Tools | None = None, unpinned: bool = False, sims: Path | None = None, design: Path | None = None,
              jobs: int | None = None, priority: int | None = None, deny: tuple[Path, ...] = ()) -> RunReport:  # fmt: skip
-    """Run again on ``fidelity`` each program ``report``'s engine read no result for (a trap, crash or hang).
+    """Run again on ``fidelity`` each program ``report``'s engine read no result for (a trap, a crash or the time limit).
 
     For an engine that may reject code the hardware runs (chipyard's Gemmini Spike model crashed on
     the RTL-legal no-op address ``0xE0007FFF``; the vendored one does not, and escalation stays as the
@@ -417,8 +496,7 @@ def escalate(repo: Path, report: RunReport, *, fidelity: str, count: int, famili
     but is left out of the geomean and the speedup (``metrics.untimed``); its profile says ``escalated``.
     The programs are drawn again as ``report`` drew them (same count, seed, families and bound).
     """
-    crashed = [i for i, r in enumerate(report.results)
-               if not r.passed and r.cycles is None and any(m in r.detail for m in NO_RESULT)]  # fmt: skip
+    crashed = [i for i, r in enumerate(report.results) if gave_no_result(r)]
     if not crashed:
         return report
     manifest, plan = load(repo), resolve(repo)
@@ -778,6 +856,20 @@ def geomean(values) -> float | None:
     return round(math.exp(sum(math.log(v) for v in values) / len(values)), 3) if values else None
 
 
+def tally(checks: list[dict]) -> dict:
+    """How many programs passed, failed and were not measured (``passed`` None), and the names of the last."""
+    states = [c["passed"] for c in checks]
+    return {"counts": {"passed": states.count(True), "failed": states.count(False), "not_measured": states.count(None)},
+            "not_measured": [c["name"] for c in checks if c["passed"] is None]}
+
+
+def unmeasured(checks: list[dict]) -> str:
+    """What a summary adds when a check was not measured, so nobody reads it as a wrong program; else nothing."""
+    found = tally(checks)
+    names = ", ".join(found["not_measured"])
+    return f"; {found['counts']['failed']} failed, {found['counts']['not_measured']} not measured ({names})" if names else ""
+
+
 def verdict(report: RunReport, baseline: RunReport | None = None, *, gate: bool = True,
             require_full_timing: bool = False, require_candidate_timing: bool = False) -> dict:
     """A grading verdict: one check per program, cycles (and speedups over ``baseline``) and the ELFs.
@@ -789,6 +881,9 @@ def verdict(report: RunReport, baseline: RunReport | None = None, *, gate: bool 
     A correct program the engine could not time (an estimate may be missing) is neither a failure nor
     free: it passes, it is left out of the geomeans and the speedup (taken over the programs both
     versions were timed on), and it is named in ``metrics.untimed`` (``untimed_count``) and the summary.
+
+    A program the clock stopped is neither correct nor wrong: its check's ``passed`` is None, ``counts`` and
+    ``not_measured`` keep it apart from the failures, and the verdict does not pass.
 
     Candidate timing can be required independently to let a compiler recover cases the baseline
     could not time. The speedup still uses only cases with a genuine estimate on both sides.
@@ -810,7 +905,7 @@ def verdict(report: RunReport, baseline: RunReport | None = None, *, gate: bool 
             if gate:
                 passed = passed and b is not None and b.passed
             if b is not None and not b.passed:  # a failing check is shown at every level: no cycles in it
-                detail = f"{'correct' if r.passed and gate else detail}; baseline failed: {b.detail}"
+                detail = f"{'correct' if r.passed and gate else detail}; baseline {'' if b.passed is None else 'failed: '}{b.detail}"
             if r.passed and b is not None and b.passed and r.cycles and b.cycles:  # an estimate may be missing
                 speedups[r.program] = round(b.cycles / r.cycles, 4)
                 detail += f", baseline {b.cycles} cycles, speedup {speedups[r.program]}x"
@@ -818,6 +913,7 @@ def verdict(report: RunReport, baseline: RunReport | None = None, *, gate: bool 
         b = others.get(r.program)
         if r.passed and (not r.cycles or (b is not None and b.passed and not b.cycles)):
             untimed.append(r.program)
+    found = tally(checks)
     for name, failed in (("build", report.build_error), ("baseline build", gate and baseline and baseline.build_error)):
         if failed:
             checks.insert(0, {"name": name, "passed": False, "detail": failed})
@@ -853,16 +949,16 @@ def verdict(report: RunReport, baseline: RunReport | None = None, *, gate: bool 
     artifacts = [{"path": r.elf, "sha256": r.sha256, "run": f"fpga-run-elf {r.elf} {r.program}"}
                  | ({"pruned": True} if r.pruned else {}) for r in report.results if r.elf]  # fmt: skip
     passed = bool(checks) and all(c["passed"] for c in checks)
-    correct = sum(c["passed"] for c in checks)
+    correct = sum(bool(c["passed"]) for c in checks)
     # The summary says only what is correct: the agent's brief shows it at every feedback level, while
     # cycles and speedups (in metrics) reach the agent only at the performance level.
-    summary = f"{correct}/{len(checks)} programs correct on {report.engine} (seed {report.seed})"
+    summary = f"{correct}/{len(checks)} programs correct on {report.engine} (seed {report.seed}){unmeasured(checks)}"
     if untimed:
         summary += f"; {len(untimed)} correct with no cycle estimate (not timed, not scored)"
     if report.engine_build is not None and not engine_build["pinned"]:
         summary += f"; engine build {engine_build['state']}, not pinned"
     return {"passed": passed, "summary": summary, "checks": checks, "metrics": metrics, "artifacts": artifacts,
-            "seed": report.seed, "engine": report.engine, "programs": report.programs}  # fmt: skip
+            **found, "seed": report.seed, "engine": report.engine, "programs": report.programs}  # fmt: skip
 
 
 __all__ = [

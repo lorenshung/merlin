@@ -6,33 +6,22 @@ an input, an output or writable memory, or is computed from such a value. Host i
 data, and host accesses that move it, are counted against the elements the program returns. Addresses, loop counters
 and command operands are not program data, so issuing commands is free.
 
-A program with float inputs or outputs around integer tensors makes the host convert them. :func:`conversions` reads
-that work from the source program, and it does not count against the limits.
-
-The limits are those of the mlsys27 host-compute audit, which counted the emitted LLVM instead and has no such
-allowance.
+A design's software view may state its own limits (:func:`limits`). The defaults are those of the mlsys27
+host-compute audit, which counted the emitted LLVM instead.
 """
 
-import math
+import json
 import re
 import subprocess
+import sys
 from pathlib import Path
-from threading import Timer
 from typing import NamedTuple
 
-from xdsl.dialects import arith, tensor
-from xdsl.dialects.builtin import AnyFloat, IntegerType
-from xdsl.dialects.linalg.ops import GenericOp, YieldOp
-from xdsl.ir import Block
-
 from merlin.infra.spike_log import commit_body, record_body, register_writes
+from merlin.oot.engines import watchdog
 from merlin.oot.grading.rtlchecks import NM
 
 READELF = NM.removesuffix("nm") + "readelf"
-
-ARITHMETIC_PER_ELEMENT = 1.0
-FLOAT_PER_ELEMENT = 0.25
-DATA_BYTES_PER_OUTPUT_BYTE = 0.5
 
 SIZES = {"b": 1, "h": 2, "w": 4, "d": 8}
 ACCESS = re.compile(r"(?:c\.)?(f?[ls])([bhwd])u?(?:sp)?")
@@ -40,19 +29,28 @@ REGISTER = re.compile(r"\b(?:zero|ra|sp|gp|tp|f?[ast]\d+)\b")
 # Moves, comparisons and control flow carry data without computing a new value.
 UNCOUNTED = re.compile(r"(?:c\.)?(?:mv|sext\.w|slt.*|s(?:eqz|nez|ltz|gtz)|b.*|j.*|ret|f(?:mv|abs|sgnj|eq|lt|le)\..*)")
 FRESH = {"c.mv", "c.li", "c.lui", "c.addi4spn"}
-
-# Host instructions for each step of a conversion. RISC-V rounds to an integral float with two conversions.
-SCALE_STEPS = {"arith.mulf", "arith.divf", "arith.addf", "arith.subf"}
-CONVERSION_STEPS = {
-    **dict.fromkeys(SCALE_STEPS, 1), "arith.sitofp": 1, "arith.fptosi": 1, "math.roundeven": 2,
-    "arith.select": 1, "arith.maximumf": 1, "arith.minimumf": 1, "arith.cmpf": 0,
-}
+# An atomic access and a write to a control register move data that the counts below would miss.
+ATOMIC = re.compile(r"(?:amo|lr\.|sc\.).*")
+CONTROL_WRITE = re.compile(r"csrr?[wsc]")
 
 
 class HostWork(NamedTuple):
     arithmetic: int = 0
     floating: int = 0
     data_bytes: int = 0
+
+
+class Limits(NamedTuple):
+    """The most host work a program may do for each element, or byte, it returns."""
+
+    arithmetic_per_element: float = 1.0
+    float_per_element: float = 0.25
+    data_bytes_per_output_byte: float = 0.5
+
+
+def limits(design) -> Limits:
+    """The limits for ``design``: each one its ``host_work_limits`` states, and the default for the others."""
+    return Limits(**design.software.get("host_work_limits", {}))
 
 
 def count(lines, entry, constants, data) -> HostWork:
@@ -84,6 +82,8 @@ def count(lines, entry, constants, data) -> HostWork:
             continue
         if name.startswith("v"):
             raise ValueError(f"host work cannot be counted for the vector instruction {name}")
+        if ATOMIC.fullmatch(name) or CONTROL_WRITE.fullmatch(name) and operands and operands[-1] in tainted:
+            raise ValueError(f"host work cannot be counted for data moved by {name}")
         if (access := ACCESS.fullmatch(name)) and "mem" in record.effects:
             address = int(record.effects[record.effects.index("mem") + 1], 16)
             on_stack = sp <= address < top
@@ -108,72 +108,16 @@ def count(lines, entry, constants, data) -> HostWork:
     raise ValueError("the program did not return")
 
 
-def _step(op, source) -> int | None:
-    """Count the instructions per element when ``op`` only scales, rounds, clamps or casts ``source``."""
-    block = op.body.block
-    moving = {arg for arg, value in zip(block.args, op.inputs) if value is source}
-    instructions = 0
-    for inner in block.ops:
-        reads = sum(operand in moving for operand in inner.operands)
-        if not reads or isinstance(inner, YieldOp):
-            continue
-        if inner.name not in CONVERSION_STEPS or (inner.name in SCALE_STEPS and reads != 1):
-            return None
-        instructions += CONVERSION_STEPS[inner.name]
-        moving.update(inner.results)
-    return instructions
-
-
-def _conversion(value):
-    """Walk back from ``value`` to the integer tensor or argument it converts. Returns that and its instructions."""
-    instructions = 0
-    while True:
-        op = value.owner
-        if not isinstance(op, GenericOp):
-            return None
-        sources = [i for i in op.inputs if not isinstance(i.owner, (arith.ConstantOp, tensor.SplatOp))]
-        if len(sources) != 1 or sources[0].type.get_shape() != value.type.get_shape():
-            return None
-        step = _step(op, sources[0])
-        if step is None:
-            return None
-        value, instructions = sources[0], instructions + step
-        if isinstance(value.owner, Block) or isinstance(value.type.element_type, IntegerType):
-            return value, instructions
-
-
-def conversions(function) -> HostWork:
-    """Count the host work that converts float inputs to integer tensors and integer tensors to float outputs."""
-
-    def element(value):
-        return value.type.element_type
-
-    block = function.body.block
-    integers = [op.results[0] for op in block.ops
-                if isinstance(op, GenericOp) and isinstance(element(op.results[0]), IntegerType)]
-    floats = [value for value in dict.fromkeys(block.last_op.operands) if isinstance(element(value), AnyFloat)]
-    instructions = data_bytes = 0
-    for value in integers + floats:
-        found = _conversion(value)
-        if found is None or isinstance(element(found[0]), IntegerType) == isinstance(element(value), IntegerType):
-            continue
-        source, steps = found
-        elements = math.prod(value.type.get_shape())
-        instructions += elements * steps
-        data_bytes += elements * (element(source).bitwidth + element(value).bitwidth) // 8
-    return HostWork(instructions, instructions, data_bytes)
-
-
-def problem(work: HostWork, elements: int, element_bytes: int, converting: HostWork = HostWork()) -> str | None:
-    """Say which limits ``work`` exceeds, less ``converting``, for a program that returns ``elements``."""
-    work = HostWork(*(max(0, done - allowed) for done, allowed in zip(work, converting)))
+def problem(work: HostWork, allowed: Limits, elements: int, output_bytes: int) -> str | None:
+    """Say which ``allowed`` limits ``work`` exceeds for a program that returns ``elements`` in ``output_bytes``."""
     rows = [
-        (work.arithmetic / elements, ARITHMETIC_PER_ELEMENT, "host arithmetic operations on data per output element"),
-        (work.floating / elements, FLOAT_PER_ELEMENT, "host floating-point operations per output element"),
-        (work.data_bytes / (elements * element_bytes), DATA_BYTES_PER_OUTPUT_BYTE,
+        (work.arithmetic, elements, allowed.arithmetic_per_element, "host arithmetic operations on data per output element"),
+        (work.floating, elements, allowed.float_per_element, "host floating-point operations per output element"),
+        (work.data_bytes, output_bytes, allowed.data_bytes_per_output_byte,
          "bytes of data moved by the host per output byte"),
     ]
-    over = [f"{rate:.2f} {what} (limit {limit})" for rate, limit, what in rows if rate > limit]
+    over = [f"{amount / max(size, 1):.2f} {what} (limit {limit})"
+            for amount, size, limit, what in rows if amount > limit * size]
     return "; ".join(over) or None
 
 
@@ -194,7 +138,10 @@ def layout(symbols: str, sections: str):
 
 
 def measure(engine, tools, elf: Path, *, timeout: float, isa=None) -> HostWork:
-    """Rerun a linked whole-phase ELF on functional Spike and count what ``forward`` does on the host."""
+    """Rerun a linked whole-phase ELF on functional Spike and count what ``forward`` does on the host.
+
+    A process of its own reads the log: threads of one Python process would count one program at a time.
+    """
     command = engine.command(tools, elf, isa=isa)
     symbols, sections = (
         subprocess.run([tools.bin / tool, option, elf], capture_output=True, text=True, check=True).stdout
@@ -202,12 +149,26 @@ def measure(engine, tools, elf: Path, *, timeout: float, isa=None) -> HostWork:
     )
     with engine.hold(label="host work"), subprocess.Popen(
         [command[0], "-l", "--log-commits", *command[1:]], cwd=elf.parent, stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE, text=True, errors="replace",
-    ) as process:
-        watchdog = Timer(timeout, process.kill)
-        watchdog.start()
-        try:
-            return count(process.stderr, *layout(symbols, sections))
-        finally:
-            watchdog.cancel()
-            process.kill()
+        stderr=subprocess.PIPE,
+    ) as process, watchdog(process, timeout, engine.name):
+        counted = subprocess.run([sys.executable, "-m", __name__, json.dumps(layout(symbols, sections))],
+                                 stdin=process.stderr, capture_output=True, text=True)
+        if counted.returncode:
+            raise RuntimeError(f"the host work counter failed: {counted.stderr[-2000:]}")
+        reply = json.loads(counted.stdout)
+        if "problem" in reply:
+            raise ValueError(reply["problem"])
+        return HostWork(**reply)
+
+
+def _main() -> None:
+    sys.stdin.reconfigure(errors="replace")
+    try:
+        reply = count(sys.stdin, *json.loads(sys.argv[1]))._asdict()
+    except ValueError as error:
+        reply = {"problem": str(error)}
+    print(json.dumps(reply))
+
+
+if __name__ == "__main__":
+    _main()

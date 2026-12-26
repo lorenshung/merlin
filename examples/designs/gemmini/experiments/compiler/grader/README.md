@@ -7,7 +7,7 @@
 | Compiler structure | Check the manifest, generated dialects and target passes. Probe unseen products and connected programs through the declared chain. |
 | Numerical correctness | Execute sampled programs, the fixed PyTorch panel and the public int8 phase against independent expected outputs on Spike. |
 | Device execution | Skip accelerator commands on Spike and check whether results still agree. Check command traces for the final fence and output coverage. |
-| Host work | Replay each derived operator program on Spike and count host arithmetic and data traffic on program data. Allow the conversions between float inputs or outputs and integer tensors. Fail a program above the limits in [host_work.py](../../../../../../src/merlin/oot/grading/host_work.py). |
+| Host work | Replay each derived operator program on Spike and count host arithmetic and data traffic on program data. Fail a program above the limits in [host_work.py](../../../../../../src/merlin/oot/grading/host_work.py). |
 | Translation proof | Compile a spec-derived raw DIM16 tile with the candidate. Check its tile, ISA, LLVM and RV64 object, then replay its command schedule in Lean. This check provides advisory feedback. |
 | Performance | Compare the fixed dense panel on Annotated Spike. Report untimed cases and require coverage of the cases the baseline timed for a speedup score. |
 | Model execution | Compile, link and execute complete development phases. Measure captured contraction sites, independent sections and stitched sections. |
@@ -17,7 +17,7 @@ The grader reads `MERLIN_BUNDLE_RESNET50` for the development capture, `MERLIN_Q
 
 Set `MERLIN_OPERATOR_PROGRAMS` to the `programs` directory written by `merlin design support SPEC --out DIR`. It holds the PyTorch calls the search matched, imported as a user's program is, and the programs emitted from each region row. The `operators` tier compiles and runs all of them.
 
-[run-functional.json](../run-functional.json) checks correctness and Gemmini placement only. It needs `MERLIN_OPERATOR_PROGRAMS`, Spike and Verilator, and no model capture or timing panel. It also puts the derived programs in the author's starting repository, so the `operators` tier is feedback and not held-out evidence. `MERLIN_GEMMINI_FACTS` must be set because its path is hidden from the author. It may be an empty directory.
+[run-functional.json](../run-functional.json) checks correctness and Gemmini placement only. It needs `MERLIN_OPERATOR_PROGRAMS`, `MERLIN_FRESH_OPERATOR_PROGRAMS`, Spike and Verilator, and no model capture or timing panel. It also puts the derived programs in the author's starting repository, so the `operators` tier is feedback and not held-out evidence. Set `MERLIN_FRESH_OPERATOR_PROGRAMS` to the `programs` directory of a fresh draw, written by `merlin design support SPEC --seed N --out DIR` with a seed the author never saw. The author cannot read it, and the final `operators-fresh` tier grades it. The `operators-rtl` tiers run a sample of the smaller programs on Verilator, where the order of commands matters. [run-claude-functional.json](../run-claude-functional.json) is the same run with Claude Code as the author. `MERLIN_GEMMINI_FACTS` must be set because its path is hidden from the author. It may be an empty directory.
 
 The simulator pins in `sims/` name one build of each binary. On a host with its own build, run `merlin oot sims --repin NAME` after you review that build, and keep the result out of shared commits.
 

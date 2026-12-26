@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import random
 from dataclasses import replace
 from pathlib import Path
 
@@ -20,10 +21,12 @@ import numpy as np
 from merlin.api import load_bundle, prepare
 from merlin.common import cache
 from merlin.compiler.frontend import ir
+from merlin.contracts import load_design
+from merlin.oot.engines import NotMeasured
 from merlin.oot.grading import forbidden, host_work, measurement, versions
 from merlin.oot.grading.input import design_path
 from merlin.oot.grading import run as execution
-from merlin.oot.grading.probe import Program, _jail
+from merlin.oot.grading.probe import Program, _jail, eval_seed
 from merlin.oot.repository.composition import resolve
 from merlin.verification import reference
 from merlin.verification.numerical import FloatPolicy, load_program
@@ -41,13 +44,15 @@ def harness(dest, params, inputs, goldens, policy: FloatPolicy = FloatPolicy(), 
     ``capture.bin`` holds the inputs and the expected outputs once; the ELF reads them with
     ``.incbin``. The outputs themselves are zero-initialized arrays (no bytes in the ELF) that
     ``merlin_prepare()`` sets to the complement of their expected bytes before the clock starts, so
-    every output byte starts different from its golden, including zero and NaN results.
+    every output byte starts different from its golden, including zero and NaN results. Guard zones
+    surround each tensor, and the inputs must be unchanged after the call.
     """
     if not goldens:
         raise ValueError("whole-phase grading needs at least one stored result")
     if _CLOCK not in execution.HARNESS:
         raise RuntimeError("merlin oot run's harness changed: whole-phase grading cannot place merlin_prepare()")
     asm, declarations, checks, call, prepare_lines = [], [], [], [], []
+    held, guarded = [], []
     payload = dest / "capture.bin"
     with payload.open("wb") as stream:
 
@@ -74,14 +79,18 @@ def harness(dest, params, inputs, goldens, policy: FloatPolicy = FloatPolicy(), 
                 )
             name = f"merlin_arg{i}"
             call.append(name)
+            zone, before, after = execution.guard_bytes(value), f"{name}_before", f"{name}_after"
+            guarded.append((f"{'result' if param.output else 'input'} {name}", (before, after), zone))
             if param.output:
                 embed(name + "_expected", value)
-                declarations.append(
-                    f"static unsigned char {name}[{max(value.nbytes, 1)}] __attribute__((aligned(64)));"
-                )
+                asm.extend([".section .bss", ".balign 64"])
+                for symbol, size in ((before, zone), (name, value.nbytes), (after, zone)):
+                    asm.extend([f".globl {symbol}", f"{symbol}:", f".zero {size}"])
+                    declarations.append(f"extern unsigned char {symbol}[];")
                 prepare_lines.append(
                     f"  for (size_t i = 0; i < {value.nbytes}; ++i) "
                     f"{name}[i] = (unsigned char)~{name}_expected[i];\n"
+                    f"  for (size_t i = 0; i < {zone}; ++i) {before}[i] = {after}[i] = {execution.GUARD:#x};\n"
                 )
                 if value.dtype in FLOAT_CTYPES and not exact_float:
                     checks.append(float_check(name, value, policy))
@@ -93,7 +102,12 @@ def harness(dest, params, inputs, goldens, policy: FloatPolicy = FloatPolicy(), 
                         f"      if ({name}[offset] != {name}_expected[offset]) {{ ++bad; break; }}\n    }}\n"
                     )
             else:
+                filled = f".fill {zone}, 1, {execution.GUARD:#x}"
+                asm.extend([".section .rodata", ".balign 64", f".globl {before}", f"{before}:", filled])
                 embed(name, value)
+                asm.extend([f".globl {after}", f"{after}:", filled])
+                declarations.extend(f"extern const unsigned char {symbol}[];" for symbol in (before, after))
+                held.append((name, value))
     declarations.append("static void merlin_prepare(void) {\n" + "".join(prepare_lines) + "}")
     sources = [dest / "harness.c", dest / "capture.S"]
     sources[1].write_text("\n".join(asm) + "\n")
@@ -117,13 +131,13 @@ def harness(dest, params, inputs, goldens, policy: FloatPolicy = FloatPolicy(), 
         template = template.replace("  forward({call});\n", "  forward({call});\n" + completion, 1)
         template = template.replace(' : "=r"(value));', ' : "=r"(value) :: "memory");', 1)
     sources[0].write_text(
-        "#include <stddef.h>\n"
-        + template.format(
+        template.format(
             name="whole phase",
+            memory=execution.MEMORY,
             prototype=prototype,
             arrays="\n".join(declarations),
             call=", ".join(call),
-            checks="".join(checks),
+            checks="".join(checks) + execution.memory_checks(held, guarded),
             marker=execution.MARKER,
         )
     )
@@ -189,9 +203,10 @@ ORACLE = ("stored outputs per captured phase: integers byte for byte, floats und
           f"merlin.verification's float policy {FloatPolicy()}")  # fmt: skip
 
 
-def _default_out(bundle: Path, engine, fidelity) -> Path:
+def _default_out(bundle: Path, engine, fidelity, seed=None) -> Path:
     digest = hashlib.sha256((load_bundle(bundle).path / "bundle.json").read_bytes()).hexdigest()
-    return execution.default_out(f"phase-{engine or fidelity or 'cycle-accurate'}", int(digest[:8], 16))
+    return execution.default_out(f"phase-{engine or fidelity or 'cycle-accurate'}",
+                                 int(digest[:8], 16) if seed is None else seed)
 
 
 def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fidelity=None, sandbox=False, out=None,
@@ -199,7 +214,8 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
                   jobs: int | None = None, priority: int | None = None, baseline=None,
                   compile_only: bool = False, placement_evidence: bool = False, paired: bool = False,
                   baseline_receipt=None, qualify_baseline=False, runtime_evidence=False,
-                  limit_host_work=False) -> dict:  # fmt: skip
+                  limit_host_work=False, exact_float=False, count: int | None = None, seed: int | None = None,
+                  max_work: int | None = None) -> dict:  # fmt: skip
     """Compile every prepared phase of ``bundle`` whole, run it on its stored inputs and compare each result.
 
     Phases are worked on at once (:func:`grade`): up to ``jobs``, else up to the engine's
@@ -209,11 +225,14 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
     fails never fails the candidate. Phases go to ``<out>/phase-<i>``, or ``<out>/candidate/phase-<i>``
     and ``<out>/baseline/phase-<i>`` with a baseline; ``out`` must be empty or new. ``compile_only``
     compiles and links every phase (forbidden instructions included) and executes none (:class:`CompileOnly`).
+    ``count`` grades that many phases, drawn with ``seed`` (default: :func:`~merlin.oot.grading.probe.eval_seed`)
+    from those that take at most ``max_work`` multiply-accumulates and tensor elements.
     """
+    seed = None if count is None else eval_seed(seed)
     if paired and baseline is None:
         raise ValueError("paired measurement requires a baseline")
     fixed = baseline_receipt is not None or qualify_baseline
-    if fixed and (baseline is not None or paired or compile_only or unpinned or program is not None
+    if fixed and (baseline is not None or paired or compile_only or unpinned or program is not None or count is not None
                   or baseline_receipt is not None and qualify_baseline):
         raise ValueError("qualified phase timing measures a complete bundle on pinned Annotated Spike")
     fallback = "cycle-approx" if (paired or fixed) and fidelity is None and engine is None else fidelity
@@ -223,7 +242,7 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
         if baseline_receipt:
             baseline_receipt = Path(baseline_receipt).resolve(strict=True)
             check_qualified_baseline(bundle, baseline_receipt, design=design)
-    out = Path(out or _default_out(Path(bundle), engine, fallback)).resolve()
+    out = Path(out or _default_out(Path(bundle), engine, fallback, seed)).resolve()
     specs = [str(repo)] if baseline is None else [str(baseline), str(repo)]
     if paired:
         specs = [f"baseline={baseline}", f"candidate={repo}"]
@@ -232,8 +251,8 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
                     timeout_s=timeout_s, isa=isa, tools=tools, unpinned=unpinned, sims=sims, design=design, keep=keep,
                     jobs=jobs, priority=priority, places=places, compile_only=compile_only,
                     placement_evidence=placement_evidence, runtime_evidence=runtime_evidence, paired=paired, warm=fixed,
-                    limit_host_work=limit_host_work,
-                    private_inputs=(Path(baseline_receipt).resolve(),) if baseline_receipt else ())  # fmt: skip
+                    limit_host_work=limit_host_work, exact_float=exact_float, count=count, seed=seed,
+                    max_work=max_work, private_inputs=(Path(baseline_receipt).resolve(),) if baseline_receipt else ())  # fmt: skip
     if fixed:
         from merlin.oot.grading import panel
 
@@ -277,7 +296,8 @@ def grade(specs: list[str], bundle: Path, *, program=None, engine=None, fidelity
           jobs: int | None = None, priority: int | None = None, baseline: int = 0,
           places: list[Path] | None = None, compile_only: bool = False,
           placement_evidence: bool = False, paired: bool = False, warm=False,
-          runtime_evidence: bool = False, limit_host_work: bool = False,
+          runtime_evidence: bool = False, limit_host_work: bool = False, exact_float: bool = False,
+          count: int | None = None, seed: int | None = None, max_work: int | None = None,
           private_inputs=()) -> versions.Grading:  # fmt: skip
     """Grade every version ``specs`` names (``[LABEL=]PATH[@REV]``) on the whole phases of ``bundle``, in one pool.
 
@@ -291,14 +311,16 @@ def grade(specs: list[str], bundle: Path, *, program=None, engine=None, fidelity
     """
     if engine is None and fidelity is None:
         fidelity = "cycle-approx" if paired else "cycle-accurate"
-    out = Path(out or _default_out(Path(bundle), engine, fidelity)).resolve()
+    seed = None if count is None else eval_seed(seed)
+    out = Path(out or _default_out(Path(bundle), engine, fidelity, seed)).resolve()
     if not paired and out.is_dir() and any(out.iterdir()):
         raise FileExistsError(f"whole-phase output must be empty: {out}")
     options = dict(program=program, engine=engine, fidelity=fidelity, sandbox=sandbox, timeout_s=timeout_s, isa=isa,
                    tools=tools, unpinned=unpinned, sims=sims, design=design, keep=keep, jobs=jobs, priority=priority,
                    places=places, compile_only=compile_only, placement_evidence=placement_evidence,
                    runtime_evidence=runtime_evidence, limit_host_work=limit_host_work,
-                   paired=paired, warm=warm, private_inputs=private_inputs)  # fmt: skip
+                   exact_float=exact_float, count=count, seed=seed, max_work=max_work, paired=paired, warm=warm,
+                   private_inputs=private_inputs)  # fmt: skip
 
     def run_grading():
         return versions.together(specs, out, lambda found, out: _grade(found, Path(bundle), out, **options),
@@ -354,8 +376,8 @@ class CompileOnly:
 
 def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fidelity, sandbox, timeout_s, isa, tools,
            unpinned, sims, design, keep, jobs, priority, places, compile_only=False,
-           placement_evidence=False, runtime_evidence=False, limit_host_work=False, paired=False, warm=False,
-           private_inputs=()) -> versions.Grading:  # fmt: skip
+           placement_evidence=False, runtime_evidence=False, limit_host_work=False, exact_float=False,
+           count=None, seed=None, max_work=None, paired=False, warm=False, private_inputs=()) -> versions.Grading:  # fmt: skip
     manifests, choice = versions.engine_for(found_versions, fidelity=fidelity, engine=engine, tools=tools,
                                             unpinned=unpinned, sims=sims, design=design)  # fmt: skip
     runner = CompileOnly(choice.engine) if compile_only else choice.engine
@@ -372,15 +394,21 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
         check_runtime_evidence(choice, compile_only=compile_only)
     if limit_host_work and (compile_only or runner.driver != "spike"):
         raise ValueError("the host work limit requires execution on functional Spike")
+    limits = host_work.limits(load_design(design_path(runner.option.target, design))) if limit_host_work else None
     if places is not None and len(places) != len(found_versions):
         raise ValueError(f"{len(places)} output directories for {len(found_versions)} versions")
     admitted = load_bundle(bundle)
     phases = [p for p in prepare(admitted) if program is None or p.name == program]
     if not phases:
         raise ValueError(f"no captured phase matching {program!r}")
+    if count is not None:
+        small = [i for i, p in enumerate(phases) if not max_work or _cost(p) <= max_work]
+        if not small:
+            raise ValueError(f"no phase takes at most {max_work} multiply-accumulates and elements")
+        phases = [phases[i] for i in sorted(random.Random(seed).sample(small, min(count, len(small))))]
     digest = hashlib.sha256((admitted.path / "bundle.json").read_bytes()).hexdigest()
     cases = [Program("forward", _forward(phase), {}, "whole_phase", design=design, bundle=admitted, captured=phase,
-                     warmup=paired or warm)
+                     warmup=paired or warm, exact_float=exact_float)
              for phase in phases]
     costs = [_cost(phase) for phase in phases]
     described = []
@@ -395,7 +423,7 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
         lane_out = Path(places[n]).resolve() if places is not None else out / version.label
         if not paired:
             lane_out.mkdir(parents=True, exist_ok=True)
-        report = execution.RunReport.chosen(choice, 0, [dict(d) for d in described], str(lane_out))
+        report = execution.RunReport.chosen(choice, seed or 0, [dict(d) for d in described], str(lane_out))
         if compile_only:
             report.engine, report.fidelity, report.engine_build, report.engine_choice = runner.name, None, None, None
         lane = versions.Lane(version, manifest, resolve(version.repo), list(cases), report, lane_out, costs=costs,
@@ -403,7 +431,7 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
                              shares=list(range(len(phases))), prunes=False)  # fmt: skip
         lane.finish = _settle(lane, phases, policy, keep or paired or warm, placement_evidence=placement_evidence,
                               runtime_evidence=runtime_evidence,
-                              host_limit=(runner, tools, timeout_s, isa) if limit_host_work else None)
+                              host_limit=(limits, runner, tools, timeout_s, isa) if limit_host_work else None)
         lanes.append(lane)
 
     def materials(index: int) -> tuple[list, None, list]:  # read when the first version builds the phase
@@ -412,7 +440,7 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
 
     def decorate(index: int, result: dict) -> dict:
         if compile_only:  # no cycles to report: say what was checked
-            ok = sum(c["passed"] for c in result["checks"])
+            ok = sum(bool(c["passed"]) for c in result["checks"])
             timed = ("cycles", "cycles_by_program", "untimed", "untimed_count", "engine_build")
             result = result | {"summary": f"{ok}/{len(result['checks'])} phases compile and link (not executed)",
                                "metrics": {k: v for k, v in result["metrics"].items() if k not in timed}
@@ -530,14 +558,16 @@ def require_device_work(outcome) -> None:
         outcome.detail = "the measured invocation did not establish Gemmini compute"
 
 
-def _limit_host_work(outcome, phase, engine, tools, timeout, isa) -> None:
-    function = ir.entry_function(phase.module)
-    results = function.function_type.outputs.data
-    elements = sum(math.prod(kind.get_shape()) for kind in results)
-    width = max(np.dtype(reference.storage_dtype(str(kind.element_type))).itemsize for kind in results)
+def _limit_host_work(outcome, phase, limits, engine, tools, timeout, isa) -> None:
+    results = ir.entry_function(phase.module).function_type.outputs.data
+    sizes = [math.prod(kind.get_shape()) for kind in results]
+    widths = [np.dtype(reference.storage_dtype(str(kind.element_type))).itemsize for kind in results]
     try:
         problem = host_work.problem(host_work.measure(engine, tools, Path(outcome.elf), timeout=timeout, isa=isa),
-                                    elements, width, host_work.conversions(function))
+                                    limits, sum(sizes), sum(map(math.prod, zip(sizes, widths, strict=True))))
+    except NotMeasured as error:
+        outcome.passed, outcome.detail = None, f"correct, but the host work was {error}"
+        return
     except ValueError as error:
         problem = str(error)
     if problem:
@@ -589,9 +619,9 @@ def _settle(lane, phases, policy, keep: bool, *, placement_evidence=False, runti
         if runtime_evidence:
             require_device_work(outcome)
         if host_limit and outcome.passed:
-            engine, tools, timeout, isa = host_limit
-            _limit_host_work(outcome, phases[index], engine, tools or execution.Tools.find(repo=lane.version.repo),
-                             timeout, isa)
+            limits, engine, tools, timeout, isa = host_limit
+            _limit_host_work(outcome, phases[index], limits, engine,
+                             tools or execution.Tools.find(repo=lane.version.repo), timeout, isa)
         if placement_evidence and outcome.passed:
             def read(path):
                 return json.loads(path.read_text()) if path.is_file() else {}

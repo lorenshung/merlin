@@ -1,4 +1,4 @@
-"""Checks that need the real tools: codex's sandbox for grading, and the LLVM/MLIR toolchain for C++ repositories.
+"""Checks that need the real tools: the sandbox for grading, and the LLVM/MLIR toolchain for C++ repositories.
 
 Each test is skipped when its tool is missing, so the suite runs anywhere.
 """
@@ -15,9 +15,9 @@ from oot_fixtures import make_compiler  # noqa: E402
 
 from merlin.common.paths import mlir_dir  # noqa: E402
 from merlin.oot.grading import probe  # noqa: E402
-from merlin.oot.repository import layout, scaffold
+from merlin.oot.repository import driver, layout, scaffold
 
-needs_codex = pytest.mark.skipif(shutil.which("codex") is None, reason="codex CLI not installed")
+needs_bwrap = pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap not installed")
 MLIR_DIR = str(mlir_dir() or "")
 needs_mlir = pytest.mark.skipif(not MLIR_DIR or not shutil.which("cmake"), reason="no MLIR toolchain")
 
@@ -38,7 +38,7 @@ sys.exit(1)
 """
 
 
-@needs_codex
+@needs_bwrap
 def test_sandboxed_grading_keeps_code_under_test_away_from_hidden_files(tmp_path, monkeypatch):
     hidden = tmp_path / "hidden"
     hidden.mkdir()
@@ -54,13 +54,28 @@ def test_sandboxed_grading_keeps_code_under_test_away_from_hidden_files(tmp_path
         outside.unlink(missing_ok=True)
         sandboxed = probe.probe(repo, count=1, seed=1, sandbox=True)
         detail = sandboxed.results[0].detail
-        assert "the answers" not in detail and "PermissionError" in detail
+        assert "the answers" not in detail and "FileNotFoundError" in detail
         assert not outside.exists()
     finally:
         outside.unlink(missing_ok=True)
 
 
-@needs_codex
+@needs_bwrap
+def test_a_hidden_file_that_vanishes_does_not_fail_the_compiler(tmp_path, monkeypatch):
+    hidden = Path.home() / ".merlin-oot-sandbox-vanishes"  # in a folder that the sandbox may not write
+    hidden.write_text("the answers")
+    argv = driver.CompileSandbox.argv
+
+    def vanishing(jail, cwd):
+        found = argv(jail, cwd)
+        hidden.unlink(missing_ok=True)
+        return found
+
+    monkeypatch.setattr(driver.CompileSandbox, "argv", vanishing)
+    assert driver.run_command(("true",), tmp_path, {}, 30, driver.CompileSandbox((hidden,))) == ""
+
+
+@needs_bwrap
 def test_a_real_compiler_passes_inside_the_sandbox(tmp_path, monkeypatch):
     import tempfile
 

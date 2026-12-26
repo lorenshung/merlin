@@ -16,9 +16,10 @@ from test_oot_qualify import BUNDLE
 
 from merlin.common import cpu_pool
 from merlin.common.digest import sha256_file
-from merlin.oot import cli, engines
+from merlin.contracts import load_design, write_design
+from merlin.oot import cli, designs, engines
 from merlin.oot.engines import base
-from merlin.oot.grading import measurement, panel, paper, paper_figures, phase, qualify, versions
+from merlin.oot.grading import host_work, measurement, panel, paper, paper_figures, phase, qualify, versions
 from merlin.oot.grading.paper_libraries import _adapter
 from merlin.oot.grading import run as execution
 
@@ -251,7 +252,7 @@ SPEED = {"slow": 4, "fast": 1, "fast_copy": 1, "picky": 2, "broken": 1}
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
     """Compilers named for their speed; ``fast_copy`` links the same ELFs as ``fast``. Nothing is compiled or run."""
-    state = {"built": [], "executed": [], "running": 0, "peak": 0, "building": 0, "most_built": 0}
+    state = {"built": [], "exact": [], "executed": [], "running": 0, "peak": 0, "building": 0, "most_built": 0}
     lock = threading.Lock()
 
     class Local(engines.Engine):
@@ -279,6 +280,7 @@ def fake(tmp_path, monkeypatch):
         with lock:
             state["building"] += 1
             state["most_built"] = max(state["most_built"], state["building"])
+            state["exact"].append(program.exact_float)
             state["built"].append((repo.name, program.name, kwargs["inputs"], kwargs["goldens"]))
         time.sleep(state.get("build_sleep", 0))
         with lock:
@@ -288,6 +290,7 @@ def fake(tmp_path, monkeypatch):
         # A phase's compiler-facing name is always "forward": its stored inputs tell the phases apart.
         name = program.name if program.shape else f"phase{len(kwargs['inputs'][0])}"
         outcome.sha256 = f"{repo.name.replace('_copy', '')}:{name}"
+        outcome.elf = str(dest / "p.elf")
         return outcome, engines.Job(dest / "p.elf", dest, "gemmini", outcome)
 
     monkeypatch.setitem(base._DRIVERS, Local.driver, Local)
@@ -343,6 +346,14 @@ def test_the_cli_takes_sites_all(tmp_path, fake, capsys):
     assert json.loads(capsys.readouterr().out)["metrics"]["sites_chosen"] == 3
     with pytest.raises(SystemExit):
         cli.main(["qualify", "--sites", "none"])
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_the_cli_compares_whole_phases_exactly_on_request(tmp_path, fake, phases, exact):
+    argv = ["qualify", str(fake["repos"]["fast"]), "--bundle", str(BUNDLE), "--fidelity", "functional",
+            "--sims", str(fake["sims"]), "--verdict", *["--exact-float"] * exact]  # fmt: skip
+    assert cli.main([*argv, "--whole-phase", "--out", str(tmp_path / "o")]) == 0
+    assert fake["exact"] == [exact] * len(phases)
 
 
 # ---- a baseline -----------------------------------------------------------------------------------------
@@ -421,6 +432,24 @@ def test_phases_run_at_once_in_their_order_up_to_the_engine_concurrency(tmp_path
         phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / "o", sims=fake["sims"], tools=_tools())
 
 
+def test_a_sample_of_phases_follows_the_seed_and_fits_the_bundle(tmp_path, fake, phases, monkeypatch, capsys):
+    def sampled(out, seed, count):
+        report = phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / out, sims=fake["sims"],
+                                     tools=_tools(), count=count, seed=seed)
+        return [check["name"] for check in report["checks"]]
+
+    chosen = [sampled(f"s{seed}", seed, 1) for seed in range(8)]
+    assert sampled("again", 3, 1) == chosen[3] and {name for names in chosen for name in names} == set(phases)
+    assert sampled("all", 3, len(phases) + 5) == list(phases)
+    with raises(ValueError, contains="no phase takes at most 1 "):
+        phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / "none", sims=fake["sims"], tools=_tools(),
+                            count=1, max_work=1)
+    monkeypatch.setenv("MERLIN_EVAL_SEED", "3")
+    assert sampled("eval", None, 1) == chosen[3]
+    assert cli.main(["qualify", str(fake["repos"]["fast"]), "--bundle", str(BUNDLE), "--phases", "1", "--verdict"]) == 2
+    assert "--phases requires --whole-phase" in capsys.readouterr().err
+
+
 def test_a_whole_phase_baseline_measures_and_never_fails(tmp_path, fake, phases):
     result = phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / "o", sims=fake["sims"],
                                  tools=_tools(), baseline=fake["repos"]["slow"])  # fmt: skip
@@ -430,6 +459,47 @@ def test_a_whole_phase_baseline_measures_and_never_fails(tmp_path, fake, phases)
                                  tools=_tools(), baseline=fake["repos"]["broken"])  # fmt: skip
     assert broken["passed"] and set(broken["metrics"]["baseline_failed"]) == set(phases)
     assert broken["metrics"]["speedup"] is None
+
+
+@pytest.fixture
+def atlas(tmp_path, fake, phases, monkeypatch):
+    """Grade a compiler for Atlas on functional Spike under a design that states ``stated``."""
+    local = base._DRIVERS["model-grading-test"]
+    monkeypatch.setitem(base._DRIVERS, "spike", type("Spike", (local,), {"driver": "spike"}))
+    sims = tmp_path / "atlas-sims"
+    sims.mkdir()
+    (sims / "functional.json").write_text(json.dumps({
+        "schema": "merlin.oot.sims", "target": "atlas", "fidelity": "functional",
+        "options": [{"name": "local", "driver": "spike", "binaries": {}, "run": {}}],
+    }))
+    repo = fake["repos"]["fast"]
+    manifest = json.loads((repo / "merlin-oot.json").read_text())
+    (repo / "merlin-oot.json").write_text(json.dumps({**manifest, "target": "atlas"}))
+    spec = write_design(load_design(designs.root() / "atlas/spec"), tmp_path / "atlas/spec")
+    software = (spec / "sw.py").read_text()
+
+    def grade(out, stated=None):
+        limits = f"'host_work_limits': {stated}, " if stated else ""
+        (spec / "sw.py").write_text(software.replace("SOFTWARE = {", "SOFTWARE = {" + limits, 1))
+        return phase.qualify_phase(repo, BUNDLE, out=tmp_path / out, sims=sims, tools=_tools(), design=spec.parent,
+                                   fidelity="functional", limit_host_work=True)
+
+    return grade
+
+
+def test_a_designs_own_host_work_limits_decide_the_grade(atlas, monkeypatch):
+    monkeypatch.setattr(host_work, "measure", lambda *_, **__: host_work.HostWork(arithmetic=6))  # for two outputs
+    default = atlas("default")
+    assert not default["passed"] and "3.00 host arithmetic" in default["checks"][0]["detail"]
+    assert atlas("looser", "{'arithmetic_per_element': 4}")["passed"]
+    tighter = atlas("tighter", "{'arithmetic_per_element': 2}")
+    assert not tighter["passed"] and "(limit 2)" in tighter["checks"][0]["detail"]
+
+
+def test_malformed_host_work_limits_are_refused_before_a_program_is_built(atlas, fake):
+    with raises(ValueError, contains="host_work_limits must state"):
+        atlas("typo", "{'arithmetic': 4}")
+    assert not fake["built"]
 
 
 # ---- several versions together --------------------------------------------------------------------------

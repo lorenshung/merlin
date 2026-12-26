@@ -205,4 +205,6 @@ Recipe admission accepts whole contracts keyed by design and recipe digest, or t
 
 `probe` and `run` default to the manifest's accepted forms. An explicit `--families` can exercise prepared workload families through the candidate's shared plan. Use `--keep` to retain the upstream interface and its receipts beside the target stage IR. Use `--through tile` on `compile` to check the generated virtual tile import without physical code generation.
 
+A simulator that reaches the time limit gives no result. The verdict then marks that check `"passed": null`, counts it in `counts.not_measured` and names it in `not_measured`. It is not a failure, because the simulation may only be slow. It never passes either, because a program that loops forever looks the same. The result is not remembered, so run it again with a longer `--timeout`. A cycle limit, a trap or a crash fails, and so does a compiler that times out.
+
 A functional engine checks instruction semantics. A cycle-approximate engine estimates timing. Cycle-accurate RTL and FPGA runs use the selected platform's configuration. Compare versions with the same draws, inputs and engine. See [runtime](runtime.md), [OOT composition](oot-composition.md), and the [agent experiment guide](../src/merlin/agent/README.md).

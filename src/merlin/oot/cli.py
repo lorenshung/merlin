@@ -611,6 +611,12 @@ def _sites(value: str) -> int | None:
     return count
 
 
+def _positive(value: str) -> int:
+    if (count := int(value)) < 1:
+        raise ValueError(f"must be at least 1, not {value}")
+    return count
+
+
 def _qualify(args) -> int:
     """``merlin oot qualify``: one compiler (``--baseline`` measures its speed against another), or several
     versions graded together (``A B@REV ...``, as ``run`` grades them), on sites or whole phases."""
@@ -650,6 +656,10 @@ def _qualify(args) -> int:
             raise ValueError("--runtime-evidence requires --whole-phase or --blocks")
         if args.limit_host_work and not args.whole_phase:
             raise ValueError("--limit-host-work requires --whole-phase")
+        if args.exact_float and not args.whole_phase:
+            raise ValueError("--exact-float requires --whole-phase")
+        if args.phases is not None and not args.whole_phase:
+            raise ValueError("--phases requires --whole-phase")
         if args.whole_phase:
             if not (args.fidelity or args.engine):  # a whole phase is graded on RTL unless told otherwise; a
                 # compile-only check executes nothing, so any engine of the target will do for its link
@@ -659,6 +669,8 @@ def _qualify(args) -> int:
             options["runtime_evidence"] = args.runtime_evidence
             options["paired"] = args.paired
             options["limit_host_work"] = args.limit_host_work
+            options["exact_float"] = args.exact_float
+            options |= dict(count=args.phases, seed=args.seed, max_work=args.max_macs)
             if args.paired and not (args.fidelity or args.engine):
                 options["fidelity"] = "cycle-approx"
             if args.out:
@@ -891,7 +903,7 @@ def _register_rtl_checks(commands) -> None:
     rc.add_argument("--gate", metavar="RULE,...", help="rules whose findings fail the tier (e.g. "
                     "fence_before_return,output_store_coverage); the others stay advisory")  # fmt: skip
     rc.add_argument("--verdict", action="store_true", help="print an advisory grading verdict (JSON)")
-    rc.add_argument("--sandbox", action="store_true", help="compile under codex sandbox ($MERLIN_LOOP_DENY hidden)")
+    rc.add_argument("--sandbox", action="store_true", help="compile under bubblewrap ($MERLIN_LOOP_DENY hidden)")
     rc.set_defaults(func=_rtl_checks)
 
 
@@ -943,7 +955,7 @@ def _register_offload(commands) -> None:
     of.add_argument("--out", type=Path, help="where programs go (default: $MERLIN_LOOP_RUN_DIR/oot-run/..., "
                     "else a temp dir)")  # fmt: skip
     of.add_argument("--verdict", action="store_true", help="print a grading verdict (JSON)")
-    of.add_argument("--sandbox", action="store_true", help="compile under codex sandbox ($MERLIN_LOOP_DENY hidden)")
+    of.add_argument("--sandbox", action="store_true", help="compile under bubblewrap ($MERLIN_LOOP_DENY hidden)")
     of.set_defaults(func=_offload)
 
 
@@ -1100,7 +1112,7 @@ def register(commands) -> None:
     pr.add_argument(
         "--sandbox",
         action="store_true",
-        help="run the repository's code under codex sandbox ($MERLIN_LOOP_DENY hidden)",
+        help="run the repository's code under bubblewrap ($MERLIN_LOOP_DENY hidden)",
     )
     pr.set_defaults(func=_probe)
     ex = commands.add_parser("run", help="compile unseen programs, run them on a simulator and check every output")
@@ -1134,7 +1146,7 @@ def register(commands) -> None:
     timing.add_argument("--require-candidate-timing", action="store_true",
                         help="require candidate cycles for every case and compare speed on the timed baseline cases")
     ex.add_argument("--verdict", action="store_true", help="print a grading verdict (JSON)")
-    ex.add_argument("--sandbox", action="store_true", help="compile under codex sandbox ($MERLIN_LOOP_DENY hidden)")
+    ex.add_argument("--sandbox", action="store_true", help="compile under bubblewrap ($MERLIN_LOOP_DENY hidden)")
     ex.add_argument("--keep", action="store_true",
                     help="keep every program's ELF, objects and harness (default: passing programs keep only records)")
     ex.set_defaults(func=_run)
@@ -1262,6 +1274,10 @@ def register(commands) -> None:
                     help="with --whole-phase or --blocks: require Gemmini compute in the measured execution")
     qu.add_argument("--limit-host-work", action="store_true",
                     help="with --whole-phase on functional Spike: fail a program whose host computes on its data")
+    qu.add_argument("--exact-float", action="store_true",
+                    help="with --whole-phase: compare floating outputs byte for byte, not within the float policy")
+    qu.add_argument("--phases", type=_positive, metavar="N",
+                    help="with --whole-phase: grade N phases, drawn with --seed from those within --max-macs")
     qu.add_argument("--paired", action="store_true",
                     help="warm, measure and resume the baseline and candidate separately on Annotated Spike")
     qualified = qu.add_mutually_exclusive_group()
@@ -1276,7 +1292,7 @@ def register(commands) -> None:
     _simulator_options(qu, execution.DEFAULT_FIDELITY)
     qu.add_argument("--max-macs", type=int,
                     help=f"skip sites with more multiply-accumulates (default {SITE_MAX_MACS}; 0: no bound; "
-                    "--blocks: no limit)")  # fmt: skip
+                    "--blocks: no limit; --phases: no limit, and tensor elements count too)")  # fmt: skip
     qu.add_argument("--timeout", type=float, default=600.0, help="seconds per compile and per engine run")
     qu.add_argument("--jobs", type=int, help=JOBS_HELP + "; --whole-phase: by default no more phases in flight than "
                     "the engine's run.concurrency")  # fmt: skip
@@ -1290,7 +1306,7 @@ def register(commands) -> None:
     qu.add_argument("--baseline-from-env", action="store_true",
                     help="without --baseline, compare with $MERLIN_BASELINE (a seeded run's seed version), when set")
     qu.add_argument("--verdict", action="store_true", help="print a grading verdict (JSON)")
-    qu.add_argument("--sandbox", action="store_true", help="compile under codex sandbox ($MERLIN_LOOP_DENY hidden)")
+    qu.add_argument("--sandbox", action="store_true", help="compile under bubblewrap ($MERLIN_LOOP_DENY hidden)")
     qu.add_argument("--keep", action="store_true",
                     help="keep every site's (or phase's) ELF, objects and harness (default: a passing one keeps its "
                     "records only, and no phase keeps capture.bin once its ELF holds the bytes)")  # fmt: skip
@@ -1319,7 +1335,7 @@ def register(commands) -> None:
     comp.add_argument("input", type=Path, help="a program in the repository's input format")
     comp.add_argument("--out", type=Path, required=True)
     comp.add_argument("--timeout", type=float, default=600.0)
-    comp.add_argument("--sandbox", action="store_true", help="run the repository's code under codex sandbox")
+    comp.add_argument("--sandbox", action="store_true", help="run the repository's code under bubblewrap")
     comp.add_argument("--context", type=Path, help="context.json emitted for this program by oot lower")
     comp.add_argument("--bundle", type=Path, help="the bundle the program came from (its recipe goes into {context})")
     comp.add_argument("--through", choices=("tile",), help="stop at the verified virtual tile stage")

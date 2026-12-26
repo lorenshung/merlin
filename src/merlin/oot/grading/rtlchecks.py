@@ -29,8 +29,9 @@ here can, which is why the Gemmini compiler experiment gates it. See
 What the commands mean is the target's *protocol*, declared as data in its design,
 ``<design>/rtl-checks.json`` (``merlin.oot.rtl_checks_protocol``; found like the
 design's simulators, :mod:`merlin.oot.designs`): the decoder's command names and their
-classes, the configuration each class must follow, which operands carry local addresses
-and which commands store to host memory. A target without one is a grader error.
+classes, the configuration each class must follow, which computes need a preload, which
+operands carry local addresses and which commands store to host memory. A target without
+one is a grader error.
 
 The checks, per program:
 
@@ -68,11 +69,10 @@ import tempfile
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from threading import Event, Timer
 
 from merlin.common import cpu_pool
 from merlin.oot import designs
-from merlin.oot.engines import ToolsMissing
+from merlin.oot.engines import NotMeasured, ToolsMissing, watchdog
 from merlin.oot.grading import forbidden
 from merlin.oot.grading.input import compile_case
 from merlin.oot.grading.probe import (
@@ -196,7 +196,7 @@ class Operand:
     """A local (scratchpad/accumulator) address in one source register: address bits 31..0, cols 47..32, rows 63..48.
 
     ``blocks`` names how a transfer wider than one mesh block lays out its column blocks:
-    ``"load"`` at the block stride its load configuration sets, ``"store"`` one block of rows apart.
+    ``"load"`` at the block stride its configuration sets, ``"store"`` one block of rows apart.
     """
 
     register: str
@@ -214,8 +214,10 @@ class Protocol:
     config_types: dict[int, str]
     transfers: dict[str, tuple[Operand, ...]]  # class -> its local-address operands
     uses: dict[str, tuple[str, ...]]  # class -> configuration classes its first use must follow
+    strides: dict[str, str]  # block transfer class -> the configuration in its ``uses`` that sets its row stride
     stores: frozenset[str]  # classes that write host memory
     unmodelled_stores: frozenset[str]  # classes that write host memory through state these checks do not model
+    preloads: dict[str, str]  # compute class that takes preloaded weights -> the class that preloads them
     acc_bit: int = 31
     accumulate_bit: int = 30
     full_row_bit: int = 29
@@ -238,13 +240,20 @@ class Protocol:
             names = ("acc_bit", "accumulate_bit", "full_row_bit", "funct_port", "scratchpad_path", "accumulator_path",
                      "mesh_unit")  # fmt: skip
             optional = {k: raw[k] for k in names if k in raw}
+            transfers = {c: tuple(Operand(o["register"], o.get("blocks")) for o in ops)
+                         for c, ops in raw["transfers"].items()}  # fmt: skip
+            uses = {c: tuple(v) for c, v in raw["uses"].items()}
+            strides = {}
+            for transfer in (c for c, operands in transfers.items() if any(o.blocks for o in operands)):
+                if len(uses.get(transfer, ())) != 1:
+                    raise ValueError(f"uses must name the one configuration that sets the row stride of {transfer}")
+                strides[transfer], = uses[transfer]
             return cls(
                 target=raw["target"], opcode=int(raw["opcode"]), classes=dict(raw["classes"]),
                 config_class=raw["config_class"], config_types={int(k): v for k, v in raw["config_types"].items()},
-                transfers={c: tuple(Operand(o["register"], o.get("blocks")) for o in ops)
-                           for c, ops in raw["transfers"].items()},
-                uses={c: tuple(v) for c, v in raw["uses"].items()}, stores=frozenset(raw["stores"]),
-                unmodelled_stores=frozenset(raw.get("unmodelled_stores") or ()), **optional,
+                transfers=transfers, uses=uses, strides=strides, stores=frozenset(raw["stores"]),
+                unmodelled_stores=frozenset(raw.get("unmodelled_stores") or ()),
+                preloads=dict(raw.get("preloads") or {}), **optional,
             )  # fmt: skip
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise FactsMissing(f"RTL-check protocol {path}: {exc}") from exc
@@ -437,31 +446,15 @@ def spike(tools: Tools) -> Path:
 
 def capture(tools: Tools, elf: Path, params: list[Param], program: str, *, timeout_s: float = 300.0,
             isa: str | None = None) -> Trace:  # fmt: skip
-    """Stream Spike's commit log and retain the events in ``forward``."""
+    """Stream Spike's commit log and retain the events in ``forward``; raises NotMeasured at the time limit."""
     entry, stack_args = _trace_symbols(tools, elf, params)
     command = [str(spike(tools)), "-l", "--log-commits", *([f"--isa={isa}"] if isa else []), str(elf)]
-    timed_out = Event()
     with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                          errors="replace", env=cpu_pool.child_env()) as proc:
-        def stop():
-            if proc.poll() is None:
-                timed_out.set()
-                proc.kill()
-
-        watchdog = Timer(timeout_s, stop)
-        watchdog.start()
-        try:
-            trace = parse_log(proc.stderr, entry, params, program, stack_args=stack_args)
-            for _ in proc.stderr:
-                pass  # Spike can still log its exit path after forward returns.
-            proc.wait()
-        finally:
-            watchdog.cancel()
-            watchdog.join()
-            if proc.poll() is None:
-                proc.kill()
-    if timed_out.is_set():
-        return Trace(program, error=f"spike timed out after {timeout_s:.0f}s")
+                          errors="replace", env=cpu_pool.child_env()) as proc, watchdog(proc, timeout_s, "spike"):
+        trace = parse_log(proc.stderr, entry, params, program, stack_args=stack_args)
+        for _ in proc.stderr:
+            pass  # Spike can still log its exit path after forward returns.
+        proc.wait()
     return trace
 
 
@@ -486,6 +479,7 @@ class Command:
 
 def decode(trace: Trace, facts: RtlFacts, protocol: Protocol) -> list[Command]:
     commands = []
+    stateful = {config.partition("#")[0] for configs in protocol.uses.values() for config in configs if "#" in config}
     for e, event in enumerate(trace.events):
         if event["op"] != "rocc":
             continue
@@ -496,8 +490,8 @@ def decode(trace: Trace, facts: RtlFacts, protocol: Protocol) -> list[Command]:
         rs1, rs2 = event["rs1"] if xs1 else 0, event["rs2"] if xs2 else 0  # unsent operands arrive as zero
         if cls == protocol.config_class:
             cls = protocol.config_types.get(rs1 & 3, cls)
-            if cls == "CONFIG_LD":
-                cls = f"CONFIG_LD#{rs1 >> 3 & 3}"
+            if cls in stateful:
+                cls = f"{cls}#{rs1 >> 3 & 3}"
         commands.append(Command(len(commands), e, event["pc"], insn, insn & 0x7F, funct, xs1, xs2, rs1, rs2,
                                 name, cls))
     return commands
@@ -578,12 +572,12 @@ def check_local_address_bounds(commands: list[Command], facts: RtlFacts, protoco
     spad_mask, acc_mask = (1 << _row_bits(spad)) - 1, (1 << _row_bits(acc)) - 1
     data_bits = max(_row_bits(spad), _row_bits(acc))
     data_mask = (1 << data_bits) - 1
-    block_stride: dict[int, int] = {}
+    block_stride: dict[str, int] = {}
     over, alias, empty, unresolved, n = [], [], [], [], 0
     reach = {"scratchpad": 0, "accumulator": 0}
     for c in commands:
-        if c.cls.startswith("CONFIG_LD#"):
-            block_stride[int(c.cls[-1])] = c.rs1 >> 16 & 0xFFFF
+        if c.cls in protocol.strides.values():
+            block_stride[c.cls] = c.rs1 >> 16 & 0xFFFF
         for operand in protocol.transfers.get(c.cls, ()):
             value = c.rs1 if operand.register == "rs1" else c.rs2
             addr, cols, rows = value & 0xFFFFFFFF, value >> 32 & 0xFFFF, value >> 48 & 0xFFFF
@@ -597,11 +591,11 @@ def check_local_address_bounds(commands: list[Command], facts: RtlFacts, protoco
             extent = rows
             if operand.blocks and dim and cols > dim:
                 if operand.blocks == "load":
-                    state = {"MVIN": 0, "MVIN2": 1, "MVIN3": 2}.get(c.cls, 0)
-                    if state not in block_stride:
+                    config = protocol.strides[c.cls]
+                    if config not in block_stride:
                         unresolved.append(c)
                         continue
-                    stride = block_stride[state]
+                    stride = block_stride[config]
                 else:
                     stride = dim
                 extent = (math.ceil(cols / dim) - 1) * stride + rows
@@ -644,18 +638,26 @@ def check_local_address_bounds(commands: list[Command], facts: RtlFacts, protoco
                            "accumulator_max_row_exclusive": reach["accumulator"]})  # fmt: skip
 
 
-def check_preload_before_compute(commands: list[Command]) -> Check:
+def check_preload_before_compute(commands: list[Command], protocol: Protocol) -> Check:
     cid = "preload_before_compute"
-    first = next((c for c in commands if c.cls == "COMPUTE_PRELOADED"), None)
-    if first is None:
-        return Check(cid, "error", "pass", "no COMPUTE_PRELOADED is issued")
-    preload = next((c for c in commands if c.cls == "PRELOAD"), None)
-    if preload is None or preload.index > first.index:
-        where = "none is issued" if preload is None else f"the first is #{preload.index}"
-        return Check(cid, "error", "fail", f"COMPUTE_PRELOADED #{first.index} is not preceded by a PRELOAD ({where})",
-                     expected="PRELOAD before COMPUTE_PRELOADED", got=_where([first]),
-                     fix_hint="issue PRELOAD (the weights to flip in) before COMPUTE_PRELOADED")  # fmt: skip
-    return Check(cid, "error", "pass", f"PRELOAD #{preload.index} precedes the first COMPUTE_PRELOADED #{first.index}")
+    if not protocol.preloads:
+        return Check(cid, "error", "not_run", "the protocol names no compute that takes preloaded weights")
+    first: dict[str, Command] = {}
+    for c in commands:
+        first.setdefault(c.cls, c)
+    met = []
+    for compute, staging in protocol.preloads.items():
+        used, preload = first.get(compute), first.get(staging)
+        if used is None:
+            met.append(f"no {compute} is issued")
+            continue
+        if preload is None or preload.index > used.index:
+            where = "none is issued" if preload is None else f"the first is #{preload.index}"
+            return Check(cid, "error", "fail", f"{compute} #{used.index} is not preceded by a {staging} ({where})",
+                         expected=f"{staging} before {compute}", got=_where([used]),
+                         fix_hint=f"issue {staging} (the weights to flip in) before {compute}")  # fmt: skip
+        met.append(f"{staging} #{preload.index} precedes the first {compute} #{used.index}")
+    return Check(cid, "error", "pass", "; ".join(met))
 
 
 def check_config_before_use(commands: list[Command], protocol: Protocol) -> Check:
@@ -735,15 +737,16 @@ def check_output_store_coverage(trace: Trace, commands: list[Command], facts: Rt
         return Check(cid, "warn", "not_run", "the RTL facts give no scratchpad or accumulator element width")
     by_event = {c.event: c for c in commands}
     segments: list[tuple[int, str, int, int]] = []  # (event, label, start, end) of every stored byte range
-    stride, pooled, unconfigured = None, False, []
+    pitch, unconfigured = {}, []  # configuration class -> (row stride, native pooling)
     for e, event in enumerate(trace.events):
         c = by_event.get(e)
         if event["op"] == "store":
             # One instruction can write different outputs across executions.
             segments.append((e, f"host @0x{event['pc']:x}", event["addr"], event["addr"] + event["size"]))
-        elif c is not None and c.cls == "CONFIG_ST":
-            stride, pooled = c.rs2 & 0xFFFFFFFF, bool(c.rs1 >> 4 & 3)
+        elif c is not None and c.cls in protocol.strides.values():
+            pitch[c.cls] = c.rs2 & 0xFFFFFFFF, bool(c.rs1 >> 4 & 3)
         elif c is not None and c.cls in protocol.stores:
+            stride, pooled = pitch.get(protocol.strides.get(c.cls), (None, False))
             if pooled:
                 return Check(cid, "warn", "not_run", f"{c.cls} #{c.index} stores with native pooling, whose "
                              "footprint these checks do not model")  # fmt: skip
@@ -804,7 +807,7 @@ def screen(trace: Trace, facts: RtlFacts, protocol: Protocol, policy=None) -> li
         check_decode_clean(commands, facts, protocol),
         check_funct_legal(commands, facts),
         check_local_address_bounds(commands, facts, protocol),
-        check_preload_before_compute(commands),
+        check_preload_before_compute(commands, protocol),
         check_config_before_use(commands, protocol),
         check_fence_before_return(trace, commands, protocol),
         check_output_store_coverage(trace, commands, facts, protocol),
@@ -824,6 +827,7 @@ class ProgramChecks:
     shape: dict[str, int]
     checks: list[Check] = field(default_factory=list)
     error: str = ""  # why no trace was taken (compile, link, the trace itself)
+    not_measured: bool = False  # the clock stopped the trace: no rule was checked, and no gate may pass
     commands: int = 0
     trace: str | None = None
 
@@ -876,8 +880,11 @@ def rtl_checks(
             return report
     for index, program in enumerate(programs):
         result = ProgramChecks(program.name, program.family, program.shape)
-        trace = _trace(repo, manifest.compile, plan, program, index, seed, out / program.name, tools=tools,
-                       timeout_s=timeout_s, jail=jail, env=env, isa=isa)  # fmt: skip
+        try:
+            trace = _trace(repo, manifest.compile, plan, program, index, seed, out / program.name, tools=tools,
+                           timeout_s=timeout_s, jail=jail, env=env, isa=isa)  # fmt: skip
+        except NotMeasured as exc:
+            trace, result.not_measured = f"trace: {exc}", True
         if isinstance(trace, str):
             result.error = trace
         else:
@@ -923,6 +930,8 @@ def _trace(repo, command, plan, program: Program, index: int, seed: int, dest: P
         return f"link: {error}"
     try:
         return capture(tools, elf, params, program.name, timeout_s=timeout_s, isa=isa)
+    except NotMeasured:
+        raise
     except ValueError as exc:
         return f"trace: {exc}"
 
@@ -946,9 +955,13 @@ def redact(result: ProgramChecks) -> dict:
     not_run = [{"id": c.id, "reason": c.message} for c in result.checks if c.status == "not_run"]
     if result.error:
         not_run.insert(0, {"id": "trace", "reason": result.error})
-    verdict = "error" if result.error else "fail" if findings else "pass"
+    verdict = "not_measured" if result.not_measured else "error" if result.error else "fail" if findings else "pass"
     return {"program": result.program, "verdict": verdict, "commands": result.commands, "findings": findings,
             "not_run": not_run}  # fmt: skip
+
+
+def _unmeasured(programs: list[str]) -> str:
+    return f"; not measured: {', '.join(programs)}" if programs else ""
 
 
 def verdict(report: Report) -> dict:
@@ -958,16 +971,18 @@ def verdict(report: Report) -> dict:
         checks.append({"name": "build", "passed": False, "detail": f"not run: build: {report.build_error}"})
     for r in report.results:
         if r.error:
-            checks.append({"name": f"{r.program}/trace", "passed": False, "detail": f"not run: {r.error}"})
+            checks.append({"name": f"{r.program}/trace", "passed": None if r.not_measured else False,
+                           "detail": f"not run: {r.error}"})  # fmt: skip
         checks += [{"name": f"{r.program}/{c.id}", "passed": c.status == "pass", "detail": _detail(c)}
                    for c in r.checks]  # fmt: skip
     findings = sum(c.status == "fail" for r in report.results for c in r.checks)
     not_run = sum(c["detail"].startswith("not run:") for c in checks)
+    not_measured = [r.program for r in report.results if r.not_measured]
     summary = (f"advisory RTL checks: {findings} finding(s) over {len(report.results)} program(s) on {report.target} "
-               f"command streams, {not_run} check(s) not run (seed {report.seed}); never gates")  # fmt: skip
+               f"command streams, {not_run} check(s) not run (seed {report.seed}); never gates{_unmeasured(not_measured)}")  # fmt: skip
     return {
         "passed": bool(checks) and all(c["passed"] for c in checks), "advisory": True, "summary": summary,
-        "checks": checks, "seed": report.seed, "programs": report.programs,
+        "checks": checks, "not_measured": not_measured, "seed": report.seed, "programs": report.programs,
         "rtl_checks": [redact(r) for r in report.results], "rtl_checks_note": NOTE,
         "metrics": {"findings": findings, "not_run": not_run,
                     "commands_by_program": {r.program: r.commands for r in report.results if not r.error}},
@@ -985,7 +1000,8 @@ def gated(result: dict, gate: tuple[str, ...], *, advisory: bool = True) -> dict
 
     The other rules stay advisory: listed (``advisory`` true) or left out (false: an agent run below the
     tier's ``--min-level``, which gets the gated rules only). A gated rule that could not run (no trace,
-    an undecidable case) is listed as not run and fails nothing.
+    an undecidable case) is listed as not run and fails nothing, except a trace the clock stopped: a compiler
+    whose program loops forever looks the same, so it never passes.
     """
 
     def rule(check: dict) -> str:
@@ -996,9 +1012,9 @@ def gated(result: dict, gate: tuple[str, ...], *, advisory: bool = True) -> dict
     others = sum(not c["passed"] and not c["detail"].startswith("not run:") and rule(c) not in gate for c in keep)
     summary = (f"RTL checks: {len(findings)} gating finding(s) ({', '.join(gate)}) over {len(result['programs'])} "
                f"program(s)" + (f", {others} advisory finding(s) in the other rules" if advisory else "")
-               + f" (seed {result['seed']})")  # fmt: skip
-    return {**result, "passed": not findings, "advisory": False, "gate": list(gate), "summary": summary,
-            "checks": keep}  # fmt: skip
+               + f" (seed {result['seed']}){_unmeasured(result['not_measured'])}")  # fmt: skip
+    return {**result, "passed": not findings and not result["not_measured"], "advisory": False, "gate": list(gate),
+            "summary": summary, "checks": keep}  # fmt: skip
 
 
 def granted_level() -> int | None:

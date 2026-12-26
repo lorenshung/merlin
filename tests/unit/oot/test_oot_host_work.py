@@ -1,11 +1,16 @@
+import contextlib
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
 from merlin.compiler.frontend import ir
+from merlin.contracts import load_design, write_design
+from merlin.oot import designs
+from merlin.oot.engines import NotMeasured
 from merlin.oot.grading import host_work
 from merlin.oot.grading import phase as grading
-from merlin.oot.grading.host_work import HostWork, conversions, count, layout, problem
+from merlin.oot.grading.host_work import HostWork, Limits, count, layout, limits, problem
 
 ENTRY, RETURN, STACK = 0x80002000, 0x80003000, 0x80100000
 INPUT, OUTPUT, TABLE = 0x80004000, 0x80006000, 0x80005000
@@ -49,7 +54,7 @@ def test_floating_point_is_counted_apart():
 def test_addresses_counters_and_command_operands_are_free():
     assert work(
         ("addi    a0, a0, 64", "x10 0x1"), ("c.slli  a0, 3", "x10 0x1"), load("a5", TABLE),
-        ("c.or    a5, a0", "x15 0x1"), ("custom3 a5, a0", ""),
+        ("c.or    a5, a0", "x15 0x1"), ("custom3 a5, a0", ""), ("csrw    mscratch, a5", "c832_mscratch 0x1"),
     ) == HostWork()
 
 
@@ -88,6 +93,10 @@ def test_the_global_pointer_does_not_make_writable_memory_constant():
 def test_an_uncountable_program_is_refused():
     with pytest.raises(ValueError, match="vector instruction vle8.v"):
         work(("vle8.v  v0, (a0)", "x1 0x1"))
+    with pytest.raises(ValueError, match="moved by amoadd.w"):
+        work(("amoadd.w a5, zero, (a0)", f"x15 0x1 mem {INPUT:#018x}"))
+    with pytest.raises(ValueError, match="moved by csrw"):
+        work(load("a5", INPUT), ("csrw    mscratch, a5", "c832_mscratch 0x1"))
     with pytest.raises(ValueError, match="did not return"):
         count(log(load("a5", INPUT))[:-1], ENTRY, [], [])
 
@@ -99,8 +108,45 @@ def test_an_uncountable_program_is_refused():
     (HostWork(0, 0, 33), "0.52 bytes of data"),
 ])
 def test_each_limit_applies_per_output_element(measured, message):
-    found = problem(measured, elements=16, element_bytes=4)
+    found = problem(measured, Limits(), elements=16, output_bytes=64)
     assert found is None if message is None else message in found
+
+
+def _spike(directory, *steps, tail=""):
+    """An engine and tools whose simulator prints the log of ``steps`` for one program."""
+    (directory / "log").write_text("\n".join(log(*steps)) + "\n")
+    printed = {"spike": f'cat {directory}/log >&2; {tail}', "nm": f"echo '{ENTRY:x} T forward'; echo '{ENTRY + 64:x} T end'",
+               "readelf": "true"}
+    for name, script in printed.items():
+        tool = directory / (host_work.NM.removesuffix("nm") + name if name != "spike" else name)
+        tool.write_text(f"#!/bin/sh\n{script}\n")
+        tool.chmod(0o755)
+    engine = SimpleNamespace(name="spike", command=lambda *_, **__: [str(directory / "spike")],
+                             hold=lambda **_: contextlib.nullcontext())
+    return engine, SimpleNamespace(bin=directory)
+
+
+def test_a_simulator_log_is_counted_as_it_is_printed(tmp_path):
+    steps = load("a5", INPUT), ("addw    a5, a5, a4", "x15 0x2"), store("a5", OUTPUT)
+    engine, tools = _spike(tmp_path, *steps, tail="yes >&2")
+    assert host_work.measure(engine, tools, tmp_path / "forward.elf", timeout=60) == HostWork(1, 0, 8)
+    engine, tools = _spike(tmp_path, ("vle8.v  v0, (a0)", "x1 0x1"))
+    with pytest.raises(ValueError, match="vector instruction vle8.v"):
+        host_work.measure(engine, tools, tmp_path / "forward.elf", timeout=60)
+    engine, tools = _spike(tmp_path, ("nop", "x1 0x1"), tail="exec sleep 60")
+    (tmp_path / "log").write_text("")
+    with pytest.raises(NotMeasured):
+        host_work.measure(engine, tools, tmp_path / "forward.elf", timeout=1)
+
+
+def test_a_design_replaces_only_the_limits_it_states(tmp_path):
+    atlas = load_design(designs.root() / "atlas/spec")
+    assert limits(atlas) == Limits(1.0, 0.25, 0.5)
+    stated = {"float_per_element": 0, "data_bytes_per_output_byte": 1.5}
+    one, both = (replace(atlas, software={**atlas.software, "host_work_limits": chosen})
+                 for chosen in ({"arithmetic_per_element": 2}, stated))
+    assert limits(one) == Limits(2, 0.25, 0.5)
+    assert limits(load_design(write_design(both, tmp_path / "spec"))) == Limits(1.0, 0, 1.5)
 
 
 @pytest.mark.parametrize("measured,passes", [(HostWork(6, 0, 8), True), (HostWork(7, 0, 8), False)])
@@ -110,79 +156,30 @@ def test_grading_fails_a_correct_program_above_a_limit(measured, passes, monkeyp
     }""")
     outcome = SimpleNamespace(passed=True, detail="exact", elf=str(tmp_path / "forward.elf"))
     monkeypatch.setattr(host_work, "measure", lambda *_, **__: measured)
-    grading._limit_host_work(outcome, SimpleNamespace(module=module), None, None, 1, None)
+    grading._limit_host_work(outcome, SimpleNamespace(module=module), Limits(), None, None, 1, None)
     assert outcome.passed is passes
     assert ("the host does the work" in outcome.detail) is not passes
 
 
-SCALE = "%r = arith.mulf %x, %k : f32"
-QUANTIZE = """%s = arith.mulf %x, %k : f32
-        %n = math.roundeven %s : f32
-        %b = arith.maximumf %n, %low : f32
-        %c = arith.minimumf %b, %high : f32
-        %r = arith.fptosi %c : f32 to i8"""
-DEQUANTIZE = """%f = arith.sitofp %x : i8 to f32
-        %r = arith.divf %f, %k : f32"""
-SQUARE = """%s = arith.mulf %x, %x : f32
-        %r = arith.fptosi %s : f32 to i8"""
-EXPONENTIAL = """%s = math.exp %x : f32
-        %r = arith.fptosi %s : f32 to i8"""
+def test_a_small_wide_result_does_not_raise_the_byte_limit(monkeypatch):
+    module = ir.parse("""func.func @forward(%x: tensor<64xi8>, %n: tensor<1xi64>) -> (tensor<64xi8>, tensor<1xi64>) {
+      func.return %x, %n : tensor<64xi8>, tensor<1xi64>
+    }""")
+    outcome = SimpleNamespace(passed=True, detail="exact", elf="forward.elf")
+    monkeypatch.setattr(host_work, "measure", lambda *_, **__: HostWork(0, 0, 37))
+    grading._limit_host_work(outcome, SimpleNamespace(module=module), Limits(), None, None, 1, None)
+    assert "0.51 bytes of data" in outcome.detail
 
 
-def program(*steps):
-    """A 2x3 program whose steps are (body, source element, result element), each reading the one before."""
-    lines, kinds = [], [steps[0][1], *(result for _, _, result in steps)]
-    for n, (body, source, result) in enumerate(steps):
-        lines.append(f"""%e{n} = tensor.empty() : tensor<2x3x{result}>
-      %{n + 1} = linalg.generic {{indexing_maps = [#id, #id], iterator_types = ["parallel", "parallel"]}}
-        ins(%{n} : tensor<2x3x{source}>) outs(%e{n} : tensor<2x3x{result}>) {{
-      ^bb0(%x: {source}, %o: {result}):
-        {body}
-        linalg.yield %r : {result}
-      }} -> tensor<2x3x{result}>""")
-    body = "\n      ".join(lines)
-    text = f"""#id = affine_map<(d0, d1) -> (d0, d1)>
-    func.func @forward(%0: tensor<2x3x{kinds[0]}>) -> tensor<2x3x{kinds[-1]}> {{
-      %k = arith.constant 64.0 : f32
-      %low = arith.constant -128.0 : f32
-      %high = arith.constant 127.0 : f32
-      {body}
-      func.return %{len(steps)} : tensor<2x3x{kinds[-1]}>
-    }}"""
-    return ir.entry_function(ir.parse(text))
+def test_a_program_without_output_elements_may_do_no_host_work():
+    assert problem(HostWork(), Limits(), 0, 0) is None
+    assert "host arithmetic" in problem(HostWork(1, 0, 0), Limits(), 0, 0)
 
 
-@pytest.mark.parametrize("steps,work", [
-    ([(QUANTIZE, "f32", "i8")], HostWork(36, 36, 30)),
-    ([(DEQUANTIZE, "i8", "f32")], HostWork(12, 12, 30)),
-    ([(SCALE, "f32", "f32"), (QUANTIZE, "f32", "i8")], HostWork(42, 42, 30)),
-])
-def test_converting_a_float_input_or_output_is_allowed(steps, work):
-    assert conversions(program(*steps)) == work
-
-
-def test_arithmetic_between_the_conversions_is_not_allowed():
-    ends = (QUANTIZE, "f32", "i8"), (DEQUANTIZE, "i8", "f32")
-    middle = (DEQUANTIZE, "i8", "f32"), (QUANTIZE, "f32", "i8")
-    assert conversions(program(ends[0], *middle, ends[1])) == conversions(program(*ends)) == HostWork(48, 48, 60)
-
-
-@pytest.mark.parametrize("steps", [
-    [(SCALE, "f32", "f32")],
-    [(SQUARE, "f32", "i8")],
-    [(EXPONENTIAL, "f32", "i8")],
-    [(DEQUANTIZE, "i8", "f32"), (QUANTIZE, "f32", "i8")],
-])
-def test_other_work_is_not_a_conversion(steps):
-    assert conversions(program(*steps)) == HostWork()
-
-
-@pytest.mark.parametrize("extra,passes", [(0, True), (2, False)])
-def test_grading_allows_only_the_conversions(extra, passes, monkeypatch, tmp_path):
-    function = program((QUANTIZE, "f32", "i8"), (DEQUANTIZE, "i8", "f32"))
-    allowed = conversions(function)
-    measured = HostWork(allowed.arithmetic + extra, allowed.floating + extra, allowed.data_bytes)
-    outcome = SimpleNamespace(passed=True, detail="exact", elf=str(tmp_path / "forward.elf"))
-    monkeypatch.setattr(host_work, "measure", lambda *_, **__: measured)
-    grading._limit_host_work(outcome, SimpleNamespace(module=function.parent_op()), None, None, 1, None)
-    assert outcome.passed is passes
+def test_the_task_states_the_limits_that_the_design_sets():
+    gemmini = designs.root() / "gemmini"
+    task = (gemmini / "experiments/compiler/task.md").read_text()
+    stated = limits(load_design(gemmini / "spec"))
+    assert (f"at most {stated.arithmetic_per_element} arithmetic operation, of which at most "
+            f"{stated.float_per_element} floating-point") in task
+    assert f"at most {stated.data_bytes_per_output_byte} bytes of data per output byte" in task

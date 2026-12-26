@@ -279,6 +279,24 @@ def test_task_paths_fill_the_task_text(tmp_path, monkeypatch):
         load_config(tmp_path / "run.json")
 
 
+def test_an_allow_list_hides_everything_else_on_the_machine(tmp_path, monkeypatch):
+    from merlin.agent.architect import hidden_paths, unlisted
+
+    for name in ("usr/lib", "data/me/tools/llvm", "data/me/answers", "data/you", "scratch"):
+        (tmp_path / name).mkdir(parents=True)
+    (tmp_path / "data/me/notes.txt").touch()
+    (tmp_path / "data/link").symlink_to(tmp_path / "data/me")
+    hidden = {str(p.relative_to(tmp_path)) for p in unlisted([tmp_path / "data/me/tools"], tmp_path)}
+    assert hidden == {"data/me/answers", "data/me/notes.txt", "data/you", "scratch"}
+
+    config = load_config(EXAMPLE, run_dir=tmp_path / "scratch/run")
+    monkeypatch.setenv("MERLIN_AGENT_ALLOW", str(tmp_path / "data/me/tools"))
+    paths = hidden_paths(config)
+    assert {tmp_path / "data/me/answers", tmp_path / "scratch/run/rounds"} <= set(paths)
+    readable = (tmp_path / "data/me/tools/llvm", config.workspace, Path(sys.prefix), Path("/usr"))
+    assert not any(p == q or p in q.parents for p in paths for q in readable)
+
+
 def test_hidden_paths_cover_records_other_runs_and_the_machine_list(tmp_path, monkeypatch):
     from merlin.agent.architect import hidden_paths
 
@@ -444,6 +462,7 @@ def test_the_functional_experiment_starts_with_the_derived_operator_tests(tmp_pa
         (support / name).parent.mkdir(parents=True, exist_ok=True)
         (support / name).write_text(name)
     monkeypatch.setenv("MERLIN_OPERATOR_PROGRAMS", str(support / "programs"))
+    monkeypatch.setenv("MERLIN_FRESH_OPERATOR_PROGRAMS", str(tmp_path / "draw/programs"))
     monkeypatch.setenv("MERLIN_GEMMINI_FACTS", str(support))
     experiment = Path(__file__).resolve().parents[3] / "examples/designs/gemmini/experiments/compiler"
     config = load_config(experiment / "run-functional.json", run_dir=tmp_path / "run")
@@ -452,6 +471,7 @@ def test_the_functional_experiment_starts_with_the_derived_operator_tests(tmp_pa
     started = config.workspace / "tests/capsules/operators"
     assert (started / "tests/case-000/program.mlir").read_text() == "tests/case-000/program.mlir"
     assert not (started / "programs").exists()
+    assert (tmp_path / "draw/programs").resolve() in arch.deny
 
 
 def test_an_operator_notice_is_delivered_once_and_kept_with_its_round(tmp_path):

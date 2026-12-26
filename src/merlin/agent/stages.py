@@ -1469,7 +1469,7 @@ class StageDriver:
         head = f"The version this run starts from, commit {incumbent.commit[:12]}."
         if grade is None:
             return head + " It has not been graded on this stage's tiers yet."
-        lines = [head, "", f"- Gating checks: {grade.n_passed}/{len(grade.checks)} pass"
+        lines = [head, "", f"- Gating checks: {grade.tally} pass"
                  + ("" if grade.passed else f"; it fails {', '.join(failed_gates(grade, self.plan.gates(stage)))}")
                  + "."]  # fmt: skip
         o = stage.objective

@@ -3,9 +3,8 @@
 Codex's ``workspace-write`` sandbox limits writes, not reads. Paths listed in
 ``codex.deny_read`` are blocked by a Codex permission profile; this audit is the
 second line: it flags any command, file change or tool call (with its arguments)
-that names a forbidden path,
-whether or not the read succeeded. A grade earned by a flagged turn is not
-accepted as a solution.
+that names a forbidden path, unless its output shows that the path was empty or not
+there. A grade earned by a flagged turn is not accepted as a solution.
 """
 
 from __future__ import annotations
@@ -14,7 +13,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
-from merlin.agent.codex.events import AgentEvent, ItemKind, completed_items
+from merlin.agent.codex.events import AgentEvent, Item, ItemKind, completed_items
 
 if TYPE_CHECKING:
     from merlin.agent.nodes.steps.base import RoundContext
@@ -50,6 +49,24 @@ def _find(subject: str, pattern: str) -> int:
     return at
 
 
+_ABSENT = ("no such file or directory", "permission denied", "does not exist")
+_PRINT_ONLY = ("ls", "cat", "head", "tail", "grep", "wc", "stat")
+_NOTHING = ("", "(bash completed with no output)")
+
+
+def _blocked(item: Item) -> bool:
+    """One plain call that showed nothing: it failed on the path, or it only prints and printed nothing.
+
+    A shell operator could hide a second read.
+    """
+    plain = item.kind is not ItemKind.COMMAND or not set(item.command.strip()) & set(";|&<>`$(\n")
+    lines = [line for line in item.output.lower().splitlines() if line.strip() and not line.startswith("exit code ")]
+    if item.exit_code and lines:
+        return plain and all(any(a in line for a in _ABSENT) for line in lines)
+    return (plain and item.exit_code == 0 and item.output.strip().lower() in _NOTHING
+            and item.command.split()[:1] in [[name] for name in _PRINT_ONLY])
+
+
 def audit(events: Iterable[AgentEvent], forbidden: Sequence[str]) -> AuditResult:
     patterns = [p for p in forbidden if p]
     if not patterns:
@@ -63,6 +80,8 @@ def audit(events: Iterable[AgentEvent], forbidden: Sequence[str]) -> AuditResult
         elif item.kind is ItemKind.TOOL_CALL:
             subjects = [item.command or item.text]
         else:
+            continue
+        if _blocked(item):
             continue
         for subject in subjects:
             for pattern in patterns:

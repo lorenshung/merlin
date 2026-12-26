@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from merlin.oot.repository.manifest import DEVICE_IMAGE, PLACED_INPUTS, MANIFEST
 from merlin.runtime.artifact import check_artifact
 
 COMPILE_SCHEMA = "merlin.oot.compile"
+SANDBOX_TRIES = 5  # A hidden file of another process can vanish while bubblewrap covers it.
 
 
 @dataclass(frozen=True)
@@ -34,13 +36,25 @@ class CompileSandbox:
         """Expose only this case's generated source and outputs inside a masked temp root."""
         return replace(self, writable=(*self.writable, scratch.resolve()))
 
-    def argv(self) -> list[str]:
-        access = {p.resolve(): "write" for p in self.writable}
-        access.update((path, "deny") for path in self.denied)
-        entries = ", ".join(f'{json.dumps(str(path))}="{mode}"' for path, mode in access.items())
-        profile = f'{{extends=":workspace", filesystem={{{entries}}}, network={{enabled=false}}}}'
-        return ["codex", "sandbox", "-c", f"permissions.merlin-grade={profile}", "-c",
-                'default_permissions="merlin-grade"', "--"]
+    def argv(self, cwd: Path) -> list[str]:
+        """A bubblewrap prefix: no network, and no write outside ``cwd``, the temp directories and ``writable``.
+
+        A denied directory looks empty and a denied file has no content. Of two nested paths the inner one decides.
+        """
+        writable = {Path(p).resolve() for p in (cwd, "/tmp", tempfile.gettempdir(), *self.writable)}
+        denied = {path.resolve() for path in self.denied}
+        mounts = []
+        for path in sorted(writable | denied, key=lambda p: len(p.parts)):
+            if not path.exists():
+                continue
+            if path not in denied:
+                mounts += ["--bind", str(path), str(path)]
+            elif path.is_dir():
+                mounts += ["--tmpfs", str(path)]
+            else:
+                mounts += ["--ro-bind", "/dev/null", str(path)]
+        return ["bwrap", "--die-with-parent", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--ro-bind", "/", "/",
+                "--dev", "/dev", "--proc", "/proc", *mounts, "--"]
 
 
 @contextlib.contextmanager
@@ -124,19 +138,23 @@ def run_command(
 ) -> str:
     """Run a manifest command (with ``env`` added to the environment); return "" on success, else why it failed."""
     values = {"python": sys.executable, "repo": str(repo), **values}
+    deadline = time.monotonic() + timeout_s
     temporary_parent = jail.writable[-1] if jail is not None and jail.writable else None
     try:
         with (_compile_env(repo, values, env, temporary_parent=temporary_parent) as environment,
               _context(argv, repo, values, environment, temporary_parent=temporary_parent) as invocation):
-            command = [*(jail.argv() if jail is not None else []),
-                       *(a.format(**invocation) if "{" in a else a for a in argv)]
-            with subprocess.Popen(command, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  text=True, env=environment, start_new_session=True) as proc:
-                try:
-                    stdout, stderr = proc.communicate(timeout=timeout_s)
-                except BaseException:
-                    _stop_compile(proc)
-                    raise
+            command = [a.format(**invocation) if "{" in a else a for a in argv]
+            for _ in range(SANDBOX_TRIES if jail is not None else 1):
+                jailed = [*(jail.argv(repo) if jail is not None else []), *command]
+                with subprocess.Popen(jailed, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True, env=environment, start_new_session=True) as proc:
+                    try:
+                        stdout, stderr = proc.communicate(timeout=max(0, deadline - time.monotonic()))
+                    except BaseException:
+                        _stop_compile(proc)
+                        raise
+                if not (proc.returncode and stderr.startswith("bwrap: ")):
+                    break
     except subprocess.TimeoutExpired:
         return f"timed out after {timeout_s:.0f}s"
     except (OSError, ValueError) as exc:

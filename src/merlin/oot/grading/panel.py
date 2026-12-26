@@ -14,6 +14,7 @@ from merlin.api import load_bundle, prepare
 from merlin.common import cache, paths
 from merlin.common.digest import canonical_sha256, is_sha256, sha256_file
 from merlin.contracts import load_design
+from merlin.oot.engines import NotMeasured
 from merlin.oot.grading import forbidden, measurement, phase, run
 from merlin.oot.grading.input import design_path
 from merlin.oot.grading.probe import Program, _jail, _run
@@ -307,6 +308,10 @@ def load_cases(panel, kind, *, dense=None, names=None, family=None):
         yield name, program, partial(_fixture_io, artifacts["tensors"], case["inputs"], case["outputs"])
 
 
+def _refusal(exc):
+    return None if isinstance(exc, NotMeasured) else False
+
+
 def _positive_cycles(outcome):
     return outcome.passed and measurement.genuine_cycles(outcome.cycles)
 
@@ -523,6 +528,7 @@ def grade(repo, panel, kind, out, *, dense=None, captures=None, main_only=False,
             receipt = None
             rows = []
             proof = None
+            refused = False
             if cached and not require_weight_reuse:
                 result, job = run._build(*compile_args, **options)
                 if job is not None:
@@ -555,13 +561,14 @@ def grade(repo, panel, kind, out, *, dense=None, captures=None, main_only=False,
                             scope = primary.engine.bind(selected_tools, job)
                             check_compute(result, scope, selected_tools, target, design, timeout=timeout_s)
                     except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-                        result.passed, result.detail = False, f"before timing: {exc}"
+                        refused = True
+                        result.passed, result.detail = _refusal(exc), f"before timing: {exc}"
                     else:
                         with primary.engine.hold(label=f"{primary.engine.name} {name}"):
                             primary.engine.execute(selected_tools, [job], timeout_s)
             else:
                 result = run._one(*compile_args, **options)
-            if fallback and not paired and not result.passed and result.cycles is None and any(s in result.detail for s in run.NO_RESULT):
+            if fallback and not refused and run.gave_no_result(result):
                 if result.elf:
                     with fallback.engine.hold(label=f"functional panel {name}"):
                         fallback.engine.execute(selected_tools, [run.Job(Path(result.elf), dest, target, result, None)],
@@ -593,7 +600,7 @@ def grade(repo, panel, kind, out, *, dense=None, captures=None, main_only=False,
                     measurement.write(compiled / "dispatch-commands.json", proof)
                     result.profile["dispatch_commands"] = proof
                 except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-                    result.passed, result.detail = False, f"dispatch command evidence: {exc}"
+                    result.passed, result.detail = _refusal(exc), f"dispatch command evidence: {exc}"
             if result.passed and require_weight_reuse:
                 from merlin.compiler.normalize import WeightLayout, bind_layouts
                 from merlin.oot.grading.dispatch_measurement import (
@@ -616,6 +623,8 @@ def grade(repo, panel, kind, out, *, dense=None, captures=None, main_only=False,
                         selected_tools, artifact, dest, params, bound,
                         libraries=libraries, timeout=timeout_s, weight_arguments=(weight,),
                         load_instructions=move_instructions)
+                except NotMeasured as exc:
+                    result.passed, result.detail = None, f"weight command evidence: {exc}"
                 except (OSError, ValueError, RuntimeError) as exc:
                     result.profile["command_trace_error"] = str(exc)
             result.program = name
