@@ -294,7 +294,18 @@ def test_no_kept_call_proves_only_what_the_others_do(pool_suite):
     _, kept = pool_suite
     for i, (*_, record) in enumerate(kept):
         others = {proof for j, (*_, other) in enumerate(kept) if i != j for proof in other["proves"]}
-        assert set(record["proves"]) - others
+        assert record["past"] or set(record["proves"]) - others
+
+
+def test_the_last_step_drops_no_call_that_crosses_a_limit(monkeypatch):
+    from merlin.testgen.support import generate
+
+    probed, deep, wide = (Call("aten.t.default", (Slot((n, 2)),)) for n in (3, 4, 5))
+    record = {"mapping": "transfer", "exit": "copy", "form": "raw", "inputs": 1, "written_as": "", "past": [], "small": False, "long": False}
+    limited = [(deep, torch.int8, record | {"past": ["a"]}), (wide, torch.int8, record | {"past": ["a", "b"]})]
+    monkeypatch.setattr(generate, "limit_witnesses", lambda *_: (limited, []))
+    kept, _ = _telling(None, {"aten.t.default": {"witnesses": [(probed, torch.int8, record)]}})
+    assert [call for call, *_ in kept] == [deep, wide]
 
 
 def test_a_window_is_smaller_than_its_image_and_has_different_sides():

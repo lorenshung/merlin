@@ -283,7 +283,7 @@ def _witness(root, design, item, rounding=None):
 def _telling(design, outcomes):
     """One witness for each thing that a call proves, and the calls near a hardware limit whose worker was lost.
 
-    Calls that prove two new things go first. Then a call goes if the others prove all that it does.
+    Calls that prove two new things go first. Then a call that crosses no limit goes if the others prove all that it does.
     """
     found = [witness for outcome in outcomes.values() for witness in outcome["witnesses"]]
     shown, kept = set(), []
@@ -298,12 +298,13 @@ def _telling(design, outcomes):
     for new in (2, 1):
         for witness in found:
             keep(witness, new)
+    probed = len(kept)
     limited, lost = limit_witnesses(design, found)
     for witness in limited:
         keep(witness)
     proves = [_proves(call, record) for call, _, record in kept]
     left = Counter(proof for proofs in proves for proof in proofs)
-    for i in reversed(range(len(kept))):
+    for i in reversed(range(probed)):
         if all(left[proof] > 1 for proof in proves[i]):
             left.subtract(proves[i])
             kept[i] = None
