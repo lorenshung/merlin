@@ -578,6 +578,8 @@ class Brief:
                        group_failures=ctx.config.grading.group_failures)]
         parts.append(objective_brief(ctx.state, ctx.config, ctx.index))
         parts.append(ctx.config.stage_brief)
+        if ctx.config.objective is None and ctx.config.authoring_deadline is not None:
+            parts += _budget_lines(ctx.state, ctx.config, ctx.index)
         feedback = ctx.run_dir / TEAM_FEEDBACK
         if ctx.config.prioritize_checks and feedback.is_file():
             parts.append("## Team integration\n\n" + feedback.read_text().strip())

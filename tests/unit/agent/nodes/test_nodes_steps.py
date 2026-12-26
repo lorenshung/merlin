@@ -39,6 +39,17 @@ def test_round_brief_reports_live_stage_deadline_and_agent_cap(monkeypatch):
     assert "- About 0 seconds remain on the stage authoring wall clock." in brief._budget_lines(state, config, 0)
 
 
+def test_each_round_without_an_objective_says_how_much_time_is_left(tmp_path, monkeypatch):
+    config = SimpleNamespace(authoring_deadline=112, budget=Budget(), objective=None, stage_brief="",
+                             prioritize_checks=False, grading=SimpleNamespace(group_failures=False),
+                             experiment=SimpleNamespace(feedback_level="checks", feedback=()))
+    monkeypatch.setattr(brief, "time", lambda: 100)
+    ctx = SimpleNamespace(config=config, state=RunState("x", rounds=[_record(0)]), grades=None, index=1,
+                          run_dir=tmp_path, round_dir=tmp_path / "round")
+    brief.Brief().run(ctx)
+    assert "About 12 seconds remain" in ctx.brief
+
+
 def test_every_defined_loop_is_valid():
     assert {"improve", "review"} <= set(LOOPS)
     assert LOOPS["review"].roles == ("author", "reviewer")
