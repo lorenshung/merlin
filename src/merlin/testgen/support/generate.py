@@ -29,7 +29,7 @@ from merlin.verification.design_reference import matmul
 from merlin.verification.design_reference import region as region_reference
 from merlin.testgen.support.programs import share_programs, write_programs
 from merlin.testgen.support.search import (
-    LIMIT_ELEMENTS, classify_region, eager, exact as _exact, fresh_draws, isolated, limit_witnesses, longest_transfer, probe_types,
+    LIMIT_ELEMENTS, classify_region, eager, exact as _exact, fresh_draws, isolated, limit_witnesses, longest_transfer, probe_types, rounded,
     program, search,
 )
 
@@ -445,17 +445,18 @@ def _proves(call, record):
         return {("extreme", overload, *record["extreme"])} if record["form"] == "raw" else set()
     mapped = record["mapping"], record["exit"]
     scales = record.get("scales", ())
-    rounds = any(abs(math.frexp(scale)[0]) != 0.5 for scale in scales)
+    rounds = rounded(record)
+    returned = record["written_as"] if record["form"] == "returned" else None
     return {("computes", *mapped, record["inputs"], tuple(record.get("ranks", ())),
              tuple(min(n, 2) for n in record.get("terms", ())),
              tuple(max(-2, min(w, 2)) for w in record.get("weights", ())),
              tuple((scale < 0, abs(scale) > 1) for scale in scales), record.get("relu", False)),
             ("written", *mapped, record["written_as"], rounds), ("overload", overload),
-            *(("past", *mapped, record.get("tiled"), limit) for limit in record["past"]), *([("empty", overload)] if "empty" in record else ()),
+            *(("past", *mapped, record.get("tiled"), returned, limit) for limit in record["past"]), *([("empty", overload)] if "empty" in record else ()),
             *(("told", overload, name) for name in record.get("told", ())),
             *([("wide", overload, record["written_as"])] if record["form"] == "wide" else ()),
             *([("option", overload, record["option"])] if "option" in record else ()),
-            *([("scalar", overload, *record["scalar"])] if "scalar" in record else ()),
+            *([("scalar", overload, *record["scalar"], returned)] if "scalar" in record else ()),
             *([("rank", overload, call.rank(), record["form"] == "wide")] if max(record.get("terms", (2,))) > 1 else ()),
             *([("small", overload, record["form"] == "wide")] if record["small"] else ()),
             *([("long", overload, record["form"] == "wide")] if record["long"] else ())}

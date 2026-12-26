@@ -36,7 +36,8 @@ def _below_one():
     return next(n for n in itertools.count(2) if torch.tensor(1 / n, dtype=torch.float32) * n < 1)
 
 
-CLASSES = (-_below_one(), 0.1, 0)  # Negative and whole, a fraction, and zero. A quotient by the first two has to round.
+# Negative and whole, a fraction, zero, and a whole number that makes the result a float. A quotient by any but zero rounds.
+CLASSES = (-_below_one(), 0.1, 0, float(_below_one()))
 
 
 def extremes(bits):
@@ -722,6 +723,16 @@ class Program(torch.nn.Module):
         results = self.results(*inputs)
         if self.compute.is_floating_point:
             results = [_saturated(r, self.narrow, self.rounding) if r.dtype.is_floating_point else r for r in results]
+        return results[0] if len(results) == 1 else tuple(results)
+
+
+class Clamped(Program):
+    """The same call, whose results of type ``compute`` are clamped and cast to narrow integers without a float."""
+
+    def forward(self, *inputs):
+        limits = torch.iinfo(self.narrow)
+        results = [r.clamp(limits.min, limits.max).to(self.narrow) if r.dtype == self.compute else r
+                   for r in self.results(*inputs)]
         return results[0] if len(results) == 1 else tuple(results)
 
 

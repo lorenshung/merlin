@@ -189,16 +189,19 @@ def _classify(design, module, sites, overload, form):
 
 
 def program(call, narrow, compute, form="raw"):
-    """The program that makes this call in one of four forms, and its inputs.
+    """The program that makes this call in one of five forms, and its inputs.
 
     ``raw`` reads narrow integers and returns integers, ``returned`` reads ``compute`` integers and returns what
     PyTorch does, and ``boundary`` reads and returns floats that stand for narrow integers. ``wide`` reads ``compute``
-    integers in the wide slots and narrow ones in the others, and returns what PyTorch does.
+    integers in the wide slots and narrow ones in the others, and returns what PyTorch does. ``clamped`` reads the same
+    and returns narrow integers.
     """
     import torch
 
-    from merlin.testgen.support.registry import FloatBoundary, Program, Typed
+    from merlin.testgen.support.registry import Clamped, FloatBoundary, Program, Typed
 
+    if form == "clamped":
+        return Clamped(call, narrow, compute), inputs(call, torch.iinfo(narrow).bits, torch.iinfo(compute).bits)
     if form == "wide":
         return Typed(call), inputs(call, torch.iinfo(narrow).bits, torch.iinfo(compute).bits)
     if form == "boundary":
@@ -284,6 +287,11 @@ def _result_types(held):
     return {str(t).removeprefix("torch.") for t in held} | {"int64"}
 
 
+def rounded(record):
+    """Whether a scale of this computation is no power of two."""
+    return any(abs(math.frexp(scale)[0]) != 0.5 for scale in record.get("scales", ()))
+
+
 def _float_forms(design, narrow, wide, found):
     """The float forms of the calls that compute one float from one input element.
 
@@ -367,6 +375,9 @@ def _probe(design, types, item):
         typed += tried_as(call, wide, "wide", "wide")
     if found and (first, narrow) not in [witness[:2] for witness in found]:
         typed += tried_as(first, narrow, "wide", "narrow")
+    clamped = []
+    for call in (first, *widened(first)) if found else ():
+        clamped += tried_as(call, wide, "clamped", "clamped")
     small, edge = [], tile_edge(design)
     for witnesses in (typed, found):
         if small and not _kind(small[0][2])[-1]:
@@ -377,7 +388,7 @@ def _probe(design, types, item):
                 small += tiny
                 break
     options = _options(design, types, [call for call, _, _ in [*told, *found]], reasons)
-    found = [*told, *found, *options, *typed, *small, *_lengthened(design, types, [*told, *found], reasons),
+    found = [*told, *found, *options, *typed, *clamped, *small, *_lengthened(design, types, [*told, *found], reasons),
              *_lengthened(design, types, typed, reasons)]
     return [*found, *_float_forms(design, narrow, wide, found)], reasons, left
 
@@ -602,15 +613,22 @@ def search(design, overloads=None, *, jobs=None, sites=()):
 def limit_witnesses(design, found):
     """For each mapping and exit, the ways that the first probed call able to crosses a hardware limit.
 
+    A call that returns a rounded float of a wide integer is a group of its own, because its result has every bit.
+
     An operator with a tile mapping holds an operand in local memory, so each one of these crosses the limits itself.
     PyTorch crashes on some longer calls, so they run apart, and a group that lost its worker is tried again call by call.
     Returns the witnesses, and the calls whose worker was lost then too.
     """
+    import torch
+
+    bits = probe_types(design)
+    wide = bits and getattr(torch, f"int{bits[1]}")
     groups = {}
     for call, compute, record in found:
         tiled = call.overload if record["mapping"] in design.software["mappings"] else None
+        whole = record if record.get("form") == "returned" and rounded(record) and compute == wide else None
         if call.source != "workload" and "empty" not in record:
-            groups.setdefault((record["mapping"], record["exit"], tiled), []).append((call, compute))
+            groups.setdefault((record["mapping"], record["exit"], tiled, bool(whole)), []).append((call, compute, whole))
     run = partial(isolated, partial(_crossings, design), jobs=cpu_pool.capacity(), timeout=300)
     witnesses, lost = [], []
     for (key, calls), result in zip(groups.items(), run(list(groups.items())), strict=True):
@@ -632,14 +650,14 @@ def _crossings(design, group):
 
     from merlin.testgen.support.registry import elements
 
-    (*mapped, tiled), calls = group
+    (*mapped, tiled, _), calls = group
     narrow, wide = (getattr(torch, f"int{b}") for b in probe_types(design))
     found, crossed = [], False
-    for call, compute in calls:
+    for call, compute, whole in calls:
         for limited in _limit_calls(design, call):
             if not 0 < elements(limited, compute) <= LIMIT_ELEMENTS:
                 continue
-            result = attempt(design, limited, narrow, compute, (narrow, wide))
+            result = attempt(design, limited, narrow, compute, (narrow, wide), form="returned" if whole else "raw", record=whole)
             if not isinstance(result, str) and result["past"] and [result["mapping"], result["exit"]] == mapped:
                 crossed |= not tiled or any(":input" in limit for limit in result["past"])
                 found.append((limited, compute, result | {"tiled": tiled}))
@@ -672,7 +690,7 @@ def _draw(design, seed, item):
     overload, witnesses = item
     empty = [witness for witness in witnesses if "empty" in witness[2]]
     full = [witness for witness in witnesses
-            if witness[2]["form"] in ("raw", "wide") and not witness[2].keys() & {"empty", "extreme"}]
+            if witness[2]["form"] in ("raw", "wide", "clamped") and not witness[2].keys() & {"empty", "extreme"}]
     full = [witness for witness in full if not witness[2]["small"]] or full
     rng, found, reasons = random.Random(f"{seed}/{overload}"), [], Counter()
     narrow, wide = (getattr(torch, f"int{b}") for b in probe_types(design))

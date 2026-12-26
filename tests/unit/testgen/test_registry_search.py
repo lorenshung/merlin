@@ -1,3 +1,4 @@
+import math
 import random
 from collections import Counter
 from dataclasses import replace
@@ -247,6 +248,26 @@ def test_the_suite_holds_a_tiny_and_a_huge_scalar_whose_result_saturates():
         tiny, huge = sorted(saturated, key=abs)
         assert saturated[tiny] != saturated[huge] and tiny < 0 < huge
         assert abs(tiny) * held < 1 and huge > held
+
+
+def test_wide_integers_are_scaled_to_floats_by_each_class_and_beyond_a_store():
+    design = load_design("examples/designs/gemmini/spec")
+    kept, _ = _telling(design, search(design, ["aten.mul.Scalar"], jobs=1))
+    floats = [(call, record) for call, compute, record in kept if record["form"] == "returned" and compute == torch.int32]
+    assert {scalar for scalar in CLASSES if isinstance(scalar, float)} <= {call.args[1] for call, _ in floats}
+    assert any("scratchpad:input0" in record["past"] and math.frexp(call.args[1])[0] != 0.5 for call, record in floats)
+
+
+def test_a_sum_with_a_wide_input_is_kept_with_an_integer_clamp():
+    design = load_design("examples/designs/gemmini/spec")
+    kept, _ = _telling(design, search(design, ["aten.addmm.default"], jobs=1))
+    clamped = {tuple(slot.wide for slot in call.slots()): (call, compute) for call, compute, record in kept
+               if record["form"] == "clamped"}
+    assert clamped.keys() == {(False, False, False), (True, False, False)}
+    model, arrays = program(*clamped[True, False, False][:1], torch.int8, torch.int32, "clamped")
+    (result,), _ = eager(model, tuple(map(torch.from_numpy, arrays)))
+    total = arrays[0].astype(np.int64) + arrays[1].astype(np.int64) @ arrays[2]
+    assert result.dtype == np.int8 and np.array_equal(result, np.clip(total.astype(np.int32), -128, 127))
 
 
 def test_a_limit_whose_worker_is_lost_is_named(monkeypatch):
@@ -565,7 +586,7 @@ def test_the_search_and_the_draw_keep_wide_inputs_and_rows_longer_than_a_transfe
     found = [record for *_, record in outcomes["aten.cat.default"]["witnesses"]]
     assert {("int32 int32 -> int32" in r["written_as"], r["long"]) for r in found} >= {(True, False), (False, True)}
     drawn_records = [record for seed in range(6) for *_, record in fresh_draws(design, outcomes, seed, 1)[0]]
-    assert {r["form"] for r in drawn_records} == {"raw", "wide"} and any(r["long"] for r in drawn_records)
+    assert {r["form"] for r in drawn_records} == {"raw", "wide", "clamped"} and any(r["long"] for r in drawn_records)
 
 
 def test_a_draw_says_why_it_dropped_its_calls(monkeypatch):
