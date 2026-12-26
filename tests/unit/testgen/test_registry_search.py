@@ -14,7 +14,7 @@ from merlin.testgen.support.registry import (  # noqa: E402
 from merlin.contracts import load_design  # noqa: E402
 from merlin.testgen.support.generate import _outcome, _telling  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
-    LIMIT_ELEMENTS, _draw, _limit_calls, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
+    LIMIT_ELEMENTS, _draw, _limit_calls, _options, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
     search, tile_edge,
 )
 
@@ -414,6 +414,12 @@ def test_a_told_window_covers_two_axes_even_if_a_simpler_overload_supplies_one_r
     overloads = ["aten.avg_pool1d.default", "aten.avg_pool2d.default"]
     found = search(load_design("examples/designs/gemmini/spec"), overloads, jobs=2)[overloads[1]]["witnesses"]
     assert any(min(call.args[1]) > 1 for call, _, record in found if "kernel_size" in record.get("told", ()))
+
+
+def test_an_option_is_also_tried_together_with_another_one():
+    pool = Call("aten.avg_pool3d.default", (Slot((2, 17, 6, 7)), (2, 4, 6), (1, 2, 3), (0, 1, 1), False, False, 3))
+    found = _options(load_design("examples/designs/gemmini/spec"), TYPES, [pool], Counter())
+    assert (True, None) in [call.args[5:] for call, *_ in found]
 
 
 def test_an_average_whose_divisor_is_no_power_of_two_is_spread_over_overlapping_windows():

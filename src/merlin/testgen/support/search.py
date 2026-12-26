@@ -411,7 +411,7 @@ def _options(design, types, calls, reasons):
 
     narrow, wide, _ = types
     found, names, pending = {}, {name for call in calls[:1] for name, _ in optioned(call, narrow)}, calls[:OPTION_CALLS]
-    pending += [other for call in pending for other in longer(call)]
+    pending += [other for call in pending for other in (*longer(call), *(trial for _, trial in optioned(call, narrow)))]
     while pending and names - found.keys():
         call = pending.pop(0)
         for name, trial in optioned(call, narrow):
