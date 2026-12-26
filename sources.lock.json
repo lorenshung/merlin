@@ -45,9 +45,9 @@
     },
     "model2mlir-frontend": {
       "repository": "https://github.com/lorenshung/model2MLIR.git",
-      "branch": "refactor/incremental-migration",
-      "commit": "97a50d4cf910ecfe4dbc257cdaf4a00198389a13",
-      "tree": "b9b78a0b221fc05cd6931d85e351735d419ae889",
+      "branch": "port/core-operators",
+      "commit": "2f26772347792f3953df67d797f76d1c6e209c01",
+      "tree": "63a3113827e6fe50ab636e6b3f8030b7f9a7d59d",
       "role": "capture producer for src/merlin/compiler/frontend (m2m.bundle)"
     },
     "lean-mlir": {
