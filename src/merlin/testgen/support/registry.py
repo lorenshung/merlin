@@ -612,9 +612,10 @@ class _Recorder(TorchDispatchMode):
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
+        result = func(*args, **kwargs)
         slots = tuple((name, _slots(value)) for name, value in kwargs.items())
         self.calls.setdefault(Call(str(func), _slots(args), slots, self.source))
-        return func(*args, **kwargs)
+        return result
 
 
 def _slots(value):

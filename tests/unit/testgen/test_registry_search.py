@@ -443,6 +443,12 @@ def test_a_gradient_is_traced_from_a_call_with_telling_arguments_first():
     assert first.source == "aten.avg_pool2d.default" and first.args[2] > first.args[3]
 
 
+def test_calls_that_pytorch_refused_do_not_push_out_the_telling_ones_of_another_rank():
+    general = "aten.convolution.default"
+    calls = join_traced({name: found(name) for name in ("aten.conv1d.default", "aten.conv2d.default", general)})[general]
+    assert {call.rank() for call in calls if call.source.startswith("aten.") and call.args[3][0] > 1} == {3, 4}
+
+
 def test_a_start_moves_a_smaller_tensor_inside_the_larger_one():
     call = Call("aten.slice_scatter.default", (Slot((17, 18)), Slot((17, 18)), 0, None, None, 1))
     target, source, dim, start, *_ = told_apart(call, accepts).args
