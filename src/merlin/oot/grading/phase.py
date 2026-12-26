@@ -36,9 +36,30 @@ from merlin.verification.numerical import FloatPolicy, load_program
 _CLOCK = "  uint64_t start = cycle();"
 PREPARE = "  merlin_prepare();\n"
 
+#: Most programs are short, so byte loops in the harness would take most of an RTL simulation.
+#: Tensors start on 64-byte lines. A guard zone need not.
+WORDS = f"""static void merlin_invert(void *data, const void *expected, size_t size) {{
+  size_t i = 0;
+  for (; i < size / 8; ++i) ((merlin_word *)data)[i] = ~((const merlin_word *)expected)[i];
+  for (i *= 8; i < size; ++i) ((unsigned char *)data)[i] = ~((const unsigned char *)expected)[i];
+}}
+static void merlin_guard(unsigned char *guard, size_t size) {{
+  unsigned char *end = guard + size;
+  for (; guard < end && (uintptr_t)guard % 8; ++guard) *guard = {execution.GUARD:#x};
+  for (; end - guard >= 8; guard += 8) *(merlin_word *)guard = {execution.GUARD * 0x0101010101010101:#x}u;
+  for (; guard < end; ++guard) *guard = {execution.GUARD:#x};
+}}
+static int merlin_same(const void *data, const void *expected, size_t size) {{
+  size_t i = 0;
+  for (; i < size / 8; ++i) if (((const merlin_word *)data)[i] != ((const merlin_word *)expected)[i]) return 0;
+  for (i *= 8; i < size; ++i) if (((const unsigned char *)data)[i] != ((const unsigned char *)expected)[i]) return 0;
+  return 1;
+}}"""
+
 
 def harness(dest, params, inputs, goldens, policy: FloatPolicy = FloatPolicy(), *, exact_float=False, warmup=False):
-    """Embed the captured bytes in the ELF. Compare integer and boolean outputs byte for byte, and
+    """Embed the captured bytes in the ELF. Compare integer and boolean outputs byte for byte (eight at a
+    time, and one element at a time only to count the wrong ones), and
     ``f32``/``f64`` outputs under ``policy`` (:func:`float_check`), as ``merlin.verification`` does.
 
     ``capture.bin`` holds the inputs and the expected outputs once; the ELF reads them with
@@ -51,7 +72,7 @@ def harness(dest, params, inputs, goldens, policy: FloatPolicy = FloatPolicy(), 
         raise ValueError("whole-phase grading needs at least one stored result")
     if _CLOCK not in execution.HARNESS:
         raise RuntimeError("merlin oot run's harness changed: whole-phase grading cannot place merlin_prepare()")
-    asm, declarations, checks, call, prepare_lines = [], [], [], [], []
+    asm, declarations, checks, call, prepare_lines = [], [WORDS], [], [], []
     held, guarded = [], []
     payload = dest / "capture.bin"
     with payload.open("wb") as stream:
@@ -88,15 +109,15 @@ def harness(dest, params, inputs, goldens, policy: FloatPolicy = FloatPolicy(), 
                     asm.extend([f".globl {symbol}", f"{symbol}:", f".zero {size}"])
                     declarations.append(f"extern unsigned char {symbol}[];")
                 prepare_lines.append(
-                    f"  for (size_t i = 0; i < {value.nbytes}; ++i) "
-                    f"{name}[i] = (unsigned char)~{name}_expected[i];\n"
-                    f"  for (size_t i = 0; i < {zone}; ++i) {before}[i] = {after}[i] = {execution.GUARD:#x};\n"
+                    f"  merlin_invert({name}, {name}_expected, {value.nbytes});\n"
+                    f"  merlin_guard({before}, {zone});\n  merlin_guard({after}, {zone});\n"
                 )
                 if value.dtype in FLOAT_CTYPES and not exact_float:
                     checks.append(float_check(name, value, policy))
                 else:
                     checks.append(
-                        f"  for (size_t i = 0; i < {value.size}; ++i)\n"
+                        f"  if (!merlin_same({name}, {name}_expected, {value.nbytes}))\n"
+                        f"   for (size_t i = 0; i < {value.size}; ++i)\n"
                         f"    for (size_t j = 0; j < {value.itemsize}; ++j) {{\n"
                         f"      size_t offset = i * {value.itemsize} + j;\n"
                         f"      if ({name}[offset] != {name}_expected[offset]) {{ ++bad; break; }}\n    }}\n"

@@ -108,6 +108,39 @@ def test_a_program_that_writes_outside_its_tensors_fails(harness, write, damage,
 
 
 @needs_cc
+@HARNESSES
+@pytest.mark.parametrize("wrong", [[], [0], [7], [8], [12], [0, 8, 12]], ids=str)
+def test_every_wrong_byte_of_a_result_is_counted(harness, wrong, tmp_path):
+    x = np.arange(-6, 7, dtype=np.int8)  # 13 bytes: one whole word and a part of the next
+    params = [Param("x", "i8", x.shape), Param("out", "i8", x.shape, output=True)]
+    flips = "".join(f"out[{i}] ^= 1;" for i in wrong)
+    forward = f"void forward(const int8_t *x, int8_t *out) {{ for (int i = 0; i < 13; i++) out[i] = x[i]; {flips} }}"
+    passed, _, detail = _grade(harness, tmp_path, params, [x], [x], forward)
+    assert passed is not bool(wrong) and (passed or f"{len(wrong)} output elements wrong" in detail)
+
+
+@needs_cc
+@pytest.mark.parametrize("left", range(13))
+def test_a_byte_that_the_program_never_writes_fails(left, tmp_path):
+    x = np.zeros(13, np.int8)
+    params = [Param("x", "i8", x.shape), Param("out", "i8", x.shape, output=True)]
+    forward = f"void forward(const int8_t *x, int8_t *out) {{ for (int i = 0; i < 13; i++) if (i != {left}) out[i] = x[i]; }}"
+    assert not _grade(phase.harness, tmp_path, params, [x], [x], forward)[0]
+
+
+@needs_cc
+@pytest.mark.parametrize("at", [0, 1, 6, 7, 8, 63, 127])
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_a_write_to_any_byte_of_a_guard_zone_is_found(side, at, tmp_path):
+    x = np.arange(13, dtype=np.int8)
+    params = [Param("x", "i8", x.shape), Param("out", "i8", x.shape, output=True)]
+    where = at - execution.guard_bytes(x) if side == "before" else x.size + at
+    forward = f"void forward(const int8_t *x, int8_t *out) {{ for (int i = 0; i < 13; i++) out[i] = x[i]; out[{where}] = 0; }}"
+    passed, _, detail = _grade(phase.harness, tmp_path, params, [x], [x], forward)
+    assert not passed and "wrote outside its result" in detail
+
+
+@needs_cc
 def test_a_program_that_writes_to_an_empty_result_fails(tmp_path):
     params = [Param("x", "i8", (2,)), Param("out", "i32", (0, 3), output=True)]
     x, empty = np.array([1, 2], np.int8), np.zeros((0, 3), np.int32)

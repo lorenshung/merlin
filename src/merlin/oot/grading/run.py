@@ -204,7 +204,10 @@ static uint64_t merlin_digest(const void *data, size_t size) {{
   return size % 8 ? merlin_mix(digest, rest) : digest;
 }}
 static int merlin_damaged(const unsigned char *guard, size_t size) {{
-  for (size_t i = 0; i < size; ++i) if (guard[i] != {GUARD:#x}) return 1;
+  const unsigned char *end = guard + size;
+  for (; guard < end && (uintptr_t)guard % 8; ++guard) if (*guard != {GUARD:#x}) return 1;
+  for (; end - guard >= 8; guard += 8) if (*(const merlin_word *)guard != {GUARD * 0x0101010101010101:#x}u) return 1;
+  for (; guard < end; ++guard) if (*guard != {GUARD:#x}) return 1;
   return 0;
 }}
 """

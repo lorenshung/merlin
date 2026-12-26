@@ -95,6 +95,13 @@ def test_only_the_clock_leaves_a_program_not_measured(shell):
     assert (saved["counts"], saved["not_measured"], saved["passed"]) == (verdict["counts"], [names[2]], False)
 
 
+def test_waiting_for_the_simulator_does_not_use_up_a_programs_time_limit(shell, monkeypatch):
+    monkeypatch.setenv(execution.JOBS_ENV, "4")
+    shell["option"] = {"concurrency": 1}
+    shell["functional"] = [f"sleep {LIMIT_S * 0.4}; {RIGHT}"] * 4  # the last one waits longer than the limit
+    assert [r.passed for r in shell["grade"](4).results] == [True] * 4
+
+
 def test_a_run_with_an_unmeasured_program_does_not_pass(shell):
     shell["functional"] = [RIGHT, HANG]
     report = shell["grade"](2)
