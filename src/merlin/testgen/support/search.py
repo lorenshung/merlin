@@ -256,13 +256,16 @@ def attempt(design, call, narrow, compute, held, *, form="raw", record=None):
     try:
         model, arrays = program(call, narrow, compute, form)
         args = tuple(torch.from_numpy(a.copy()) for a in arrays)
-        results, _ = eager(model, args)
+        results, source = eager(model, args)
         if form == "raw" and compute.is_floating_point and not all(torch.isfinite(v).all() for v in model.results(*args)):
             return "nonfinite_result"
         if form == "raw" and (foreign := {str(v.dtype) for v in results} - _result_types(held)):
             return "result_type:" + "+".join(sorted(foreign))
         stage = "export"
-        converted = convert(torch.export.export(model, args), args)
+        exported = torch.export.export(model, args)
+        if source == "pytorch_eager":
+            exported.module()(*args)
+        converted = convert(exported, args)
         if converted.opaque_calls:
             return "frontend_opaque:" + "+".join(sorted(converted.opaque_calls))
         converted.module.verify()

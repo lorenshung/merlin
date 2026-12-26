@@ -280,6 +280,13 @@ def test_a_clamped_program_clamps_a_result_of_any_wider_integer():
     assert record["written_as"].endswith("int8 -> int8") and record["exit"] == "scaled"
 
 
+def test_a_call_whose_type_the_exporter_gets_wrong_is_refused():
+    design = load_design("examples/designs/gemmini/spec")
+    call = Call("aten.threshold_backward.default", (Slot((17, 18)), Slot((17, 18), "index"), 0.5))
+    refused = attempt(design, call, torch.int8, torch.int32, (torch.int8, torch.int32), form="clamped")
+    assert refused == "export_refused:RuntimeError"
+
+
 def test_a_limit_whose_worker_is_lost_is_named(monkeypatch):
     from merlin.testgen.support import search as module
 
