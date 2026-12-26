@@ -267,6 +267,15 @@ for p in sys.argv[1:]:
 """
 
 
+def _readable(name: str, path: Path, deny: tuple[Path, ...]) -> Check:
+    """The task tells the author to read this input, so it has to exist and nothing may hide it."""
+    path = path.resolve()
+    hidden = next((p for p in deny if p == path or p in path.parents), None)
+    problem = "" if path.exists() else "does not exist"
+    return Check(f"the author can read {name}", "fail" if hidden or problem else "ok",
+                 f"{path} is hidden by {hidden}" if hidden else f"{path} {problem}".strip())
+
+
 def _sandbox_hides_inputs(config, deny: tuple[Path, ...]) -> Check:
     """Exercise sandbox denial for bound inputs and declared private artifacts."""
     from merlin.agent.architect import grader_inputs
@@ -476,6 +485,8 @@ def _config_checks(config, experiments, parallel: int) -> list[Check]:
                                 f"{timing.engine.name} · {timing.engine_build['state']}"))
         except (OSError, ValueError, ToolsMissing) as exc:
             checks.append(Check("cycle-approx engine", "fail", str(exc)))
+    deny = hidden_paths(config)
+    checks += [_readable(name, path, deny) for name, path in config.inputs.items()]
     for tier in config.tiers:
         hidden = any(
             tier.cwd.resolve() == p.resolve() or p.resolve() in tier.cwd.resolve().parents for p in c.deny_read

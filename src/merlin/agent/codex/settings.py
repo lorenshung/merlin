@@ -42,6 +42,8 @@ class CodexSettings:
     sandbox: str = "workspace-write"
     network: bool = False
     deny_read: tuple[Path, ...] = ()
+    # The task's own inputs outside the workspace, which the agent may read and not change.
+    read: tuple[Path, ...] = ()
     thread: str = "continue"
     ignore_user_config: bool = False
     config_overrides: tuple[str, ...] = ()
@@ -61,6 +63,7 @@ class CodexSettings:
             "sandbox": self.sandbox,
             "network": self.network,
             "deny_read": [str(p) for p in self.deny_read],
+            "read": [str(p) for p in self.read],
             "config_overrides": list(self.config_overrides),
             "tools": self.tools.fingerprint(),
             "helpers": self.helpers,

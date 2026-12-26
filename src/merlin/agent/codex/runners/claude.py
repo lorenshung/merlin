@@ -1,7 +1,8 @@
 """Run a turn with Claude Code: ``claude -p`` with the same sandbox rules as the Codex runners.
 
-Claude Code confines its file tools to the workspace (``--restricted``) and runs shell commands in its own
-sandbox, which hides ``deny_read`` and has no network. The broker is an MCP server outside that sandbox, as with
+Claude Code confines its file tools to the workspace and the task's input directories (``--restricted``,
+``--add-dir``) and runs shell commands in its own sandbox, which hides ``deny_read`` and has no network. No tool can
+change an input directory. The broker is an MCP server outside that sandbox, as with
 Codex. The author never sees the user's settings, memories or skills.
 
 Checked against Claude Code 2.1.357.
@@ -27,6 +28,8 @@ from merlin.agent.codex.turn import TurnOutcome, TurnRequest, TurnStatus, classi
 from merlin.agent.codex.version import binary
 
 # What an agent command may see of the launcher's environment, as Codex's "core" policy.
+# Claude Code asks for approval of a path it cannot resolve before the command runs, and nobody can approve here.
+PATHS = "Write each path outside the workspace in full in a shell command. One held in a variable is refused."
 CORE_ENV = ("HOME", "LANG", "LC_ALL", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "USER")
 
 
@@ -44,13 +47,13 @@ class ClaudeRunner:
     def sandbox(self) -> dict[str, Any]:
         s = self.settings
         denied = [*s.deny_read, claude_home(), *private_codex_files(codex_home())]
-        return {"sandbox": {
+        return {"permissions": {"deny": [f"Edit(/{p}/**)" for p in self._inputs]}, "sandbox": {
             "enabled": True,
             "failIfUnavailable": True,
             "autoAllowBashIfSandboxed": True,
             "allowUnsandboxedCommands": False,
             "filesystem": {"denyRead": [str(p.resolve()) for p in denied],
-                           "denyWrite": [] if self._writes else [str(self.workspace)]},
+                           "denyWrite": [str(p) for p in ([] if self._writes else [self.workspace]) + self._inputs]},
             "network": {"allowedDomains": ["*"] if s.network else []},
         }}  # fmt: skip
 
@@ -62,6 +65,10 @@ class ClaudeRunner:
                 command, args = "env", ["-C", str(server.cwd), command, *args]
             servers[server.name] = {"command": command, "args": args, "env": dict(server.env)}
         return {"mcpServers": servers}
+
+    @property
+    def _inputs(self) -> list[Path]:
+        return [p.resolve() for p in self.settings.read if p.is_dir()]
 
     @property
     def _writes(self) -> bool:
@@ -77,8 +84,10 @@ class ClaudeRunner:
             "--restricted", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
             "--permission-mode", "acceptEdits", "--permission-prompts", "none",
             "--settings", str(settings_path), "--mcp-config", str(mcp_path),
-            "--tools", ",".join(tools), "--append-system-prompt", self.instructions,
+            "--tools", ",".join(tools), "--append-system-prompt", f"{self.instructions}\n\n{PATHS}".strip(),
         ]  # fmt: skip
+        if self._inputs:
+            argv += ["--add-dir", *map(str, self._inputs)]
         if allowed:
             argv += ["--allowedTools", ",".join(allowed)]
         if s.model:

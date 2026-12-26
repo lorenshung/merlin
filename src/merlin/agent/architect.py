@@ -545,7 +545,7 @@ class Architect:
 
     def _sessions(self, state: RunState) -> dict[str, Session]:
         cfg = self.config
-        base = replace(cfg.codex, deny_read=self.deny)
+        base = replace(cfg.codex, deny_read=self.deny, read=tuple(cfg.inputs.values()))
         author_lowering = bool(cfg.oot and cfg.oot.author_lowering)
         guide_instructions, guide_records = self._optimization_guides()
         prompt_dir = self.run_dir / "prompts"

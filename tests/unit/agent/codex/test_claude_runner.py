@@ -52,6 +52,18 @@ def test_hidden_paths_network_and_tools_follow_the_settings(tmp_path, monkeypatc
     assert argv[argv.index("--allowedTools") + 1] == "mcp__merlin__oot_run"
 
 
+def test_the_task_inputs_can_be_read_and_not_changed(tmp_path):
+    spec, workspace = tmp_path / "spec", tmp_path / "workspace"
+    spec.mkdir()
+    runner = ClaudeRunner(CodexSettings(runner="claude", read=(spec, tmp_path / "missing")), workspace, "be careful")
+    argv = runner.build_argv(TurnRequest("p", None, tmp_path, 1), tmp_path / "s", tmp_path / "m")
+    assert argv[-2:] == ["--add-dir", str(spec)]
+    config = runner.sandbox()
+    assert config["sandbox"]["filesystem"]["denyWrite"] == [str(spec)]
+    assert config["permissions"]["deny"] == [f"Edit(/{spec}/**)"]
+    assert "in full" in argv[argv.index("--append-system-prompt") + 1]
+
+
 def test_a_read_only_role_cannot_edit(tmp_path):
     runner = ClaudeRunner(CodexSettings(runner="claude", sandbox="read-only"), tmp_path, "")
     assert runner.sandbox()["sandbox"]["filesystem"]["denyWrite"] == [str(tmp_path)]
