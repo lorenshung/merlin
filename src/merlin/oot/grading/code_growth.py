@@ -88,28 +88,23 @@ def check(repo: Path, *, design: Path | None = None, tools=None, jail=None, time
     sides = [tiles * tile + 1 for tiles in TILES]  # both end in a partial tile
     found = computations(loaded, manifest, design)
 
-    def measure(item):
-        name, side = item
+    def measure(name):
         with cpu_pool.slot(label=f"code growth {name}"):
-            return _size(repo, manifest, plan, found[name](side), tools, jail, timeout_s)
-
-    items = [(name, side) for name in found for side in sides]
-    sizes = dict(zip(items, execution.ordered(measure, items, execution.jobs_for(len(items), jobs)), strict=True))
-    checks = []
-    for name in found:
-        small, large = (sizes[name, side] for side in sides)
-        errors = [f"side {side}: {size}" for side, size in zip(sides, (small, large)) if isinstance(size, str)]
+            sizes = [_size(repo, manifest, plan, found[name](side), tools, jail, timeout_s) for side in sides]
+        errors = [f"side {side}: {size}" for side, size in zip(sides, sizes) if isinstance(size, str)]
         if errors:
             passed, detail = False, "; ".join(errors)
         else:
+            small, large = sizes
             passed = large <= LIMIT * small
             detail = (f"{small} bytes of instructions and constants where each dimension is {sides[0]}, and {large} where "
                       f"it is {sides[1]}: {large / small:.2f} times as many (limit {LIMIT})")
             if not passed:
                 detail += (". The code grows with the tensor (fix: put the repeated commands in counted loops, and compute "
                            "their addresses there instead of storing a table)")
-        checks.append({"name": f"code growth of {name}", "passed": passed, "detail": detail})
-    return checks
+        return {"name": f"code growth of {name}", "passed": passed, "detail": detail}
+
+    return execution.ordered(measure, found, execution.jobs_for(len(found), jobs))
 
 
 def add(verdict: dict, repo: Path, **options) -> None:
