@@ -307,8 +307,12 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
         return grading.decorate(0, verdict)
     result = grading.verdict_of(len(specs) - 1, None if baseline is None else 0)
     if limit_code_growth and not grading.reports[-1].build_error:
-        code_growth.add(result, Path(repo), design=design, tools=tools, timeout_s=timeout_s, jobs=jobs,
-                        jail=_jail((Path(bundle).resolve(), out, *private_inputs)) if sandbox else None)
+        checks = code_growth.check(Path(repo), design=design, tools=tools, timeout_s=timeout_s, jobs=jobs,
+                                   jail=_jail((Path(bundle).resolve(), out, *private_inputs)) if sandbox else None)
+        result["checks"] += checks
+        if failed := [check["name"] for check in checks if not check["passed"]]:
+            result["passed"] = False
+            result["summary"] += "; over the limit: " + ", ".join(failed)
     return result
 
 

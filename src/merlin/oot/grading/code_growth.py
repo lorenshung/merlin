@@ -107,15 +107,6 @@ def check(repo: Path, *, design: Path | None = None, tools=None, jail=None, time
     return execution.ordered(measure, found, execution.jobs_for(len(found), jobs))
 
 
-def add(verdict: dict, repo: Path, **options) -> None:
-    """Add the checks to a grading verdict, which fails if one of them does."""
-    found = check(repo, **options)
-    verdict["checks"] += found
-    if failed := [row["name"] for row in found if not row["passed"]]:
-        verdict["passed"] = False
-        verdict["summary"] += "; over the limit: " + ", ".join(failed)
-
-
 def _size(repo, manifest, plan, program, tools, jail, timeout_s) -> int | str:
     """The bytes that the compiled ``program`` loads into memory, without zeroed buffers, or why it has none."""
     with tempfile.TemporaryDirectory(prefix="merlin-oot-growth-", ignore_cleanup_errors=True) as work:
