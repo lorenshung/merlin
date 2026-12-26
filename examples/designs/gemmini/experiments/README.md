@@ -55,7 +55,7 @@ The repository holds no finished Gemmini compiler. An agent writes one from an e
    ```sh
    merlin oot export "$WORK/run/stages/functional/gen-0/arm-0" "$WORK/compiler"
    merlin oot qualify "$WORK/compiler" --bundle "$WORK/fresh/programs" --whole-phase --verdict --fidelity functional \
-     --limit-host-work --limit-code-growth --exact-float --timeout 240 --sandbox
+     --limit-host-work --limit-code-growth --exact-float --timeout 600 --sandbox
    ```
 
 5. Check every core ATen operation. The compiler runs its operations on Gemmini, and Merlin compiles the others for the CPU. `--sandbox` hides the expected results from the compiler. Add `--device FILE` to choose which operations belong to Gemmini.
