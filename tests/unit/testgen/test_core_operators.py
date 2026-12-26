@@ -68,7 +68,8 @@ def test_a_telling_call_goes_first():
     given = torch.arange(24.0)
     best = rank([given], [given + 1])
     assert not any(best[:4])
-    for inputs, outputs in (([given], [given / 0]), ([given.double()[:0]], [given[:0]]), ([given], [given * 0]),
+    zero = torch.zeros(())
+    for inputs, outputs in (([given], [zero]), ([given], [given / 0]), ([given.double()[:0]], [given[:0]]), ([given], [given * 0]),
                             ([given], [given]), ([given], [given.to(torch.int16) + 1])):
         assert any(rank(inputs, outputs)[:4]) and best < rank(inputs, outputs)
     assert best < rank([given[:4]], [given[:4] + 1])  # A small call shows less.

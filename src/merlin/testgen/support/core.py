@@ -124,7 +124,8 @@ def comparison(model, inputs):
 
 def rank(inputs, outputs):
     """Sort key of a call. The first four entries are what a telling call avoids: a type that Merlin does not admit or a
-    value that is not finite, a result that is empty or too large to run, a constant result, and an unchanged input."""
+    value that is not finite, a result that is empty or too large to run, a constant result or a lone zero, and an unchanged
+    input."""
     from m2m.bundle import mlir_dtype
 
     values = torch.cat([v.double().flatten() for v in outputs]) if outputs else torch.empty(0)
@@ -134,7 +135,7 @@ def rank(inputs, outputs):
     usable = (bool(values.isfinite().all() and given.isfinite().all())
               and all(mlir_dtype(v.numpy()) in ALLOWED_ELEMENTS for v in (*inputs, *outputs)))
     return (not usable, not values.numel() or elements > LARGE,
-            (values.numel() > 1 or not inputs) and values.unique().numel() == 1, same,
+            (values.numel() > 1 or not inputs or not values.any()) and values.unique().numel() == 1, same,
             bool(inputs) and given.unique().numel() < DISTINCT, elements < SMALL, elements)
 
 
