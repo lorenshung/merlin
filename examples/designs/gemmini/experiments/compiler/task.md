@@ -22,6 +22,7 @@ The hardware runs commands out of order with the host, and the functional simula
 
 - A fence follows the last command before `forward` returns. The harness adds its own fence, which does not count.
 - After a command stores to host memory, a fence comes before the host reads or writes those bytes, and before another command loads them. After a command loads from host memory, a fence comes before the host writes those bytes.
+- A load waits only until earlier loads are issued, not until they are finished. Between two loads into the same local rows comes a fence, or a command that uses those rows, unless both loads accumulate.
 - Every local access stays inside its memory, with all the rows and column blocks that it moves, and sets no row bits beyond the memory's depth.
 - Each command comes after the configuration it uses, and a preload comes before the first compute that needs it.
 

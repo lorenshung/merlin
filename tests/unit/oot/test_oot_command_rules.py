@@ -50,6 +50,41 @@ def test_a_correct_program_passes_and_each_fault_is_named():
     assert "row bits beyond its depth" in problem(events)
 
 
+MVIN, MVOUT = 2, 3
+OVERWRITE, ADD = 1 << 31, 3 << 30
+
+
+def move(funct, local, *, rows=16, cols=16):
+    insn = 0x7B | 3 << 12 | funct << 25
+    return {"op": "rocc", "pc": 0, "insn": insn, "rs1": 0x80400000, "rs2": rows << 48 | cols << 32 | local}
+
+
+def loaded(*events):
+    """The recorded program with ``events`` before its last fence."""
+    recorded = issued()
+    last = max(i for i, event in enumerate(recorded) if event["op"] == "fence")
+    return problem([*recorded[:last], {"op": "fence", "pc": 0}, *events, *recorded[last:]])
+
+
+def test_two_loads_into_the_same_rows_need_a_fence_unless_both_accumulate():
+    first, fence = move(MVIN, OVERWRITE | 32), {"op": "fence", "pc": 0}
+    unordered = "earlier load may still be writing"
+    assert unordered in loaded(first, move(MVIN, ADD | 32))
+    assert unordered in loaded(move(MVIN, ADD | 32), first)
+    assert unordered in loaded(first, move(MVIN, ADD | 40))
+    assert unordered in loaded(move(MVIN, 32), move(MVIN, 32))
+    assert loaded(first, fence, move(MVIN, ADD | 32)) is None
+    assert loaded(move(MVIN, ADD | 32), move(MVIN, ADD | 32)) is None
+    assert loaded(first, move(MVIN, ADD | 48)) is None
+    assert loaded(first, move(MVIN, 32)) is None
+
+
+def test_a_store_of_the_rows_orders_the_loads_around_it():
+    first, fence = move(MVIN, OVERWRITE | 32), {"op": "fence", "pc": 0}
+    store = move(MVOUT, OVERWRITE | 32) | {"rs1": 0x80500000}
+    assert loaded(first, store, move(MVIN, OVERWRITE | 32), fence) is None
+
+
 def test_a_failure_shows_no_value_that_the_program_stored():
     events = [e for e in issued() if e["op"] != "fence"]
     store = next(e for e in events if e.get("insn", 0) >> 25 == 3)

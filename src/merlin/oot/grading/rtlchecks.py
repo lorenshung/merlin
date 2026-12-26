@@ -787,6 +787,46 @@ def check_fence_before_return(trace: Trace, commands: list[Command], facts: RtlF
     return Check(cid, "error", "pass", "a fence follows the last command and every access that must wait for one")
 
 
+def check_load_order(commands: list[Command], events: list[dict], facts: RtlFacts, protocol: Protocol) -> Check:
+    """A load waits until earlier loads are issued, not until they are finished, so two loads can swap their writes."""
+    cid = "load_order"
+    data_bits = max(_row_bits(facts.scratchpad_rows), _row_bits(facts.accumulator_rows))
+    by_event = {c.event: c for c in commands}
+    filling, stride, hazards = {}, {}, []
+    for e, event in enumerate(events):
+        if event["op"] == "fence":
+            filling.clear()
+        if (c := by_event.get(e)) is None:
+            continue
+        if c.cls in protocol.strides.values():
+            stride[c.cls] = c.rs1 >> 16 & 0xFFFF
+        for operand in protocol.transfers.get(c.cls, ()):
+            value = c.rs1 if operand.register == "rs1" else c.rs2
+            addr, cols, count = value & 0xFFFFFFFF, value >> 32 & 0xFFFF, value >> 48 & 0xFFFF
+            if _garbage(addr, protocol, data_bits):
+                continue
+            step = stride.get(protocol.strides[c.cls], 0) if operand.blocks == "load" else facts.dim
+            space, first = addr >> protocol.acc_bit & 1, addr & (1 << data_bits) - 1
+            rows = [(space, first + block * step + i) for block in range(max(1, math.ceil(cols / facts.dim)))
+                    for i in range(count)]
+            if c.cls not in protocol.loads:
+                for row in rows:
+                    filling.pop(row, None)
+                continue
+            adds = bool(space and addr >> protocol.accumulate_bit & 1)
+            if earlier := next((filling[r][0] for r in rows if r in filling and not (adds and filling[r][1])), None):
+                hazards.append((earlier, c))
+            filling.update(dict.fromkeys(rows, (c, adds)))
+    if hazards:
+        earlier, later = hazards[0]
+        return Check(cid, "error", "fail", f"{len(hazards)} load(s) write local rows that an earlier load may still be "
+                     f"writing (first {later.cls} #{later.index} after {earlier.cls} #{earlier.index}), with no fence "
+                     "between", got={"commands": _where([later for _, later in hazards])},
+                     fix_hint="a load waits only until earlier loads are issued: put a fence, or a command that uses "
+                              "those rows, between two loads into the same rows unless both accumulate")  # fmt: skip
+    return Check(cid, "error", "pass", "every load into rows of an earlier load waits for it or adds to it")
+
+
 def check_output_store_coverage(trace: Trace, commands: list[Command], facts: RtlFacts, protocol: Protocol) -> Check:
     cid = "output_store_coverage"
     outputs = [p for p in trace.params if p["output"]]
