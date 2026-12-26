@@ -50,6 +50,9 @@ class ScriptedRunner:
         thread = request.thread_id or self.thread
         return TurnOutcome(status, thread, events, message, usage, total, duration_s=1.0, tool_calls=calls)
 
+    def confined(self, argv):
+        return ""  # no sandbox, so nothing is refused
+
     def close(self):
         self.closed = True
 

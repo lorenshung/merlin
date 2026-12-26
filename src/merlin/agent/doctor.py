@@ -27,8 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from merlin.agent.codex import version
+from merlin.agent.codex.confined import READ, codex_confined, results
 from merlin.agent.codex.overrides import cli_flags, helper_entries
-from merlin.agent.codex.sandbox import PERMISSION_PROFILE, permission_profile
 from merlin.agent.codex.settings import CodexSettings
 from merlin.agent.nodes import cpu
 from merlin.agent.nodes.tools import TOOLS, Transport, unavailable
@@ -134,15 +134,8 @@ def _broker() -> Check:
 
 def _in_sandbox(deny: tuple[Path, ...], code: str, *args: str) -> subprocess.CompletedProcess:
     """Run Python ``code`` under the agent's sandbox profile with ``deny`` hidden."""
-    flags = cli_flags(
-        [
-            (f"permissions.{PERMISSION_PROFILE}", permission_profile(CodexSettings(deny_read=deny))),
-            ("default_permissions", PERMISSION_PROFILE),
-        ]  # fmt: skip
-    )
     with tempfile.TemporaryDirectory() as ws:
-        return subprocess.run(["codex", "sandbox", *flags, "--", sys.executable, "-c", code, *args],
-                              cwd=ws, capture_output=True, text=True, timeout=60)  # fmt: skip
+        return codex_confined(CodexSettings(deny_read=deny), Path(ws), [sys.executable, "-c", code, *args])
 
 
 def _sandbox() -> Check:
@@ -257,15 +250,6 @@ PROBES: dict[str, Callable[[dict[str, Path], tuple[Path, ...]], Check]] = {
     "circt": _probe_circt, "cca": _probe_cca, "development": _probe_development,
 }
 
-_READ = """import os, sys
-for p in sys.argv[1:]:
-    try:
-        os.listdir(p) if os.path.isdir(p) else open(p, "rb").read(1)
-        print("READABLE", p)
-    except OSError as exc:
-        print(type(exc).__name__, p)
-"""
-
 
 def _readable(name: str, path: Path, deny: tuple[Path, ...]) -> Check:
     """The task tells the author to read this input, so it has to exist and nothing may hide it."""
@@ -274,6 +258,18 @@ def _readable(name: str, path: Path, deny: tuple[Path, ...]) -> Check:
     problem = "" if path.exists() else "does not exist"
     return Check(f"the author can read {name}", "fail" if hidden or problem else "ok",
                  f"{path} is hidden by {hidden}" if hidden else f"{path} {problem}".strip())
+
+
+def _claude_confined(config, deny: tuple[Path, ...], paths: Sequence[str]) -> tuple[str, str]:
+    """What a command of a Claude author reads of ``paths``, and the error if none ran. The audit asks the same way."""
+    from merlin.agent.codex.runners.claude import ClaudeRunner
+
+    settings = dataclasses.replace(config.codex, deny_read=deny, read=tuple(config.inputs.values()))
+    with tempfile.TemporaryDirectory() as ws:
+        try:
+            return ClaudeRunner(settings, Path(ws), "").confined([sys.executable, "-I", "-S", "-c", READ, *paths]), ""
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return "", f"{exc}\n{getattr(exc, 'stderr', None) or ''}"
 
 
 def _sandbox_hides_inputs(config, deny: tuple[Path, ...]) -> Check:
@@ -291,22 +287,26 @@ def _sandbox_hides_inputs(config, deny: tuple[Path, ...]) -> Check:
     paths = list(dict.fromkeys(str(path.resolve()) for path in declared if path.exists()))
     if not paths:
         return Check(name, "skip", "no bound input exists on this machine")
-    if shutil.which("codex") is None:
+    if config.codex.runner == "claude":
+        output, error = _claude_confined(config, deny, paths)
+    elif shutil.which("codex") is None:
         return Check(name, "skip", "codex CLI missing")
-    proc = _in_sandbox(deny, _READ, *paths)
-    results = dict(reversed(line.split(" ", 1)) for line in proc.stdout.splitlines() if " " in line)
-    leaked = [p for p in paths if results.get(p) == "READABLE"]
+    else:
+        proc = _in_sandbox(deny, READ, *paths)
+        output, error = proc.stdout, proc.stderr
+    found = results(output)
+    leaked = [p for p in paths if found.get(p) == "READABLE"]
     # A sandbox can replace a hidden parent with an empty mount. A child that
     # exists outside the sandbox is then reported missing by the read probe.
-    unclear = [p for p in paths if results.get(p) not in ("READABLE", "PermissionError")
-               and not (results.get(p) == "FileNotFoundError" and Path(p).exists()
+    unclear = [p for p in paths if found.get(p) not in ("READABLE", "EMPTY", "PermissionError")
+               and not (found.get(p) == "FileNotFoundError" and Path(p).exists()
                         and any(parent in Path(p).parents for parent in deny))]
     if leaked:
         return Check(name, "fail", f"readable: {', '.join(leaked)}")
     if unclear:
-        detail = "\n".join(f"{results.get(path, 'no result')}: {path}" for path in unclear)
-        if proc.stderr.strip():
-            detail += "\n" + proc.stderr.strip()[-300:]
+        detail = "\n".join(f"{found.get(path, 'no result')}: {path}" for path in unclear)
+        if error.strip():
+            detail += "\n" + error.strip()[-300:]
         return Check(name, "fail", detail)
     return Check(name, "ok", f"{len(paths)} paths inaccessible inside the sandbox")
 

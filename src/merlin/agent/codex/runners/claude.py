@@ -12,15 +12,19 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
+import tempfile
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from merlin.agent.codex.confined import TIMEOUT_S
 from merlin.agent.codex.events import AgentEvent, EventKind, Item, ItemKind, Usage, completed_items, count_tool_calls
 from merlin.agent.codex.runners.exec import KILL_GRACE_S, terminate
+from merlin.agent.codex.runners.one_command import model_asking_for
 from merlin.agent.codex.sandbox import codex_home, private_codex_files
 from merlin.agent.codex.settings import CodexSettings
 from merlin.agent.codex.transcript import TurnRecorder, clip
@@ -182,6 +186,21 @@ class ClaudeRunner:
             helper_threads=(result.get("subagent_stats") or {}).get("spawned", 0),
             usage_complete=usage is not None,
         )
+
+    def confined(self, argv: Sequence[str]) -> str:
+        with tempfile.TemporaryDirectory() as home, model_asking_for(shlex.join(argv)) as url:
+            settings_path, mcp_path = Path(home) / "settings.json", Path(home) / "mcp.json"
+            settings = self.sandbox()
+            settings["permissions"]["allow"] = ["Bash"]  # Nobody can approve a command here. The sandbox still holds it.
+            settings_path.write_text(json.dumps(settings))
+            mcp_path.write_text(json.dumps({"mcpServers": {}}))
+            env = self._env() | {"CLAUDE_CONFIG_DIR": home, "ANTHROPIC_BASE_URL": url, "ANTHROPIC_API_KEY": "local"}
+            request = TurnRequest("Run the command.", None, Path(home), TIMEOUT_S)
+            proc = subprocess.run(self.build_argv(request, settings_path, mcp_path), cwd=self.workspace, env=env,
+                                  input=request.prompt, capture_output=True, text=True, timeout=TIMEOUT_S, check=True)  # fmt: skip
+        reader = _Events()
+        events = [e for line in proc.stdout.splitlines() if line.startswith("{") for e in reader.read(json.loads(line))]
+        return "\n".join(item.output for item in completed_items(events) if item.kind is ItemKind.COMMAND)
 
     def close(self) -> None:
         pass

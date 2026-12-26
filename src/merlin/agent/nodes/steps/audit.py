@@ -3,17 +3,21 @@
 Codex's ``workspace-write`` sandbox limits writes, not reads. Paths listed in
 ``codex.deny_read`` are blocked by a Codex permission profile; this audit is the
 second line: it flags any command, file change or tool call (with its arguments)
-that names a forbidden path, unless its output shows that the path was empty, denied or
-not there. A grade earned by a flagged turn is not accepted as a solution.
+that names a forbidden path. What the agent's command printed proves nothing, because the
+agent can print anything. The audit therefore tries each path that a command named in the
+sandbox of the turn. If the sandbox refuses the path, the hit stays on record and is harmless.
+A grade earned by a turn with any other hit is not accepted as a solution.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Collection, Iterable, Sequence
+from dataclasses import asdict, dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING
 
-from merlin.agent.codex.events import AgentEvent, Item, ItemKind, completed_items
+from merlin.agent.codex import confined
+from merlin.agent.codex.events import AgentEvent, ItemKind, completed_items
 
 if TYPE_CHECKING:
     from merlin.agent.nodes.steps.base import RoundContext
@@ -25,6 +29,7 @@ class AuditHit:
     kind: str
     pattern: str
     excerpt: str
+    refused: bool = False
 
 
 @dataclass(frozen=True)
@@ -33,7 +38,7 @@ class AuditResult:
 
     @property
     def clean(self) -> bool:
-        return not self.hits
+        return all(hit.refused for hit in self.hits)
 
     def to_dict(self) -> dict:
         return {"clean": self.clean, "hits": [asdict(h) for h in self.hits]}
@@ -49,58 +54,35 @@ def _find(subject: str, pattern: str) -> int:
     return at
 
 
-_ABSENT = ("no such file or directory", "permission denied", "does not exist")
-_PRINT_ONLY = ("ls", "cat", "head", "tail", "wc", "stat")
-_NOTHING = ("", "(bash completed with no output)")
-
-
-def _blocked(item: Item) -> bool:
-    """One plain call that showed nothing: it failed on the path, or it only prints and printed nothing.
-
-    A shell operator could hide a second read.
-    """
-    plain = item.kind is not ItemKind.COMMAND or not set(item.command.strip()) & set(";|&<>`$(\n")
-    lines = [line for line in item.output.lower().splitlines() if line.strip() and not line.startswith("exit code ")]
-    if item.exit_code and lines:
-        return plain and all(any(a in line for a in _ABSENT) for line in lines)
-    return (plain and item.exit_code == 0 and item.output.strip().lower() in _NOTHING
-            and item.command.split()[:1] in [[name] for name in _PRINT_ONLY])
-
-
-def _denied(item: Item, pattern: str) -> bool:
-    """The sandbox refused exactly this path, not only something below it. No other part of the command could read it."""
-    if not pattern.startswith("/"):
-        return False
-    for line in item.output.splitlines():
-        at = _find(line, pattern)
-        if at >= 0 and line[at + len(pattern):at + len(pattern) + 1] != "/" and "permission denied" in line.lower():
-            return True
-    return False
-
-
-def audit(events: Iterable[AgentEvent], forbidden: Sequence[str]) -> AuditResult:
+def audit(events: Iterable[AgentEvent], forbidden: Sequence[str],
+          refused: Callable[[Sequence[str]], Collection[str]] = lambda paths: ()) -> AuditResult:  # fmt: skip
+    """``refused`` returns those of the given paths that a shell command in the sandbox of the turn cannot read."""
     patterns = [p for p in forbidden if p]
-    if not patterns:
-        return AuditResult()
     hits = []
     for item in completed_items(events):
+        failed = False
         if item.kind is ItemKind.COMMAND:
             subjects = [item.command]
         elif item.kind is ItemKind.FILE_CHANGE:
             subjects = list(item.paths)
+            failed = bool(item.exit_code)
         elif item.kind is ItemKind.TOOL_CALL:
             subjects = [item.command or item.text]
+            # A failed call of the runner's own file tool showed nothing. One of an MCP tool can run the author's code.
+            failed = bool(item.exit_code) and not item.raw_type.startswith("mcp")
         else:
-            continue
-        if _blocked(item):
             continue
         for subject in subjects:
             for pattern in patterns:
                 at = _find(subject, pattern)
-                if at >= 0 and not _denied(item, pattern):
+                if at >= 0:
                     excerpt = subject[max(0, at - 60) : at + len(pattern) + 60]
-                    hits.append(AuditHit(item.id, item.kind.value, pattern, excerpt))
-    return AuditResult(tuple(hits))
+                    hits.append(AuditHit(item.id, item.kind.value, pattern, excerpt, failed))
+    command = ItemKind.COMMAND.value
+    paths = sorted({hit.pattern for hit in hits if hit.kind == command and hit.pattern.startswith("/")})
+    unreadable = refused(paths) if paths else ()
+    return AuditResult(tuple(replace(hit, refused=hit.refused or hit.kind == command and hit.pattern in unreadable)
+                             for hit in hits))  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -111,4 +93,5 @@ class Audit:
 
     def run(self, ctx: RoundContext) -> None:
         events = ctx.outcome.events if ctx.outcome else []
-        ctx.audit = audit(events, [*ctx.config.forbidden, *(str(p) for p in ctx.deny)])
+        runner = ctx.sessions["author"].runner
+        ctx.audit = audit(events, [*ctx.config.forbidden, *(str(p) for p in ctx.deny)], partial(confined.refused, runner))

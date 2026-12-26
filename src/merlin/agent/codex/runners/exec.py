@@ -18,8 +18,10 @@ import signal
 import subprocess
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
+from merlin.agent.codex.confined import codex_confined
 from merlin.agent.codex.events import AgentEvent, EventKind, ItemKind, completed_items, count_tool_calls, from_exec_json
 from merlin.agent.codex.helpers import add_helpers
 from merlin.agent.codex.overrides import cli_flags, config_entries, toml_value
@@ -166,6 +168,9 @@ class CodexExecRunner:
             # Helpers die with the process, so everything they did falls in this turn.
             add_helpers(outcome, codex_home(), started_at)
         return outcome
+
+    def confined(self, argv: Sequence[str]) -> str:
+        return codex_confined(self.settings, self.workspace, argv).stdout
 
     def close(self) -> None:
         pass

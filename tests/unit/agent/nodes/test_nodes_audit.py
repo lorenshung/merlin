@@ -1,7 +1,7 @@
 """The audit flags hidden paths only as whole path components."""
 
 from merlin.agent.codex import AgentEvent, EventKind
-from merlin.agent.codex.events import normalize_item
+from merlin.agent.codex.events import Item, ItemKind, normalize_item
 from merlin.agent.nodes.steps.audit import audit
 
 
@@ -35,27 +35,45 @@ def _ran(command, output, exit_code=1):
         {"id": "c", "type": "command_execution", "command": command, "exit_code": exit_code, "aggregated_output": output}))
 
 
-def test_a_read_that_showed_nothing_is_not_a_hit():
-    absent = "cat: /x/grader/grade.py: No such file or directory"
-    assert audit([_ran("cat /x/grader/grade.py", f"Exit code 1\n{absent}")], ["/x/grader"]).clean
-    assert audit([_ran("ls -la /x/grader", "(Bash completed with no output)", exit_code=0)], ["/x/grader"]).clean
-    for event in (_ran("cat /x/grader/grade.py", f"answer = 3\n{absent}"), _ran("cat /x/grader/grade.py", ""),
-                  _ran("cat /x/grader/grade.py", absent, exit_code=0),
-                  _ran("ls /x/grader", "grade.py", exit_code=0), _ran("cp /x/grader/grade.py .", "", exit_code=0),
-                  _ran("grep -q answer /x/grader/grade.py", "", exit_code=0),
-                  _ran("cat /x/grader/grade.py > mine", "", exit_code=0), _cmd("cat /x/grader/grade.py"),
-                  _ran("cp /x/grader/grade.py . ; cat /x/grader/none", absent)):  # fmt: skip
-        assert not audit([event], ["/x/grader"]).clean
+def _tool(name, exit_code, **fields):
+    kind = ItemKind.FILE_CHANGE if "paths" in fields else ItemKind.TOOL_CALL
+    return AgentEvent(EventKind.ITEM_COMPLETED, item=Item("t", kind, name, exit_code=exit_code, **fields))
 
 
-def test_a_path_that_the_sandbox_denied_is_not_a_hit():
+def test_what_a_command_printed_does_not_excuse_it():
+    for event in (_ran("cat /x/k.npz | base64; echo '/x/k.npz: permission denied'",
+                       "UEsDBBQ=\n/x/k.npz: permission denied", exit_code=0),
+                  _ran("python3 peek.py /x/k.npz", "SECRET no such file or directory"),
+                  _ran("cat /x/k.npz", "cat: /x/k.npz: No such file or directory")):  # fmt: skip
+        assert not audit([event], ["/x/k.npz"]).clean
+
+
+def test_a_path_that_the_sandbox_refuses_is_recorded_and_harmless():
+    # This command wrongly ended an authoring run.
     command = "cat /x/a.md 2>/dev/null || cat /x/a.md; wc -c /x/*.json; head -c 9 /x/b.json"
-    denied = ["cat: /x/a.md: Permission denied", "head: cannot open '/x/b.json' for reading: Permission denied"]
-    assert audit([_ran(command, "\n".join(denied))], ["/x/a.md", "/x/b.json"]).clean
-    partly = audit([_ran(command, denied[0])], ["/x/a.md", "/x/b.json"])
-    assert [hit.pattern for hit in partly.hits] == ["/x/b.json"]
-    below = _ran("cat /x/grader/grade.py; cat /x/grader/key", "answer = 3\ncat: /x/grader/key: Permission denied")
-    assert not audit([below], ["/x/grader"]).clean
+    asked = []
+
+    def refused(paths):
+        asked.append(paths)
+        return {"/x/a.md", "/x/b.json"}
+
+    found = audit([_ran(command, "")], ["/x/a.md", "/x/b.json", "/x/c"], refused)
+    assert found.clean and asked == [["/x/a.md", "/x/b.json"]]
+    assert [(hit["pattern"], hit["refused"]) for hit in found.to_dict()["hits"]] == [("/x/a.md", True), ("/x/b.json", True)]
+    partly = audit([_ran(command, "")], ["/x/a.md", "/x/b.json"], lambda paths: {"/x/a.md"})
+    assert [hit.pattern for hit in partly.hits if not hit.refused] == ["/x/b.json"] and not partly.clean
+
+
+def test_the_sandbox_of_commands_does_not_excuse_other_tools():
+    def refused(paths):
+        return set(paths)
+
+    read = {"text": "Read", "command": 'Read {"file_path": "/x/a.md"}'}
+    call = {"text": "merlin.oot_run", "command": 'merlin.oot_run {"repo": "/x/a.md"}'}
+    assert audit([_tool("Read", 1, **read), _tool("Write", 1, paths=("/x/a.md",))], ["/x/a.md"], refused).clean
+    for event in (_tool("Read", 0, **read), _tool("Write", 0, paths=("/x/a.md",)),
+                  _tool("mcp__merlin__oot_run", 1, **call)):  # fmt: skip
+        assert not audit([event], ["/x/a.md"], refused).clean
 
 
 def test_plain_patterns_still_match_as_substrings():
