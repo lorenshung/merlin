@@ -727,12 +727,12 @@ class Program(torch.nn.Module):
 
 
 class Clamped(Program):
-    """The same call, whose results of type ``compute`` are clamped and cast to narrow integers without a float."""
+    """The same call, whose wider integer results are clamped and cast to narrow integers without a float."""
 
     def forward(self, *inputs):
         limits = torch.iinfo(self.narrow)
-        results = [r.clamp(limits.min, limits.max).to(self.narrow) if r.dtype == self.compute else r
-                   for r in self.results(*inputs)]
+        results = [r if r.is_floating_point() or r.dtype in (torch.bool, self.narrow)
+                   else r.clamp(limits.min, limits.max).to(self.narrow) for r in self.results(*inputs)]
         return results[0] if len(results) == 1 else tuple(results)
 
 

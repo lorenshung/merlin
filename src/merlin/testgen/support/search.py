@@ -194,14 +194,21 @@ def program(call, narrow, compute, form="raw"):
     ``raw`` reads narrow integers and returns integers, ``returned`` reads ``compute`` integers and returns what
     PyTorch does, and ``boundary`` reads and returns floats that stand for narrow integers. ``wide`` reads ``compute``
     integers in the wide slots and narrow ones in the others, and returns what PyTorch does. ``clamped`` reads the same
-    and returns narrow integers.
+    and returns narrow integers. Its narrow inputs are small enough that a tenth of the results are not clamped.
     """
     import torch
 
     from merlin.testgen.support.registry import Clamped, FloatBoundary, Program, Typed
 
     if form == "clamped":
-        return Clamped(call, narrow, compute), inputs(call, torch.iinfo(narrow).bits, torch.iinfo(compute).bits)
+        model, limits = Clamped(call, narrow, compute), torch.iinfo(narrow)
+        arrays = inputs(call, limits.bits, torch.iinfo(compute).bits)
+        for shift in range(limits.bits):
+            smaller = [a >> shift if a.dtype.itemsize * 8 == limits.bits else a for a in arrays]
+            results = torch.cat([r.flatten() for r in model.results(*map(torch.from_numpy, smaller))])
+            if ((results > limits.min) & (results < limits.max)).float().mean() >= 0.1:
+                return model, smaller
+        return model, arrays
     if form == "wide":
         return Typed(call), inputs(call, torch.iinfo(narrow).bits, torch.iinfo(compute).bits)
     if form == "boundary":
@@ -613,22 +620,20 @@ def search(design, overloads=None, *, jobs=None, sites=()):
 def limit_witnesses(design, found):
     """For each mapping and exit, the ways that the first probed call able to crosses a hardware limit.
 
-    A call that returns a rounded float of a wide integer is a group of its own, because its result has every bit.
+    A call that returns a float it had to round is a group of its own for each input type, because its result has every
+    bit.
 
     An operator with a tile mapping holds an operand in local memory, so each one of these crosses the limits itself.
     PyTorch crashes on some longer calls, so they run apart, and a group that lost its worker is tried again call by call.
     Returns the witnesses, and the calls whose worker was lost then too.
     """
-    import torch
-
-    bits = probe_types(design)
-    wide = bits and getattr(torch, f"int{bits[1]}")
     groups = {}
     for call, compute, record in found:
         tiled = call.overload if record["mapping"] in design.software["mappings"] else None
-        whole = record if record.get("form") == "returned" and rounded(record) and compute == wide else None
+        whole = record if (record.get("form") in ("returned", "boundary") and rounded(record)
+                           and "extreme" not in record) else None
         if call.source != "workload" and "empty" not in record:
-            groups.setdefault((record["mapping"], record["exit"], tiled, bool(whole)), []).append((call, compute, whole))
+            groups.setdefault((record["mapping"], record["exit"], tiled, whole and (record["form"], str(compute))), []).append((call, compute, whole))
     run = partial(isolated, partial(_crossings, design), jobs=cpu_pool.capacity(), timeout=300)
     witnesses, lost = [], []
     for (key, calls), result in zip(groups.items(), run(list(groups.items())), strict=True):
@@ -657,7 +662,8 @@ def _crossings(design, group):
         for limited in _limit_calls(design, call):
             if not 0 < elements(limited, compute) <= LIMIT_ELEMENTS:
                 continue
-            result = attempt(design, limited, narrow, compute, (narrow, wide), form="returned" if whole else "raw", record=whole)
+            result = attempt(design, limited, narrow, compute, (narrow, wide), form=whole["form"] if whole else "raw",
+                             record=whole)
             if not isinstance(result, str) and result["past"] and [result["mapping"], result["exit"]] == mapped:
                 crossed |= not tiled or any(":input" in limit for limit in result["past"])
                 found.append((limited, compute, result | {"tiled": tiled}))

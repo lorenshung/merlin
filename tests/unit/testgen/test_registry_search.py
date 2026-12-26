@@ -250,12 +250,14 @@ def test_the_suite_holds_a_tiny_and_a_huge_scalar_whose_result_saturates():
         assert abs(tiny) * held < 1 and huge > held
 
 
-def test_wide_integers_are_scaled_to_floats_by_each_class_and_beyond_a_store():
+def test_rounded_floats_come_from_each_class_of_scalar_and_from_tensors_beyond_a_store():
     design = load_design("examples/designs/gemmini/spec")
     kept, _ = _telling(design, search(design, ["aten.mul.Scalar"], jobs=1))
     floats = [(call, record) for call, compute, record in kept if record["form"] == "returned" and compute == torch.int32]
+    past = {(record["form"], compute) for call, compute, record in kept
+            if "scratchpad:input0" in record["past"] and math.frexp(call.args[1])[0] != 0.5}
     assert {scalar for scalar in CLASSES if isinstance(scalar, float)} <= {call.args[1] for call, _ in floats}
-    assert any("scratchpad:input0" in record["past"] and math.frexp(call.args[1])[0] != 0.5 for call, record in floats)
+    assert past >= {("returned", torch.int8), ("returned", torch.int32), ("boundary", torch.float32)}
 
 
 def test_a_sum_with_a_wide_input_is_kept_with_an_integer_clamp():
@@ -268,6 +270,14 @@ def test_a_sum_with_a_wide_input_is_kept_with_an_integer_clamp():
     (result,), _ = eager(model, tuple(map(torch.from_numpy, arrays)))
     total = arrays[0].astype(np.int64) + arrays[1].astype(np.int64) @ arrays[2]
     assert result.dtype == np.int8 and np.array_equal(result, np.clip(total.astype(np.int32), -128, 127))
+    assert 0.1 <= np.mean(abs(result.astype(int) * 2 + 1) < 255) < 1
+
+
+def test_a_clamped_program_clamps_a_result_of_any_wider_integer():
+    design = load_design("examples/designs/gemmini/spec")
+    call = Call("aten.sum.dim_IntList", (Slot((17, 18)), (1,)))
+    record = attempt(design, call, torch.int8, torch.int32, (torch.int8, torch.int32), form="clamped")
+    assert record["written_as"].endswith("int8 -> int8") and record["exit"] == "scaled"
 
 
 def test_a_limit_whose_worker_is_lost_is_named(monkeypatch):

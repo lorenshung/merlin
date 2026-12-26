@@ -446,7 +446,7 @@ def _proves(call, record):
     mapped = record["mapping"], record["exit"]
     scales = record.get("scales", ())
     rounds = rounded(record)
-    returned = record["written_as"] if record["form"] == "returned" else None
+    returned = record["written_as"] if record["form"] in ("returned", "boundary") else None
     return {("computes", *mapped, record["inputs"], tuple(record.get("ranks", ())),
              tuple(min(n, 2) for n in record.get("terms", ())),
              tuple(max(-2, min(w, 2)) for w in record.get("weights", ())),
