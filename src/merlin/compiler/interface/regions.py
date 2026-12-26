@@ -26,6 +26,7 @@ from xdsl.ir import Block
 from xdsl.ir import Region as Body
 from xdsl.ir.affine import AffineDimExpr, AffineExpr, AffineMap
 
+from merlin.compiler.frontend import ir
 from merlin.compiler.interface import InterfaceError
 from merlin.compiler.interface.structured import _tensor_map
 from merlin.compiler.lower.quant.anchored import Scalar
@@ -64,7 +65,11 @@ class RegionRefused(InterfaceError):
 
 @dataclass(frozen=True)
 class Linear:
-    """``rows`` sums in row-major order. Terms are sorted by row and merged, with no zero weights."""
+    """``rows`` sums in row-major order. Terms are sorted by row and merged, with no zero weights.
+
+    With ``n`` inputs, operand ``n + a * n + b`` multiplies element ``i`` of input ``a`` by element ``j`` of input ``b``,
+    at column ``i * size(b) + j``.
+    """
 
     rows: int
     row: np.ndarray
@@ -72,6 +77,12 @@ class Linear:
     column: np.ndarray
     weight: np.ndarray
     constant: np.ndarray
+
+    def inputs(self, count):
+        """The inputs that some term reads."""
+        operand = np.unique(self.operand)
+        products = np.divmod(operand[operand >= count] - count, count)
+        return {*operand[operand < count].tolist(), *np.concatenate(products).tolist()}
 
 
 @dataclass(frozen=True)
@@ -189,6 +200,8 @@ def _merge(terms):
     _bounded(terms.shape[1])
     if terms.size:
         row, operand, column, weight = terms
+        if math.prod(float(part.max()) + 1 for part in (row, operand, column)) >= 2.0**63:
+            raise RegionRefused("oversize")
         key = (row * (operand.max() + 1) + operand) * (column.max() + 1) + column
         if (key[1:] <= key[:-1]).any():
             order = np.argsort(key, kind="stable")
@@ -466,8 +479,8 @@ def _wrapping(design):
 
 
 class _Decoder:
-    def __init__(self, design, block):
-        self.design = design
+    def __init__(self, design, block, products):
+        self.design, self.products = design, products
         self.exits = {name: binding for mapping in design.software.get("region_mappings", {})
                       for name, binding in design.software.get("readout_bindings", {}).get(mapping, {}).items()}
         self.sums = set(_wrapping(design))
@@ -483,6 +496,9 @@ class _Decoder:
             rows = np.arange(_size(arg.type))
             terms = np.stack((rows, np.full_like(rows, operand), rows, np.ones_like(rows)))
             self.env[arg] = _Value(terms, np.zeros(rows.size, _storage(self.inputs[operand])))
+        self.sizes = np.array([_size(arg.type) for arg in block.args], np.int64)
+        largest = np.multiply.outer(self.low, self.low).ravel()
+        self.low, self.high = np.append(self.low, -largest), np.append(self.high, largest)
 
     def interval(self, value):
         """Each row's smallest and largest sum over all input values. NaN when an input is not an integer."""
@@ -546,7 +562,7 @@ class _Decoder:
             if value.known and name != "arith.divf":
                 value, factor = factor, value
             if not factor.known:
-                raise RegionRefused("product_of_inputs", op)
+                return self.settle(self.product(value, factor, op), element, op)
             if name == "arith.divf":
                 divisor = factor.constant.astype(np.float64)
                 if not (np.abs(np.frexp(divisor)[0]) == 0.5).all():
@@ -597,6 +613,20 @@ class _Decoder:
         size, before = np.bincount(to, gain * extent * busy, rows), np.bincount(to, error, rows)
         bound = before + 2 * scaling * size + adding * ((1 + scaling) * size + before)
         return _with_scalings(summed, shared, np.where(adding > 0, bound * (1 + 2.0**-20), before))
+
+    def product(self, left, right, op):
+        count, nest = len(self.inputs), op.parent_op()
+        if (not self.products or op.name != "arith.muli" or nest is None or not ir.has_matmul_maps(nest)
+                or any(value.constant.any() or (value.terms[1] >= count).any() or (np.diff(value.terms[0]) == 0).any()
+                       for value in (left, right))):
+            raise RegionRefused("product_of_inputs", op)
+        other = np.zeros((3, right.constant.size), np.int64)
+        other[:, right.terms[0]] = right.terms[1:]
+        scaled = _times(left, other[2])
+        row, operand, column, weight = scaled.terms
+        second, at, _ = other[:, row]
+        return replace(scaled, terms=np.stack(
+            (row, count + operand * count + second, column * self.sizes[second] + at, weight)))
 
     def extract(self, op, source, indices):
         if not all(index.known for index in indices):
@@ -859,15 +889,15 @@ class _Decoder:
         return (value.tail is None and not value.wraps and not value.shift
                 and isinstance(element, FixedBitwidthType) and element.bitwidth % 8 == 0
                 and (isinstance(element, IntegerType) or value.constant.dtype == _storage(element))
-                and all(self.inputs[i] == element for i in np.unique(operand))
+                and all(i < len(self.inputs) and self.inputs[i] == element for i in np.unique(operand))
                 and bool((weight == 1).all()) and bool((row[1:] > row[:-1]).all()) and not value.constant[row].any())
 
 
-def decode(design, block):
+def decode(design, block, *, products=True):
     """The regions a pure tensor body computes, one per result. Raises ``RegionRefused``."""
     op = None
     try:
-        decoder = _Decoder(design, block)
+        decoder = _Decoder(design, block, products)
         for op in block.ops:
             if op is not block.last_op:
                 decoder.env.update(zip(op.results, decoder.run(op), strict=True))
@@ -893,8 +923,10 @@ def check(design, name, regions, input_types):
         linear, binding = region.linear, design.software["readout_bindings"][name].get(region.exit)
         if binding is None or region.relu and "relu_after_narrow" not in binding:
             raise RegionRefused("undeclared_exit", detail=f"{name} {region.exit}")
+        if "products" not in row and (linear.operand >= len(input_types)).any():
+            raise RegionRefused("product_of_inputs", detail=name)
         formats = {IntegerType(_bits(design, fmt)) for fmt in row["inputs"]}
-        if any(_element(input_types[operand]) not in formats for operand in np.unique(linear.operand)):
+        if any(_element(input_types[operand]) not in formats for operand in linear.inputs(len(input_types))):
             raise RegionRefused("input_format", detail=name)
         low, high = row["weights"]
         if not _within(linear.weight, (low, high)):

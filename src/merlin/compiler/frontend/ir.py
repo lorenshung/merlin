@@ -175,6 +175,11 @@ def _fp32_product(op, *, rank):
             and tuple(end.operands) == (add.result,))
 
 
+def has_matmul_maps(op: Any) -> bool:
+    return (op.name == "linalg.generic" and _maps(op) in _MATMUL_MAPS
+            and _iterators(op) == ["parallel"] * (len(_iterators(op)) - 1) + ["reduction"])
+
+
 def integer_contraction(op: Any) -> bool:
     return integer_contraction_derivation(op) is not None
 
@@ -187,10 +192,7 @@ def integer_contraction_derivation(op: Any) -> dict | None:
         return None
     if [element_type(v.type) for v in (*op.inputs, op.outputs[0])] != ["i8", "i8", "i32"]:
         return None
-    rank = len(_iterators(op))
-    if _maps(op) not in _MATMUL_MAPS or _iterators(op) != ["parallel"] * (rank - 1) + ["reduction"]:
-        return None
-    if not is_zero_splat(op.outputs[0]):
+    if not has_matmul_maps(op) or not is_zero_splat(op.outputs[0]):
         return None
     equation = _signed_dot_body(op.body.block)
     if equation is None:
