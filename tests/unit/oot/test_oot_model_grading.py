@@ -482,6 +482,15 @@ def test_a_sample_says_how_many_phases_it_left_out(tmp_path, fake, phases, monke
     assert not counts.keys() & graded("every")["metrics"].keys()
 
 
+def test_a_work_limit_runs_every_smaller_phase_and_names_the_others(tmp_path, fake, phases, monkeypatch):
+    work = dict(zip(phases, (10, 30, 20), strict=True))
+    monkeypatch.setattr(phase, "_cost", lambda p: work[p.name])
+    limited = phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / "o", sims=fake["sims"], tools=_tools(),
+                                  max_work=20)
+    assert [check["name"] for check in limited["checks"]] == [phases[0], phases[2]] and limited["passed"]
+    assert limited["metrics"]["larger_phases"] == [phases[1]] and "; 1 larger phases not run" in limited["summary"]
+
+
 def test_a_whole_phase_baseline_measures_and_never_fails(tmp_path, fake, phases):
     result = phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / "o", sims=fake["sims"],
                                  tools=_tools(), baseline=fake["repos"]["slow"])  # fmt: skip

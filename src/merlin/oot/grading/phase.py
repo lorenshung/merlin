@@ -249,10 +249,11 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
     fails never fails the candidate. Phases go to ``<out>/phase-<i>``, or ``<out>/candidate/phase-<i>``
     and ``<out>/baseline/phase-<i>`` with a baseline; ``out`` must be empty or new. ``compile_only``
     compiles and links every phase (forbidden instructions included) and executes none (:class:`CompileOnly`).
-    ``count`` grades that many phases, drawn with ``seed`` (default: :func:`~merlin.oot.grading.probe.eval_seed`)
-    from those that take at most ``max_work`` multiply-accumulates and tensor elements. ``program`` names one phase,
-    or is a set of names. ``limit_code_growth`` adds the checks of :func:`merlin.oot.grading.code_growth.check`. With
-    ``sandbox``, ``private_inputs`` are hidden from compiles too.
+    ``max_work`` leaves out the phases that take more multiply-accumulates and tensor elements, and the verdict
+    names them. ``count`` grades that many of the others, drawn with ``seed`` (default:
+    :func:`~merlin.oot.grading.probe.eval_seed`). ``program`` names one phase, or is a set of names.
+    ``limit_code_growth`` adds the checks of :func:`merlin.oot.grading.code_growth.check`. With ``sandbox``,
+    ``private_inputs`` are hidden from compiles too.
     """
     seed = None if count is None else eval_seed(seed)
     if paired and baseline is None:
@@ -261,7 +262,7 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
     if fixed and limit_code_growth:
         raise ValueError("qualified phase timing does not measure code growth")
     if fixed and (baseline is not None or paired or compile_only or unpinned or program is not None or count is not None
-                  or baseline_receipt is not None and qualify_baseline):
+                  or max_work or baseline_receipt is not None and qualify_baseline):
         raise ValueError("qualified phase timing measures a complete bundle on pinned Annotated Spike")
     fallback = "cycle-approx" if (paired or fixed) and fidelity is None and engine is None else fidelity
     if fixed:
@@ -440,13 +441,14 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
     phases = [p for p in prepare(chosen) if wanted is None or p.name in wanted]
     if not phases:
         raise ValueError(f"no captured phase matching {program!r}")
+    total, large = len(phases), [p.name for p in phases if max_work and _cost(p) > max_work]
+    phases = [p for p in phases if p.name not in large]
+    if not phases:
+        raise ValueError(f"no phase takes at most {max_work} multiply-accumulates and elements")
     sample = {}
     if count is not None:
-        small = [i for i, p in enumerate(phases) if not max_work or _cost(p) <= max_work]
-        if not small:
-            raise ValueError(f"no phase takes at most {max_work} multiply-accumulates and elements")
-        sample = {"phases_total": len(phases), "phases_eligible": len(small), "max_macs": max_work}
-        phases = [phases[i] for i in sorted(random.Random(seed).sample(small, min(count, len(small))))]
+        sample = {"phases_total": total, "phases_eligible": len(phases), "max_macs": max_work}
+        phases = [phases[i] for i in sorted(random.Random(seed).sample(range(len(phases)), min(count, len(phases))))]
         sample["phases_chosen"] = len(phases)
     digest = hashlib.sha256((admitted.path / "bundle.json").read_bytes()).hexdigest()
     cases = [Program("forward", _forward(phase), {}, "whole_phase", design=design, bundle=admitted, captured=phase,
@@ -488,6 +490,9 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
             result = result | {"summary": f"{ok}/{len(result['checks'])} phases compile and link (not executed)",
                                "metrics": {k: v for k, v in result["metrics"].items() if k not in timed}
                                | {"compile_only": True}}  # fmt: skip
+        if large:
+            result["metrics"]["larger_phases"] = large
+            result["summary"] += f"; {len(large)} larger phases not run"
         if sample:
             result["metrics"] |= sample
             bound = f" (--max-macs {max_work})" if max_work else ""
