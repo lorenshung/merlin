@@ -450,39 +450,6 @@ def test_only_the_chosen_phases_are_prepared(tmp_path, fake, phases, monkeypatch
     assert prepared == [1, 0]
 
 
-def test_a_sample_of_phases_follows_the_seed_and_fits_the_bundle(tmp_path, fake, phases, monkeypatch, capsys):
-    def sampled(out, seed, count):
-        report = phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / out, sims=fake["sims"],
-                                     tools=_tools(), count=count, seed=seed)
-        return [check["name"] for check in report["checks"]]
-
-    chosen = [sampled(f"s{seed}", seed, 1) for seed in range(8)]
-    assert sampled("again", 3, 1) == chosen[3] and {name for names in chosen for name in names} == set(phases)
-    assert sampled("all", 3, len(phases) + 5) == list(phases)
-    with raises(ValueError, contains="no phase takes at most 1 "):
-        phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / "none", sims=fake["sims"], tools=_tools(),
-                            count=1, max_work=1)
-    monkeypatch.setenv("MERLIN_EVAL_SEED", "3")
-    assert sampled("eval", None, 1) == chosen[3]
-    assert cli.main(["qualify", str(fake["repos"]["fast"]), "--bundle", str(BUNDLE), "--phases", "1", "--verdict"]) == 2
-    assert "--phases requires --whole-phase" in capsys.readouterr().err
-
-
-def test_a_sample_says_how_many_phases_it_left_out(tmp_path, fake, phases, monkeypatch):
-    costs = dict(zip(phases, (10, 20, 30), strict=True))
-    monkeypatch.setattr(phase, "_cost", lambda found: costs[found.name])
-
-    def graded(out, **options):
-        return phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / out, sims=fake["sims"], tools=_tools(),
-                                   **options)
-
-    result = graded("some", count=1, seed=3, max_work=20)
-    counts = {"phases_total": 3, "phases_eligible": 2, "phases_chosen": 1, "max_macs": 20}
-    assert counts.items() <= result["metrics"].items()
-    assert "1 of 3 phases drawn, 2 eligible (--max-macs 20)" in result["summary"]
-    assert not counts.keys() & graded("every")["metrics"].keys()
-
-
 def test_a_work_limit_runs_every_smaller_phase_and_names_the_others(tmp_path, fake, phases, monkeypatch):
     work = dict(zip(phases, (10, 30, 20), strict=True))
     monkeypatch.setattr(phase, "_cost", lambda p: work[p.name])
@@ -490,6 +457,9 @@ def test_a_work_limit_runs_every_smaller_phase_and_names_the_others(tmp_path, fa
                                   max_work=20)
     assert [check["name"] for check in limited["checks"]] == [phases[0], phases[2]] and limited["passed"]
     assert limited["metrics"]["larger_phases"] == [phases[1]] and "; 1 larger phases not run" in limited["summary"]
+    with raises(ValueError, contains="no phase takes at most 1 "):
+        phase.qualify_phase(fake["repos"]["fast"], BUNDLE, out=tmp_path / "none", sims=fake["sims"], tools=_tools(),
+                            max_work=1)
 
 
 def test_a_whole_phase_baseline_measures_and_never_fails(tmp_path, fake, phases):

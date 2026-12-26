@@ -12,7 +12,6 @@ import hashlib
 import json
 import math
 import os
-import random
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -27,7 +26,7 @@ from merlin.oot.engines import NotMeasured
 from merlin.oot.grading import code_growth, command_rules, forbidden, host_work, measurement, versions
 from merlin.oot.grading.input import design_path
 from merlin.oot.grading import run as execution
-from merlin.oot.grading.probe import Program, _jail, eval_seed
+from merlin.oot.grading.probe import Program, _jail
 from merlin.oot.repository.composition import resolve
 from merlin.verification import reference
 from merlin.verification.numerical import FloatPolicy, load_program
@@ -226,10 +225,9 @@ def _oracle(exact_float: bool) -> str:
     return f"stored outputs per captured phase: {rule}"
 
 
-def _default_out(bundle: Path, engine, fidelity, seed=None) -> Path:
+def _default_out(bundle: Path, engine, fidelity) -> Path:
     digest = hashlib.sha256((load_bundle(bundle).path / "bundle.json").read_bytes()).hexdigest()
-    return execution.default_out(f"phase-{engine or fidelity or 'cycle-accurate'}",
-                                 int(digest[:8], 16) if seed is None else seed)
+    return execution.default_out(f"phase-{engine or fidelity or 'cycle-accurate'}", int(digest[:8], 16))
 
 
 def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fidelity=None, sandbox=False, out=None,
@@ -237,8 +235,7 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
                   jobs: int | None = None, priority: int | None = None, baseline=None,
                   compile_only: bool = False, placement_evidence: bool = False, paired: bool = False,
                   baseline_receipt=None, qualify_baseline=False, runtime_evidence=False,
-                  limit_host_work=False, exact_float=False, count: int | None = None, seed: int | None = None,
-                  limit_code_growth=False, max_work: int | None = None,
+                  limit_host_work=False, exact_float=False, limit_code_growth=False, max_work: int | None = None,
                   private_inputs: tuple[Path, ...] = ()) -> dict:  # fmt: skip
     """Compile every prepared phase of ``bundle`` whole, run it on its stored inputs and compare each result.
 
@@ -250,18 +247,16 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
     and ``<out>/baseline/phase-<i>`` with a baseline; ``out`` must be empty or new. ``compile_only``
     compiles and links every phase (forbidden instructions included) and executes none (:class:`CompileOnly`).
     ``max_work`` leaves out the phases that take more multiply-accumulates and tensor elements, and the verdict
-    names them. ``count`` grades that many of the others, drawn with ``seed`` (default:
-    :func:`~merlin.oot.grading.probe.eval_seed`). ``program`` names one phase, or is a set of names.
+    names them. ``program`` names one phase, or is a set of names.
     ``limit_host_work`` applies the limits of :mod:`merlin.oot.grading.host_work` to each program that ``bundle`` does not
     mark ``host_only``, and the verdict counts the others by reason.
     ``limit_code_growth`` adds the checks of :func:`merlin.oot.grading.code_growth.check`. With ``sandbox``,
     ``private_inputs`` are hidden from compiles too.
     """
-    seed = None if count is None else eval_seed(seed)
     if paired and baseline is None:
         raise ValueError("paired measurement requires a baseline")
     fixed = baseline_receipt is not None or qualify_baseline
-    if fixed and (baseline is not None or paired or compile_only or unpinned or program is not None or count is not None
+    if fixed and (baseline is not None or paired or compile_only or unpinned or program is not None
                   or max_work or limit_code_growth or baseline_receipt is not None and qualify_baseline):
         raise ValueError("qualified phase timing measures a complete bundle on pinned Annotated Spike")
     fallback = "cycle-approx" if (paired or fixed) and fidelity is None and engine is None else fidelity
@@ -271,7 +266,7 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
         if baseline_receipt:
             baseline_receipt = Path(baseline_receipt).resolve(strict=True)
             check_qualified_baseline(bundle, baseline_receipt, design=design)
-    out = Path(out or _default_out(Path(bundle), engine, fallback, seed)).resolve()
+    out = Path(out or _default_out(Path(bundle), engine, fallback)).resolve()
     specs = [str(repo)] if baseline is None else [str(baseline), str(repo)]
     if paired:
         specs = [f"baseline={baseline}", f"candidate={repo}"]
@@ -280,8 +275,7 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
                     timeout_s=timeout_s, isa=isa, tools=tools, unpinned=unpinned, sims=sims, design=design, keep=keep,
                     jobs=jobs, priority=priority, places=places, compile_only=compile_only,
                     placement_evidence=placement_evidence, runtime_evidence=runtime_evidence, paired=paired, warm=fixed,
-                    limit_host_work=limit_host_work, exact_float=exact_float, count=count, seed=seed,
-                    max_work=max_work,
+                    limit_host_work=limit_host_work, exact_float=exact_float, max_work=max_work,
                     private_inputs=(*private_inputs, *([Path(baseline_receipt).resolve()] if baseline_receipt else [])))  # fmt: skip
     if fixed:
         from merlin.oot.grading import panel
@@ -335,8 +329,7 @@ def grade(specs: list[str], bundle: Path, *, program=None, engine=None, fidelity
           places: list[Path] | None = None, compile_only: bool = False,
           placement_evidence: bool = False, paired: bool = False, warm=False,
           runtime_evidence: bool = False, limit_host_work: bool = False, exact_float: bool = False,
-          count: int | None = None, seed: int | None = None, max_work: int | None = None,
-          private_inputs=()) -> versions.Grading:  # fmt: skip
+          max_work: int | None = None, private_inputs=()) -> versions.Grading:  # fmt: skip
     """Grade every version ``specs`` names (``[LABEL=]PATH[@REV]``) on the whole phases of ``bundle``, in one pool.
 
     Each phase's stored inputs and outputs are read once, when the first version builds it, and let
@@ -349,15 +342,14 @@ def grade(specs: list[str], bundle: Path, *, program=None, engine=None, fidelity
     """
     if engine is None and fidelity is None:
         fidelity = "cycle-approx" if paired else "cycle-accurate"
-    seed = None if count is None else eval_seed(seed)
-    out = Path(out or _default_out(Path(bundle), engine, fidelity, seed)).resolve()
+    out = Path(out or _default_out(Path(bundle), engine, fidelity)).resolve()
     if not paired and out.is_dir() and any(out.iterdir()):
         raise FileExistsError(f"whole-phase output must be empty: {out}")
     options = dict(program=program, engine=engine, fidelity=fidelity, sandbox=sandbox, timeout_s=timeout_s, isa=isa,
                    tools=tools, unpinned=unpinned, sims=sims, design=design, keep=keep, jobs=jobs, priority=priority,
                    places=places, compile_only=compile_only, placement_evidence=placement_evidence,
                    runtime_evidence=runtime_evidence, limit_host_work=limit_host_work,
-                   exact_float=exact_float, count=count, seed=seed, max_work=max_work, paired=paired, warm=warm,
+                   exact_float=exact_float, max_work=max_work, paired=paired, warm=warm,
                    private_inputs=private_inputs)  # fmt: skip
 
     def run_grading():
@@ -415,7 +407,7 @@ class CompileOnly:
 def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fidelity, sandbox, timeout_s, isa, tools,
            unpinned, sims, design, keep, jobs, priority, places, compile_only=False,
            placement_evidence=False, runtime_evidence=False, limit_host_work=False, exact_float=False,
-           count=None, seed=None, max_work=None, paired=False, warm=False, private_inputs=()) -> versions.Grading:  # fmt: skip
+           max_work=None, paired=False, warm=False, private_inputs=()) -> versions.Grading:  # fmt: skip
     manifests, choice = versions.engine_for(found_versions, fidelity=fidelity, engine=engine, tools=tools,
                                             unpinned=unpinned, sims=sims, design=design)  # fmt: skip
     runner = CompileOnly(choice.engine) if compile_only else choice.engine
@@ -445,15 +437,10 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
     phases = [p for p in prepare(chosen) if wanted is None or p.name in wanted]
     if not phases:
         raise ValueError(f"no captured phase matching {program!r}")
-    total, large = len(phases), [p.name for p in phases if max_work and _cost(p) > max_work]
+    large = [p.name for p in phases if max_work and _cost(p) > max_work]
     phases = [p for p in phases if p.name not in large]
     if not phases:
         raise ValueError(f"no phase takes at most {max_work} multiply-accumulates and elements")
-    sample = {}
-    if count is not None:
-        sample = {"phases_total": total, "phases_eligible": len(phases), "max_macs": max_work}
-        phases = [phases[i] for i in sorted(random.Random(seed).sample(range(len(phases)), min(count, len(phases))))]
-        sample["phases_chosen"] = len(phases)
     digest = hashlib.sha256((admitted.path / "bundle.json").read_bytes()).hexdigest()
     cases = [Program("forward", _forward(phase), {}, "whole_phase", design=design, bundle=admitted, captured=phase,
                      warmup=paired or warm, exact_float=exact_float)
@@ -471,7 +458,7 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
         lane_out = Path(places[n]).resolve() if places is not None else out / version.label
         if not paired:
             lane_out.mkdir(parents=True, exist_ok=True)
-        report = execution.RunReport.chosen(choice, seed or 0, [dict(d) for d in described], str(lane_out))
+        report = execution.RunReport.chosen(choice, 0, [dict(d) for d in described], str(lane_out))
         if compile_only:
             report.engine, report.fidelity, report.engine_build, report.engine_choice = runner.name, None, None, None
         lane = versions.Lane(version, manifest, resolve(version.repo), list(cases), report, lane_out, costs=costs,
@@ -497,10 +484,6 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
         if large:
             result["metrics"]["larger_phases"] = large
             result["summary"] += f"; {len(large)} larger phases not run"
-        if sample:
-            result["metrics"] |= sample
-            bound = f" (--max-macs {max_work})" if max_work else ""
-            result["summary"] += f"; {len(phases)} of {sample['phases_total']} phases drawn, {sample['phases_eligible']} eligible{bound}"
         if limit_host_work:
             reasons = Counter(phase.program.record["host_only"] for phase in phases if "host_only" in phase.program.record)
             result["metrics"]["host_only"] = {"programs": reasons.total(), "reasons": dict(sorted(reasons.items()))}
