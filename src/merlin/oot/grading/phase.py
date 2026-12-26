@@ -262,10 +262,8 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
     if paired and baseline is None:
         raise ValueError("paired measurement requires a baseline")
     fixed = baseline_receipt is not None or qualify_baseline
-    if fixed and limit_code_growth:
-        raise ValueError("qualified phase timing does not measure code growth")
     if fixed and (baseline is not None or paired or compile_only or unpinned or program is not None or count is not None
-                  or max_work or baseline_receipt is not None and qualify_baseline):
+                  or max_work or limit_code_growth or baseline_receipt is not None and qualify_baseline):
         raise ValueError("qualified phase timing measures a complete bundle on pinned Annotated Spike")
     fallback = "cycle-approx" if (paired or fixed) and fidelity is None and engine is None else fidelity
     if fixed:
