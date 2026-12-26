@@ -16,7 +16,7 @@ The repository holds no finished Gemmini compiler. An agent writes one from an e
 
    ```sh
    patch -d "$SPIKE_TIMING/examples/gemmini" -p1 < examples/designs/gemmini/sims/libgemmini-rounding.patch
-   (cd "$SPIKE_TIMING/examples/gemmini" && python build.py)
+   python "$SPIKE_TIMING/examples/gemmini/build.py" --build-dir "$MERLIN_EXT_SPIKE_TIMING"
    merlin oot sims --target gemmini --repin spike
    merlin oot sims --target gemmini --repin verilator
    ```
