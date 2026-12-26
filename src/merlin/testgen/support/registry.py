@@ -360,7 +360,7 @@ def _uneven(call):
             yield reshaped(i, shape[-1:])
 
 
-def _telling_values(argument, value, rank, rng, place=0, lists=0):
+def _telling_values(argument, value, rank, rng, place, lists):
     """Other values for one argument, the ``place``-th of its call and preceded by ``lists`` lists of integers.
 
     Numbers fall by half from one list to the next, so that a window is larger than its stride, and that than its padding.

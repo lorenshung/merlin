@@ -465,9 +465,7 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
                              dests=[lane_out / f"phase-{i}" for i in range(len(phases))],
                              shares=list(range(len(phases))), prunes=False)  # fmt: skip
         lane.finish = _settle(lane, phases, policy, keep or paired or warm, placement_evidence=placement_evidence,
-                              runtime_evidence=runtime_evidence,
-                              host_limit=(limits, runner, tools, timeout_s, isa) if limit_host_work else None,
-                              rules=(rules, runner, tools, timeout_s, isa) if rules else None)
+                              runtime_evidence=runtime_evidence, limits=limits, rules=rules, rerun=(runner, tools, timeout_s, isa))
         lanes.append(lane)
 
     def materials(index: int) -> tuple[list, None, list]:  # read when the first version builds the phase
@@ -661,10 +659,10 @@ def _placement_evidence(placement: dict, timing: dict, elf_sha256: str) -> dict:
     }
 
 
-def _settle(lane, phases, policy, keep: bool, *, placement_evidence=False, runtime_evidence=False, host_limit=None,
-            rules=None):
+def _settle(lane, phases, policy, keep: bool, *, placement_evidence, runtime_evidence, limits, rules, rerun):
     """A lane's ``finish``: the outcome takes its phase's name, fails on a forbidden instruction in its compile,
     and its directory is tidied at once (:func:`tidy`)."""
+    engine, tools, timeout, isa = rerun
 
     def finish(index: int, outcome: execution.Outcome) -> None:
         outcome.program = phases[index].name
@@ -672,13 +670,11 @@ def _settle(lane, phases, policy, keep: bool, *, placement_evidence=False, runti
         forbidden.fail_outcome(outcome, directory / "compile", policy, lane.plan)
         if runtime_evidence:
             require_device_work(outcome)
-        if host_limit and outcome.passed and "host_only" not in phases[index].program.record:
-            limits, engine, tools, timeout, isa = host_limit
+        if limits and outcome.passed and "host_only" not in phases[index].program.record:
             _limit_host_work(outcome, phases[index], limits, engine,
                              tools or execution.Tools.find(repo=lane.version.repo), timeout, isa)
         if rules and outcome.passed:
-            declared, engine, tools, timeout, isa = rules
-            _check_commands(outcome, declared, engine, tools or execution.Tools.find(repo=lane.version.repo), timeout, isa)
+            _check_commands(outcome, rules, engine, tools or execution.Tools.find(repo=lane.version.repo), timeout, isa)
         if placement_evidence and outcome.passed:
             def read(path):
                 return json.loads(path.read_text()) if path.is_file() else {}

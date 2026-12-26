@@ -252,15 +252,8 @@ PROBES: dict[str, Callable[[dict[str, Path], tuple[Path, ...]], Check]] = {
 }
 
 
-def _readable(name: str, path: Path, deny: tuple[Path, ...]) -> Check:
-    from merlin.agent.architect import input_problem
-
-    problem = input_problem(path, deny)
-    return Check(f"the author can read {name}", "fail" if problem else "ok", problem or str(path))
-
-
 def _claude_confined(config, deny: tuple[Path, ...], paths: Sequence[str]) -> tuple[str, str]:
-    """What a command of a Claude author reads of ``paths``, and the error if none ran. The audit asks the same way."""
+    """What a command of a Claude author reads of ``paths``, and the error if none ran."""
     from merlin.agent.codex.runners.claude import ClaudeRunner
 
     settings = dataclasses.replace(config.codex, deny_read=deny, read=tuple(config.inputs.values()))
@@ -454,7 +447,7 @@ def _config(path: Path, levels: Sequence[int] = ()) -> list[Check]:
 
 
 def _config_checks(config, experiments, parallel: int) -> list[Check]:
-    from merlin.agent.architect import hidden_paths, resolve_grant
+    from merlin.agent.architect import hidden_paths, input_problem, resolve_grant
 
     checks = [Check("config", "ok", f"{config.name}: loop {config.loop}")]
     try:
@@ -486,7 +479,9 @@ def _config_checks(config, experiments, parallel: int) -> list[Check]:
         except (OSError, ValueError, ToolsMissing) as exc:
             checks.append(Check(f"{level} engine", "fail", str(exc)))
     deny = hidden_paths(config)
-    checks += [_readable(name, path, deny) for name, path in config.inputs.items()]
+    for name, path in config.inputs.items():
+        problem = input_problem(path, deny)
+        checks.append(Check(f"the author can read {name}", "fail" if problem else "ok", problem or str(path)))
     for tier in config.tiers:
         hidden = any(
             tier.cwd.resolve() == p.resolve() or p.resolve() in tier.cwd.resolve().parents for p in c.deny_read

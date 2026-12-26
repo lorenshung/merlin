@@ -321,8 +321,6 @@ def _probe(design, types, item):
     """
     from merlin.testgen.support.registry import CLASSES, accept, extremes, rescaled, resized, tile_axes, widened
 
-    import torch
-
     _, calls = item
     narrow, wide, _ = types
     found, reasons, refused, tried, left = [], Counter(), Counter(), 0, {}
@@ -359,7 +357,7 @@ def _probe(design, types, item):
                                     sum(1 in slot.shape for slot in witness[0].slots()), -_kind(witness[2])[-1]))
     told = _tell_apart(design, types, found[0][0], reasons) if found else []
     first = found[0][0] if found else None
-    for scalars in (CLASSES, *zip(extremes(torch.iinfo(wide).bits))) if found else ():
+    for scalars in (CLASSES, *zip(extremes(probe_types(design)[1]))) if found else ():
         for name, scalar, call in rescaled(first, scalars):
             for compute in accept(call, types, Counter()):
                 found += [(call, compute, record | {"scalar" if scalars is CLASSES else "extreme": (name, scalar)})
@@ -431,7 +429,7 @@ def _options(design, types, calls, reasons):
 
 
 def _differ(call, other, narrow, compute):
-    """Whether PyTorch gives the two calls different results on the same inputs. Calls with other inputs differ."""
+    """Whether PyTorch gives the two calls different results on the same inputs."""
     import torch
 
     if [slot.shape for slot in call.slots()] != [slot.shape for slot in other.slots()]:
@@ -601,7 +599,7 @@ def search(design, overloads=None, *, jobs=None, sites=()):
     return outcomes
 
 
-def limit_witnesses(design, found, jobs=None):
+def limit_witnesses(design, found):
     """For each mapping and exit, the ways that the first probed call able to crosses a hardware limit.
 
     An operator with a tile mapping holds an operand in local memory, so each one of these crosses the limits itself.
@@ -613,7 +611,7 @@ def limit_witnesses(design, found, jobs=None):
         tiled = call.overload if record["mapping"] in design.software["mappings"] else None
         if call.source != "workload" and "empty" not in record:
             groups.setdefault((record["mapping"], record["exit"], tiled), []).append((call, compute))
-    run = partial(isolated, partial(_crossings, design), jobs=jobs or cpu_pool.capacity(), timeout=300)
+    run = partial(isolated, partial(_crossings, design), jobs=cpu_pool.capacity(), timeout=300)
     witnesses, lost = [], []
     for (key, calls), result in zip(groups.items(), run(list(groups.items())), strict=True):
         for call, one in zip(calls, run([(key, [call]) for call in calls])) if isinstance(result, str) else [(None, result)]:

@@ -57,15 +57,15 @@ def test_doctor_checks_the_local_mechanisms(tmp_path):
     assert "GRADE" in names["cpu allowance"].detail and "MERLIN_CPU_PRIORITY" in names["cpu allowance"].detail
 
 
-def test_doctor_refuses_an_input_that_the_author_cannot_read(tmp_path):
-    from merlin.agent.doctor import _readable
+def test_an_input_that_the_author_cannot_read_in_full_is_a_problem(tmp_path):
+    from merlin.agent.architect import input_problem
 
     spec = tmp_path / "design/spec"
     spec.mkdir(parents=True)
-    assert _readable("DESIGN", spec, (tmp_path / "other",)).status == "ok"
-    assert _readable("DESIGN", spec, (tmp_path / "design",)).status == "fail"
-    assert _readable("DESIGN", tmp_path / "missing", ()).status == "fail"
-    assert _readable("DESIGN", tmp_path, (spec,)).status == "fail"  # part of the input is hidden
+    assert input_problem(spec, (tmp_path / "other",)) is None
+    assert "is hidden by" in input_problem(spec, (tmp_path / "design",))
+    assert "does not exist" in input_problem(tmp_path / "missing", ())
+    assert "which is hidden" in input_problem(tmp_path, (spec,))
 
 
 def test_doctor_proves_the_helper_setting_and_the_cli_pin(tmp_path):
