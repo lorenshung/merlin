@@ -1,9 +1,11 @@
 """The audit asks the sandbox of the runner in use which paths it refuses."""
 
 import shutil
+from types import SimpleNamespace
 
 import pytest
 
+from merlin.agent import doctor
 from merlin.agent.codex import CodexSettings, create_runner
 from merlin.agent.codex.confined import refused
 
@@ -19,6 +21,18 @@ def test_the_runners_real_sandbox_refuses_what_it_hides(tmp_path, runner, cli):
     settings = CodexSettings(runner=runner, deny_read=(tmp_path / "grader", tmp_path / "notes.md"))
     author = create_runner(settings, tmp_path / "workspace", "")
     assert refused(author, [*hidden, str(tmp_path / "open"), str(tmp_path / "open/data")]) == set(hidden)
+
+
+def test_the_doctor_asks_the_sandbox_of_a_claude_author(tmp_path):
+    if shutil.which("claude") is None:
+        pytest.skip("claude is not installed")
+    (tmp_path / "grader").mkdir()
+    (tmp_path / "grader/key").write_text("text")
+    config = SimpleNamespace(private_inputs=(tmp_path / "grader",), tool_inputs=(), inputs={}, baseline_receipts=None,
+                             comparison_baseline=None, native_target=None, oot=None, codex=CodexSettings(runner="claude"))
+    assert doctor._sandbox_hides_inputs(config, (tmp_path / "grader",)).status == "ok"
+    leaked = doctor._sandbox_hides_inputs(config, ())
+    assert leaked.status == "fail" and leaked.detail.startswith("readable")
 
 
 def test_a_try_that_does_not_run_refuses_nothing(tmp_path):
