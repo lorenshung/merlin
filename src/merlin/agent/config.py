@@ -316,7 +316,7 @@ class RunConfig:
         """The ``merlin oot`` arguments of the gate that grades all of ``operator_programs``, which they name by path."""
         for tier in self.tiers:
             argv = tier.argv
-            if (tier.final or tier.advisory or tier.measure or "--phases" in argv
+            if (tier.final or tier.advisory or tier.measure or {"--phases", "--max-macs"} & set(argv)
                     or not {"merlin.oot", "--bundle-env"} <= set(argv)):
                 continue
             programs = config_env(argv[argv.index("--bundle-env") + 1])
