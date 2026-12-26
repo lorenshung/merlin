@@ -146,7 +146,30 @@ def test_host_reads_before_the_fence_are_found(facts):
     fence = next(i for i, e in enumerate(trace.events) if e["op"] == "fence")
     trace.events.append(trace.events.pop(fence))  # the bias is added before the fence
     message = failing(trace, facts)["fence_before_return"].message
-    assert "host access(es) to an output while MVOUT" in message and "no fence follows" not in message
+    assert "host access(es) to memory that MVOUT" in message and "no fence follows" not in message
+
+
+def test_only_the_bytes_that_a_command_uses_need_a_fence(facts):
+    trace = recorded("matmul_bias_0_2x5x5")
+    store = commands(trace, facts, "MVOUT")[0]
+    at = trace.events.index(store)
+    load = commands(trace, facts, "MVIN")[0]
+
+    def verdict(*events):
+        changed = copy.deepcopy(trace)
+        changed.events[at + 1:at + 1] = events
+        return statuses(changed, facts)["fence_before_return"]
+
+    row = (store["rs2"] >> 32 & 0xFFFF) * 4  # an int32 row
+    host = {"op": "store", "pc": 0, "size": 4}
+    assert verdict({**host, "addr": store["rs1"] + row - 4}) == "fail"
+    assert verdict({**host, "addr": store["rs1"] - 4}) == "pass"
+    assert verdict({**host, "op": "load", "addr": load["rs1"]}) == "pass"
+    assert verdict({**host, "addr": load["rs1"]}) == "fail"
+    assert verdict({"op": "fence", "pc": 0}, {**host, "addr": store["rs1"]}) == "pass"
+    reload = {**load, "rs1": store["rs1"]}
+    assert verdict(reload) == "fail"
+    assert verdict({"op": "fence", "pc": 0}, reload) == "pass"
 
 
 def test_a_missing_store_configuration_is_found(facts):

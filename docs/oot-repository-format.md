@@ -199,7 +199,7 @@ Recipe admission accepts whole contracts keyed by design and recipe digest, or t
 | `merlin oot run REPO --fidelity functional --seed 7` | Execution of a linked harness against independent outputs |
 | `merlin oot offload REPO` | Evidence that product results depend on accelerator commands |
 | `merlin oot rtl-checks REPO --gate fence_before_return,output_store_coverage` | Trace checks against the design's command and storage rules |
-| `merlin oot qualify REPO --bundle BUNDLE --whole-phase` | Whole captured phases against their saved inputs and outputs |
+| `merlin oot qualify REPO --bundle BUNDLE --whole-phase` | Whole captured phases against their saved inputs and outputs. On functional Spike, also the order, fence and local-address rules of the design's `rtl-checks.json` for the commands that each phase issues |
 | `merlin oot qualify REPO --bundle BUNDLE --sites all --max-macs 0` | Contraction sites on captured operands |
 | `merlin oot sims --target gemmini --check` | Available engines and build pin status |
 

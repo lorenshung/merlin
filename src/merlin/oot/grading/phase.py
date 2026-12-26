@@ -23,7 +23,7 @@ from merlin.common import cache
 from merlin.compiler.frontend import ir
 from merlin.contracts import load_design
 from merlin.oot.engines import NotMeasured
-from merlin.oot.grading import forbidden, host_work, measurement, versions
+from merlin.oot.grading import command_rules, forbidden, host_work, measurement, versions
 from merlin.oot.grading.input import design_path
 from merlin.oot.grading import run as execution
 from merlin.oot.grading.probe import Program, _jail, eval_seed
@@ -396,6 +396,9 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
     if limit_host_work and (compile_only or runner.driver != "spike"):
         raise ValueError("the host work limit requires execution on functional Spike")
     limits = host_work.limits(load_design(design_path(runner.option.target, design))) if limit_host_work else None
+    rules = None  # only functional Spike logs the commands
+    if not compile_only and runner.driver == "spike":
+        rules = command_rules.declared(runner.option.target, design)
     if places is not None and len(places) != len(found_versions):
         raise ValueError(f"{len(places)} output directories for {len(found_versions)} versions")
     admitted = load_bundle(bundle)
@@ -435,7 +438,8 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
                              shares=list(range(len(phases))), prunes=False)  # fmt: skip
         lane.finish = _settle(lane, phases, policy, keep or paired or warm, placement_evidence=placement_evidence,
                               runtime_evidence=runtime_evidence,
-                              host_limit=(limits, runner, tools, timeout_s, isa) if limit_host_work else None)
+                              host_limit=(limits, runner, tools, timeout_s, isa) if limit_host_work else None,
+                              rules=(rules, runner, tools, timeout_s, isa) if rules else None)
         lanes.append(lane)
 
     def materials(index: int) -> tuple[list, None, list]:  # read when the first version builds the phase
@@ -578,6 +582,16 @@ def _limit_host_work(outcome, phase, limits, engine, tools, timeout, isa) -> Non
         outcome.passed, outcome.detail = False, f"correct, but the host does the work: {problem}"
 
 
+def _check_commands(outcome, rules, engine, tools, timeout, isa) -> None:
+    try:
+        problem = command_rules.measure(engine, tools, Path(outcome.elf), rules, timeout=timeout, isa=isa)
+    except NotMeasured as error:
+        outcome.passed, outcome.detail = None, f"correct, but its commands were {error}"
+        return
+    if problem:
+        outcome.passed, outcome.detail = False, f"correct in the simulator, but unsafe on the hardware: {problem}"
+
+
 def _placement_evidence(placement: dict, timing: dict, elf_sha256: str) -> dict:
     """Relate the shared lowering's legal site menu to commands from a digest-bound execution."""
     sites = placement["sites"]
@@ -612,7 +626,8 @@ def _placement_evidence(placement: dict, timing: dict, elf_sha256: str) -> dict:
     }
 
 
-def _settle(lane, phases, policy, keep: bool, *, placement_evidence=False, runtime_evidence=False, host_limit=None):
+def _settle(lane, phases, policy, keep: bool, *, placement_evidence=False, runtime_evidence=False, host_limit=None,
+            rules=None):
     """A lane's ``finish``: the outcome takes its phase's name, fails on a forbidden instruction in its compile,
     and its directory is tidied at once (:func:`tidy`)."""
 
@@ -626,6 +641,9 @@ def _settle(lane, phases, policy, keep: bool, *, placement_evidence=False, runti
             limits, engine, tools, timeout, isa = host_limit
             _limit_host_work(outcome, phases[index], limits, engine,
                              tools or execution.Tools.find(repo=lane.version.repo), timeout, isa)
+        if rules and outcome.passed:
+            declared, engine, tools, timeout, isa = rules
+            _check_commands(outcome, declared, engine, tools or execution.Tools.find(repo=lane.version.repo), timeout, isa)
         if placement_evidence and outcome.passed:
             def read(path):
                 return json.loads(path.read_text()) if path.is_file() else {}

@@ -18,6 +18,13 @@ If `tests/capsules/operators` exists, it holds PyTorch calls derived from the de
 
 The `operators` check also limits what the host does with a program's data. Per output element, the host may perform at most 1.0 arithmetic operation, of which at most 0.25 floating-point. It may load and store at most 0.5 bytes of data per output byte. Data means inputs, outputs, intermediate tensors and anything computed from them. Computing addresses and issuing commands is free. A program whose host work cannot be counted fails: do not move data with vector or atomic instructions, or through control registers. The limits hold for every program, including one that only copies, pads, widens, scales or rearranges data, and for such work next to a product.
 
+The hardware runs commands out of order with the host, and the functional simulator does not. The `operators` check therefore also reads the commands that each program issues, and fails a program that is exact only in the simulator. These rules hold:
+
+- A fence follows the last command before `forward` returns. The harness adds its own fence, which does not count.
+- After a command stores to host memory, a fence comes before the host reads or writes those bytes, and before another command loads them. After a command loads from host memory, a fence comes before the host writes those bytes.
+- Every local access stays inside its memory, with all the rows and column blocks that it moves, and sets no row bits beyond the memory's depth.
+- Each command comes after the configuration it uses, and a preload comes before the first compute that needs it.
+
 - `gemmini_tile`: the computation tiled to Gemmini's array and memories (load tiles into the scratchpad, compute into the accumulator, store results), with sizes taken from the design.
 - `gemmini_isa`: one op per Gemmini instruction, with its encoding fields. Use counted loops around repeated commands so large tensor extents do not expand into one IR operation per issued command.
 - `llvm`: the instruction stream as LLVM dialect, ready for code generation.
