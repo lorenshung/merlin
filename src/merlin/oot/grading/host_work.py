@@ -26,6 +26,7 @@ READELF = NM.removesuffix("nm") + "readelf"
 REGISTER = re.compile(r"\b(?:zero|ra|sp|gp|tp|f?[ast]\d+)\b")
 # Moves, comparisons and control flow carry data without computing a new value.
 UNCOUNTED = re.compile(r"(?:c\.)?(?:mv|sext\.w|slt.*|s(?:eqz|nez|ltz|gtz)|b.*|j.*|ret|f(?:mv|abs|sgnj|eq|lt|le)\..*)")
+REGISTERS = 8  # The arguments that the RISC-V calling convention passes in registers.
 FRESH = {"c.mv", "c.li", "c.lui", "c.addi4spn"}
 # An atomic access and a write to a control register move data that the counts below would miss.
 ATOMIC = re.compile(r"(?:amo|lr\.|sc\.).*")
@@ -52,12 +53,16 @@ def limits(design) -> Limits:
 
 
 def count(lines, entry, constants, data) -> HostWork:
-    """Count one call of the function at ``entry``. ``constants`` and ``data`` are lists of address ranges."""
+    """Count one call of the function at ``entry``. ``constants`` and ``data`` are lists of address ranges.
+
+    ``data`` has the range of each argument in turn. The caller passes the pointers after the first ``REGISTERS`` on
+    its stack, where reading one is not reading data.
+    """
 
     def within(address, ranges):
         return any(low <= address < high for low, high in ranges)
 
-    tainted, spilled = set(), {}
+    tainted, spilled, pointers = set(), {}, 8 * max(len(data) - REGISTERS, 0)
     arithmetic = floating = data_bytes = 0
     ra = sp = top = back = None
     name, operands = "", []
@@ -84,7 +89,7 @@ def count(lines, entry, constants, data) -> HostWork:
             raise ValueError(f"host work cannot be counted for data moved by {name}")
         if (access := ACCESS.fullmatch(name)) and "mem" in record.effects:
             address = int(record.effects[record.effects.index("mem") + 1], 16)
-            on_stack = sp <= address < top
+            on_stack = sp <= address < top + pointers
             constant = within(address, constants) and not within(address, data)
             if not on_stack and not constant:
                 data_bytes += SIZES[access[2]]
@@ -92,7 +97,7 @@ def count(lines, entry, constants, data) -> HostWork:
                 if on_stack:
                     spilled[address] = operands[0] in tainted
                 continue
-            carries = spilled.get(address, True) if on_stack else not constant
+            carries = spilled.get(address, address < top) if on_stack else not constant
         elif not operands or not any(effect[0] in "xf" for effect in record.effects):
             continue
         else:
@@ -126,7 +131,8 @@ def layout(symbols: str, sections: str):
     """
     rows = [(int(row[0], 16), row[2]) for row in map(str.split, symbols.splitlines()) if len(row) == 3]
     entry = next(address for address, name in rows if name == "forward")
-    data = [(low, high) for (low, name), (high, _) in zip(rows, rows[1:]) if re.fullmatch(r"merlin_arg\d+", name)]
+    own = [row for row in rows if row[1] != "__global_pointer$"]  # which the linker may place inside a tensor
+    data = [(low, high) for (low, name), (high, _) in zip(own, own[1:]) if re.fullmatch(r"merlin_arg\d+", name)]
     constants = []
     row = r"\] \S+ +[A-Z_]+ +([0-9a-f]+) [0-9a-f]+ ([0-9a-f]+) [0-9a-f]+ +([A-Zop]*) "
     for address, size, flags in re.findall(row, sections):
