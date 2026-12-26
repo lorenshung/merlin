@@ -373,7 +373,7 @@ def _probe(design, types, item):
             break
         for call, compute, record in witnesses:
             call = resized(call, dict(zip(tile_axes(edge), (edge // 3, edge // 5, edge // 4), strict=True)))
-            if tiny := tried_as(call, compute, record["form"], "small"):
+            if tiny := [w for w in tried_as(call, compute, record["form"], "small") if w[2]["small"]]:
                 small += tiny
                 break
     options = _options(design, types, [call for call, _, _ in [*told, *found]], reasons)

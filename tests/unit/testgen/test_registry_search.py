@@ -443,6 +443,12 @@ def test_a_sum_is_also_kept_in_a_type_that_it_leaves():
     assert any(record["small"] for *_, record in witnesses)
 
 
+def test_the_search_goes_on_until_a_call_is_small():
+    overload = "aten.repeat.default"
+    witnesses = search(load_design("examples/designs/gemmini/spec"), [overload], jobs=1)[overload]["witnesses"]
+    assert any(record["small"] for *_, record in witnesses)
+
+
 def test_a_gradient_is_traced_from_a_call_with_telling_arguments_first():
     screens = {name: found(name) for name in ("aten.avg_pool2d.default", "aten.avg_pool2d_backward.default")}
     first = join_traced(screens)["aten.avg_pool2d_backward.default"][0]
