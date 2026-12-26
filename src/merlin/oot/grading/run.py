@@ -61,14 +61,17 @@ toolchain they are linked with is :class:`~merlin.runtime.toolchain.Tools`.
 
 from __future__ import annotations
 
+import gc
 import json
 import math
+import multiprocessing
 import os
 import shutil
 import tempfile
+import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -544,20 +547,41 @@ def jobs_for(programs: int, given: int | None = None) -> int:
     return max(1, min(wanted, programs))
 
 
-def ordered(work, items, jobs: int, *, cost=None) -> list:
+_work = None  # what the forked workers of :func:`ordered` run; a fork inherits it, so it need not pickle
+
+
+def _forked(item):
+    return _work(item)
+
+
+def ordered(work, items, jobs: int, *, cost=None, processes: bool = False) -> list:
     """``[work(item) for item in items]``, with up to ``jobs`` items at once; results in the items' order.
 
-    Workers are threads: each item's work is subprocesses (the compiler, the linker, the
-    simulator), so the threads only wait. With ``cost`` (item -> number), the costliest items start
-    first. Workers run inside a CPU slot the caller holds (:func:`merlin.common.cpu_pool.carry`).
-    An exception in one item is raised after all finish.
+    Workers are threads, which suits work that waits for subprocesses. With ``processes`` they are forks of this
+    process, because threads parse IR one at a time. The work of a fork changes nothing here but its result, which has
+    to pickle. A process that already runs threads cannot fork safely and keeps to threads.
+
+    With ``cost`` (item -> number), the costliest items start first. Workers run inside a CPU slot the caller holds
+    (:func:`merlin.common.cpu_pool.carry`). An exception in one item is raised after all finish.
     """
+    global _work
     items, work = list(items), cpu_pool.carry(work)
     if jobs <= 1 or len(items) <= 1:
         return [work(item) for item in items]
     order = sorted(range(len(items)), key=lambda i: -cost(items[i])) if cost else range(len(items))
-    with ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="merlin-oot-run") as pool:
-        futures = {i: pool.submit(work, items[i]) for i in order}
+    if processes and threading.active_count() == 1:
+        _work, call = work, _forked
+        workers = ProcessPoolExecutor(min(jobs, len(items)), mp_context=multiprocessing.get_context("fork"))
+        gc.freeze()  # a collection in a fork would otherwise copy every page of this process
+    else:
+        call, workers = work, ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="merlin-oot-run")
+    try:
+        with workers as pool:
+            futures = {i: pool.submit(call, items[i]) for i in order}
+    finally:
+        if call is _forked:
+            _work = None
+            gc.unfreeze()
     return [futures[i].result() for i in range(len(items))]
 
 
