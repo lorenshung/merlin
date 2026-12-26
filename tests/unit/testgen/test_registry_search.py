@@ -422,9 +422,8 @@ def test_an_option_is_also_tried_together_with_another_one():
     assert (True, None) in [call.args[5:] for call, *_ in found]
 
 
-def test_an_average_whose_divisor_is_no_power_of_two_is_spread_over_overlapping_windows():
-    overloads = ["aten.avg_pool2d.default", "aten.avg_pool2d_backward.default"]
-    found = search(load_design("examples/designs/gemmini/spec"), overloads, jobs=2)[overloads[1]]["witnesses"]
+def test_an_average_whose_divisor_is_no_power_of_two_is_spread_over_overlapping_windows(pool_suite):
+    found = pool_suite[0]["aten.avg_pool2d_backward.default"]["witnesses"]
     assert any(record["exit"] == "scaled" and record["terms"][1] > 1 and any(np.frexp(s)[0] != 0.5 for s in record["scales"])
                for *_, record in found)
 
