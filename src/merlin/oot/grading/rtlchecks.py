@@ -707,14 +707,15 @@ class _HostMemory:
         self.writing, self.reading = {}, {}
 
     def rows(self, c: Command) -> list[tuple[int, int]]:
-        """The bytes ``c`` certainly accesses. A load may narrow its elements, and native pooling changes a store's
-        shape, so these count the narrow element and the first one."""
+        """The bytes ``c`` certainly accesses. Native pooling changes a store's shape, so there these are the first
+        element. A load into the accumulator reads wide elements unless its configuration says that they are narrow."""
         config = self.config.get(self.protocol.strides.get(c.cls))
         local, cols, rows = c.rs2 & 0xFFFFFFFF, c.rs2 >> 32 & 0xFFFF, c.rs2 >> 48 & 0xFFFF
         store = c.cls in self.protocol.stores
         if store and config is not None and config.rs1 >> 4 & 3:
             cols, rows = 1, 1
-        full = store and local >> self.protocol.acc_bit & 1 and local >> self.protocol.full_row_bit & 1
+        wide = local >> self.protocol.full_row_bit & 1 if store else config is not None and not config.rs1 >> 2 & 1
+        full = local >> self.protocol.acc_bit & 1 and wide
         width = cols * ((self.facts.accumulator_bytes if full else self.facts.input_bytes) or 1)
         stride = config.rs2 & 0xFFFFFFFF if config is not None else 0
         return [(c.rs1 + row * stride, c.rs1 + row * stride + width) for row in range(rows)] if width else []
