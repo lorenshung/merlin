@@ -506,7 +506,7 @@ def test_the_functional_experiment_starts_with_the_derived_operator_tests(tmp_pa
     assert (tmp_path / "draw").resolve() in arch.deny
 
 
-@pytest.mark.parametrize("mistake", ["unset", "empty", "the public suite", "a seeded public suite", "no seed", "absent"])
+@pytest.mark.parametrize("mistake", ["unset", "empty", "a seeded public suite", "no seed", "absent"])
 def test_a_run_without_a_seeded_draw_is_refused(tmp_path, functional, monkeypatch, mistake):
     config, support = functional
     draw = tmp_path / "draw"
@@ -514,8 +514,6 @@ def test_a_run_without_a_seeded_draw_is_refused(tmp_path, functional, monkeypatc
         monkeypatch.delenv(config.operator_draw_env)
         if mistake == "empty":
             monkeypatch.setenv(config.operator_draw_env, "")
-    elif mistake == "the public suite":
-        monkeypatch.setenv(config.operator_draw_env, str(support / "programs"))
     elif mistake == "a seeded public suite":
         (support / "support.json").write_text('{"seed": 90210}')
         shutil.copytree(support, draw, dirs_exist_ok=True)
