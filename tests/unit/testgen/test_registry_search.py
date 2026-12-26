@@ -269,11 +269,12 @@ def test_the_suite_returns_floats_scaled_by_a_tiny_and_a_huge_scalar():
                         for compute in (torch.int8, torch.int32) for huge in (False, True)}
 
 
-def test_a_convolution_gradient_with_a_kernel_wider_than_the_tile_is_kept():
+def test_a_convolution_gradient_of_a_single_output_is_kept():
     design = load_design("examples/designs/gemmini/spec")
     kept, _ = _telling(design, search(design, ["aten.conv1d.default", "aten.convolution_backward.default"], jobs=2))
-    kernels = [call.slots()[2].shape[-1] for call, *_ in kept if call.overload == "aten.convolution_backward.default"]
-    assert min(kernels) < tile_edge(design) < max(kernels)
+    lengths = {tuple(slot.shape[-1] == 1 for slot in call.slots()) for call, *_ in kept
+               if call.overload == "aten.convolution_backward.default"}
+    assert lengths >= {(True, False, False), (False, False, False)}
 
 
 def test_a_sum_with_a_wide_input_is_kept_with_an_integer_clamp():
@@ -355,7 +356,7 @@ def test_the_last_step_drops_no_call_that_crosses_a_limit(monkeypatch):
     from merlin.testgen.support import generate
 
     probed, deep, wide = (Call("aten.t.default", (Slot((n, 2)),)) for n in (3, 4, 5))
-    record = {"mapping": "transfer", "exit": "copy", "form": "raw", "inputs": 1, "written_as": "", "past": [], "rows": (), "small": False, "long": False}
+    record = {"mapping": "transfer", "exit": "copy", "form": "raw", "inputs": 1, "written_as": "", "past": [], "single": (), "small": False, "long": False}
     limited = [(deep, torch.int8, record | {"past": ["a"]}), (wide, torch.int8, record | {"past": ["a", "b"]})]
     monkeypatch.setattr(generate, "limit_witnesses", lambda *_: (limited, []))
     kept, _ = _telling(None, {"aten.t.default": {"witnesses": [(probed, torch.int8, record)]}})

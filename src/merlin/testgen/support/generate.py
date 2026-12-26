@@ -462,7 +462,7 @@ def _proves(call, record):
             *([("option", overload, record["option"])] if "option" in record else ()),
             *([("scalar", overload, *record["scalar"], returned)] if "scalar" in record else ()),
             *([("rank", overload, call.rank(), record["form"] == "wide")] if max(record.get("terms", (2,))) > 1 else ()),
-            *([("rows", overload, record["rows"])] if "terms" not in record else ()),
+            *([("single", overload, record["single"])] if "terms" not in record else ()),
             *([("small", overload, record["form"] == "wide")] if record["small"] else ()),
             *([("long", overload, record["form"] == "wide")] if record["long"] else ())}
 
