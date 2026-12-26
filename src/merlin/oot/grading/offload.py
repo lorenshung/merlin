@@ -207,7 +207,7 @@ def offload(
         else:
             command = [str(spike), *([f"--isa={isa}"] if isa else []), str(elf)]
             try:
-                proc = subprocess.run(command, capture_output=True, text=True, timeout=timeout_s, check=False)
+                proc = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout_s, check=False)
                 judge(result, proc.stdout, proc.returncode, max_host_fraction)
             except subprocess.TimeoutExpired:
                 result.passed, result.detail = None, str(NotMeasured("spike", timeout_s))
