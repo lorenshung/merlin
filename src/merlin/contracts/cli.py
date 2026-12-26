@@ -318,15 +318,19 @@ def _support(args):
     from merlin.testgen.support import generate_support
     with _frontend("support"):
         report = generate_support(load_design(args.spec), args.out, args.bundle, seed=args.seed)
+    # No compiler gets a program that the frontend refuses, so it shows nothing.
+    refused = {case["directory"] for case in report["cases"] if case.get("frontend_refusal")}
+    note = f"{len(refused)} programs refused by the frontend"
     if args.seed is not None:
-        checked = sum(case["status"] == "checked" for case in report["cases"])
-        print(f"{args.out / 'support.json'}: {checked}/{len(report['cases'])} drawn calls checked")
+        checked = sum(case["status"] == "checked" and not case.get("frontend_refusal") for case in report["cases"])
         if undrawn := sorted({*report["matched_overloads"]} - {case["overload"] for case in report["cases"]}):
             print("no legal draw for " + ", ".join(undrawn))
+        print(f"{args.out / 'support.json'}: {checked}/{len(report['cases'])} drawn calls checked, {note}")
         return 0 if report["cases"] and checked == len(report["cases"]) else 1
     obligations = [o for m in report["mappings"] for o in m["obligations"]]
-    satisfied = sum(o["status"] == "satisfied" for o in obligations)
-    print(f"{args.out / 'support.json'}: {satisfied}/{len(obligations)} obligations satisfied")
+    satisfied = sum(o["status"] == "satisfied" and not report["cases"][o["case"]].get("frontend_refusal")
+                    for o in obligations)
+    print(f"{args.out / 'support.json'}: {satisfied}/{len(obligations)} obligations satisfied, {note}")
     return 0 if obligations and satisfied == len(obligations) and all(
         m["status"] == "probed" for m in report["mappings"]) else 1
 
