@@ -13,6 +13,7 @@ import json
 import math
 import os
 import random
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
@@ -252,6 +253,8 @@ def qualify_phase(repo: Path, bundle: Path, *, program=None, engine=None, fideli
     ``max_work`` leaves out the phases that take more multiply-accumulates and tensor elements, and the verdict
     names them. ``count`` grades that many of the others, drawn with ``seed`` (default:
     :func:`~merlin.oot.grading.probe.eval_seed`). ``program`` names one phase, or is a set of names.
+    ``limit_host_work`` applies the limits of :mod:`merlin.oot.grading.host_work` to each program that ``bundle`` does not
+    mark ``host_only``, and the verdict counts the others by reason.
     ``limit_code_growth`` adds the checks of :func:`merlin.oot.grading.code_growth.check`. With ``sandbox``,
     ``private_inputs`` are hidden from compiles too.
     """
@@ -497,6 +500,10 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
             result["metrics"] |= sample
             bound = f" (--max-macs {max_work})" if max_work else ""
             result["summary"] += f"; {len(phases)} of {sample['phases_total']} phases drawn, {sample['phases_eligible']} eligible{bound}"
+        if limit_host_work:
+            reasons = Counter(phase.program.record["host_only"] for phase in phases if "host_only" in phase.program.record)
+            result["metrics"]["host_only"] = {"programs": reasons.total(), "reasons": dict(sorted(reasons.items()))}
+            result["summary"] += f"; no limit on host work for {reasons.total()} programs without a mapping"
         if placement_evidence or paired:
             metrics = result["metrics"]
             if "speedup_by_program" in metrics:
@@ -681,7 +688,7 @@ def _settle(lane, phases, policy, keep: bool, *, placement_evidence=False, runti
         forbidden.fail_outcome(outcome, directory / "compile", policy, lane.plan)
         if runtime_evidence:
             require_device_work(outcome)
-        if host_limit and outcome.passed:
+        if host_limit and outcome.passed and "host_only" not in phases[index].program.record:
             limits, engine, tools, timeout, isa = host_limit
             _limit_host_work(outcome, phases[index], limits, engine,
                              tools or execution.Tools.find(repo=lane.version.repo), timeout, isa)

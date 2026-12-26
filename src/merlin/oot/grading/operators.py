@@ -113,7 +113,7 @@ def _derived_programs(derived, operations):
     packed = {row["name"] for row in json.loads((derived / "programs/bundle.json").read_text())["programs"]}
     covered = {overload: {} for overload in report["matched_overloads"] if overload in operations}
     for case in report["cases"]:
-        if (overload := case.get("overload")) in operations:
+        if (overload := case.get("overload")) in operations and "host_only" not in case:
             name = Path(case.get("directory", "")).name.replace("-", "_")
             reason = case.get("frontend_refusal") or case.get("reason") or case["status"]
             cases = covered.setdefault(overload, {})

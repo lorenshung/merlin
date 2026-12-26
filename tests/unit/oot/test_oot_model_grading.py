@@ -5,6 +5,7 @@ import json
 import math
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -535,6 +536,20 @@ def test_a_designs_own_host_work_limits_decide_the_grade(atlas, monkeypatch):
     assert atlas("looser", "{'arithmetic_per_element': 4}")["passed"]
     tighter = atlas("tighter", "{'arithmetic_per_element': 2}")
     assert not tighter["passed"] and "(limit 2)" in tighter["checks"][0]["detail"]
+
+
+def test_only_a_program_that_the_graded_bundle_marks_has_no_limit(atlas, phases, monkeypatch):
+    """The compiler does the same work on the host in every program. The program of a mapped call has no mark."""
+    prepared = phase.prepare(None)
+    mapped, marked = prepared[0], prepared[1]
+    marked.program = replace(marked.program, record=marked.program.record | {"host_only": "region_refused:not_linear"})
+    monkeypatch.setattr(phase, "prepare", lambda admitted: [mapped, marked])
+    monkeypatch.setattr(host_work, "measure", lambda *_, **__: host_work.HostWork(arithmetic=6))
+    result = atlas("marked")
+    assert [check["passed"] for check in result["checks"]] == [False, True] and not result["passed"]
+    assert "the host does the work" in result["checks"][0]["detail"]
+    assert result["metrics"]["host_only"] == {"programs": 1, "reasons": {"region_refused:not_linear": 1}}
+    assert "no limit on host work for 1 programs" in result["summary"]
 
 
 def test_malformed_host_work_limits_are_refused_before_a_program_is_built(atlas, fake):

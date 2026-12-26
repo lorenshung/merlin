@@ -194,3 +194,4 @@ def test_the_task_states_the_limits_that_the_design_sets():
     assert (f"at most {stated.arithmetic_per_element} arithmetic operation, of which at most "
             f"{stated.float_per_element} floating-point") in task
     assert f"at most {stated.data_bytes_per_output_byte} bytes of data per output byte" in task
+    assert "no part of a program has a mapping" in task

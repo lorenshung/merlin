@@ -120,6 +120,15 @@ def test_one_wrong_or_refused_derived_program_fails_its_operation(check):
     assert not result["passed"] and result["passing"] == 0
 
 
+def test_a_refused_call_does_not_make_its_operation_one_of_the_device(tmp_path):
+    derived, _ = _suites(tmp_path, {"case_0": None}, {}, {})
+    report = json.loads((derived / "support.json").read_text())
+    report["cases"].append({"overload": "aten.on_cpu.default", "directory": "cases/case_1", "status": "checked",
+                            "host_only": "region_refused:not_linear"})
+    (derived / "support.json").write_text(json.dumps(report))
+    assert operators._derived_programs(derived, {DEVICE, "aten.on_cpu.default"}) == {DEVICE: [("case_0", None)]}
+
+
 def test_a_program_that_two_calls_share_counts_once(check):
     result = check({"case_0": None, "case_1": None}, {DEVICE: VALUE, "aten.on_cpu.default": VALUE}, wrong={"case_0"},
                    shared={"case_1": "case_0"})
