@@ -25,6 +25,7 @@ MATCHED = {
 REFUSED = {
     "aten.exp.default": ("unmatched", "region_refused"),
     "aten.dot.default": ("unmatched", "region_refused:product_of_inputs"),
+    "aten.any.default": ("unmatched", "result_type:bool"),
     "aten.rand_like.default": ("untried", "unsupported_tag:nondeterministic_seeded"),
     "aten.einsum.default": ("untried", "unfillable:str"),
     "aten.empty_like.default": ("unmatched", None),
