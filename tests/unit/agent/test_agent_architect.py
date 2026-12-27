@@ -18,7 +18,7 @@ from merlin.agent import Architect, ConfigError, Experiment, RunError, StopReaso
 from merlin.agent.architect import bindings, hidden_paths, resolve_grant, tool_input_problems
 from merlin.agent.codex import TurnStatus, Usage
 from merlin.agent.codex.tools import SKILLS_DIR
-from merlin.agent.config import Objective
+from merlin.agent.config import Objective, Seed
 from merlin.agent.nodes.steps.grade import Grade
 from merlin.agent.nodes.tools import TOOLS
 from merlin.agent.nodes.tools.broker import Broker, _run as run_tool
@@ -26,6 +26,7 @@ from merlin.agent.prices import Price
 from merlin.agent.state import RoundRecord, RunState
 from merlin.agent.subagents import REPORT_SCHEMA, REVIEW_SCHEMA
 from merlin.common.digest import sha256_file
+from merlin.oot.repository import versions
 from merlin.oot.repository.prepared_kernels import fingerprint
 
 
@@ -504,6 +505,18 @@ def test_the_functional_experiment_starts_with_the_derived_operator_tests(tmp_pa
     assert (started / "tests/case-000/program.mlir").read_text() == "tests/case-000/program.mlir"
     assert not (started / "programs").exists()
     assert (tmp_path / "draw").resolve() in arch.deny
+
+
+def test_a_seeded_run_gets_its_own_operator_tests_and_not_those_of_the_seed(tmp_path, functional):
+    config, _ = functional
+    old = tmp_path / "old"
+    (old / "tests/capsules/operators/tests/case-009").mkdir(parents=True)
+    (old / "tests/capsules/operators/tests/case-009/program.mlir").write_text("old")
+    versions.init(tmp_path / "seed/oot.git")
+    versions.commit(tmp_path / "seed/oot.git", old, "old")
+    config = dataclasses.replace(config, seed=Seed(tmp_path / "seed"))
+    Architect(config, runners={"author": ScriptedRunner(config.workspace, [])})._init_workspace(RunState("functional"))
+    assert [case.name for case in (config.workspace / "tests/capsules/operators/tests").iterdir()] == ["case-000"]
 
 
 @pytest.mark.parametrize("mistake", ["unset", "empty", "a seeded public suite", "no seed", "absent"])

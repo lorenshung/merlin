@@ -241,7 +241,7 @@
           "--limit-code-growth",
           "--exact-float",
           "--timeout",
-          "240",
+          "600",
           "--sandbox"
         ]
       },
