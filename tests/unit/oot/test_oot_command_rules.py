@@ -30,7 +30,7 @@ def test_the_design_gives_the_bounds_that_the_rtl_has():
     assert {*protocol.transfers, *protocol.stores, *protocol.loads, protocol.config_class} <= named
 
 
-def test_a_design_without_a_command_protocol_has_no_rules(tmp_path):
+def test_a_design_without_a_command_protocol_has_no_rules():
     assert command_rules.declared("atlas", designs.root() / "atlas") is None
 
 
