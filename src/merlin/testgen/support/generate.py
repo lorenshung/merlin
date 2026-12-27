@@ -323,9 +323,8 @@ def _refused(root, design, item):
     for call, compute, form in calls:
         model, arrays = program(call, getattr(torch, f"int{probe_types(design)[0]}"), compute, form)
         row = capture_operator(root, design, {
-            "overload": call.overload, "call": str(call), "form": form, "host_only": reason,
-            "source": "refused" if reason.startswith(REFUSED) else "wide_sum",
-            "device_execution": "unverified",
+            "overload": call.overload, "call": str(call), "form": form, "device_execution": "unverified",
+            **({"source": "refused", "host_only": reason} if reason.startswith(REFUSED) else {"source": "wide_sum"}),
         }, model, tuple(torch.from_numpy(a.copy()) for a in arrays), arrays, index)
         if "directory" in row:
             break
@@ -337,7 +336,7 @@ def _refused_calls(root, design, outcomes, jobs, start):
     """A case for each reason that leaves a call on the CPU, and ``{reason: {overload: why its call was not kept}}``.
 
     The limit on host work holds for a core operation that has a mapping, so none of its calls is taken but one. A sum of
-    wide inputs can leave the accumulator's type, and only the CPU then holds it.
+    wide inputs can leave the accumulator's type. That call has no mapping, but the limit holds, as sums of its bytes fit.
     """
     import torch
 

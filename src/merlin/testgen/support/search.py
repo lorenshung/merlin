@@ -110,6 +110,7 @@ def classify_region(design, module, *, products=True):
         "terms": [int(counts.min()), int(counts.max())],
         "weights": [int(weights.min()), int(weights.max())] if weights.size else [],
         "scales": sorted({float(s) for scale in scales for s in (scale.min(), scale.max())}),
+        "offset": any(r.linear.constant.any() for r in regions),
         "relu": any(r.relu for r in regions),
         "inputs": len(block.args),
         "plain": not counts.any() or all(map(_identity, regions)),
@@ -310,21 +311,29 @@ def rounded(record):
 def _float_forms(design, narrow, wide, found):
     """The float forms of the calls that compute one float from one input element.
 
-    The rounded form shows which mapping scales the element. PyTorch itself returns the unrounded float.
+    The rounded form shows which mapping scales the element. PyTorch itself returns the unrounded float. The sum of a wide
+    element and a number has other steps for each size of the number, so a fraction above one and a huge one are tried too.
     """
     import torch
 
-    from merlin.testgen.support.registry import accept
+    from merlin.testgen.support.registry import CLASSES, accept, extremes, rescaled
 
+    number, huge = CLASSES[-1], extremes(torch.iinfo(wide).bits)[-1] + 0.5
     for call, compute, record in found:
         if compute != torch.float32 or max(record.get("terms", (2,))) != 1:
             continue
         typed = [t for t, signature in accept(call, (narrow, wide), Counter()).items()
                  if [dtype for _, dtype in signature] == [torch.float32]]
-        for form, dtype in [("returned", t) for t in typed] + [("boundary", compute)] * bool(typed):
-            result = attempt(design, call, narrow, dtype, (narrow, wide), form=form, record=record)
+        slopes = {abs(weight * scale) for weight in record["weights"] for scale in record["scales"]}
+        trials = [(call, form, dtype, {}) for form, dtype in [("returned", t) for t in typed] + [("boundary", compute)] * bool(typed)
+                  if not (dtype == wide and record["offset"] and slopes != {1})]  # It would round a product and then a sum.
+        if record["offset"] and wide in typed and record.get("scalar", ())[1:] == (number,):
+            trials += [(other, "returned", wide, {"scalar": (name, scalar)}) for name, scalar, other in
+                       rescaled(call, (number + 0.1, huge)) if name == record["scalar"][0]]
+        for trial, form, dtype, scalar in trials:
+            result = attempt(design, trial, narrow, dtype, (narrow, wide), form=form, record=record)
             if not isinstance(result, str):
-                yield call, dtype, result
+                yield trial, dtype, result | scalar
 
 
 def _screen(config, overload):

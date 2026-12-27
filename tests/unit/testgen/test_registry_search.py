@@ -15,7 +15,7 @@ from merlin.testgen.support.registry import (  # noqa: E402
 from merlin.contracts import load_design  # noqa: E402
 from merlin.testgen.support.generate import _outcome, _refused_calls, _telling, _witness  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
-    LARGEST, LIMIT_ELEMENTS, _draw, _limit_calls, _options, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
+    LARGEST, LIMIT_ELEMENTS, _draw, _float_forms, _limit_calls, _options, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
     search, tile_edge,
 )
 
@@ -285,6 +285,23 @@ def test_the_suite_returns_floats_scaled_by_a_tiny_and_a_huge_scalar():
                         for compute in (torch.int8, torch.int32) for huge in (False, True)}
 
 
+def test_a_wide_sum_with_a_number_is_kept_for_a_fraction_above_one_and_a_huge_one():
+    design = load_design("examples/designs/gemmini/spec")
+    outcomes = search(design, ["aten.sub.Scalar", "aten.rsub.Scalar"], jobs=2)
+    for overload in outcomes:
+        numbers = {call.args[1] for call, compute, record in _telling(design, outcomes)[0]
+                   if call.overload == overload and record["form"] == "returned" and compute == torch.int32}
+        assert any(1 < n < 128 and n % 1 for n in numbers) and any(2**24 < n < 2**31 for n in numbers)
+
+
+def test_no_float_form_of_a_wide_input_rounds_a_product_and_then_a_sum():
+    design = load_design("examples/designs/gemmini/spec")
+    call = Call("aten.rsub.Scalar", (Slot((5, 3)), 41.0, 7))
+    record = attempt(design, call, torch.int8, torch.float32, (torch.int8, torch.int32))
+    forms = _float_forms(design, torch.int8, torch.int32, [(call, torch.float32, record)])
+    assert {(record["form"], compute) for _, compute, record in forms} == {("returned", torch.int8), ("boundary", torch.float32)}
+
+
 def test_the_suite_copies_bools_and_leaves_the_limits_to_numbers():
     design = load_design("examples/designs/gemmini/spec")
     kept, _ = _telling(design, search(design, ["aten._to_copy.default", "aten.cat.default"], jobs=2))
@@ -548,12 +565,12 @@ def test_the_suite_holds_large_programs_and_a_draw_holds_none_past_the_limit(mon
     assert found and all(elements(call, compute) <= 1 << 16 for call, compute, _ in found) and reasons["too_large"]
 
 
-def test_a_sum_that_leaves_the_accumulator_is_kept_for_the_cpu(tmp_path):
+def test_a_sum_that_leaves_the_accumulator_is_kept_under_the_limit_on_host_work(tmp_path):
     design, sums = load_design("examples/designs/gemmini/spec"), {"aten.cumsum.default", "aten.sum.dim_IntList"}
     outcomes = search(design, [*sums, "aten.div.Scalar"], jobs=3)
     assert all(outcome["witnesses"] and "region_refused:no_readout" in outcome["refused"] for outcome in outcomes.values())
     rows, _ = _refused_calls(tmp_path, design, outcomes, 2, 0)
-    assert {row["overload"] for row in rows if row["host_only"]} == sums
+    assert {row["overload"] for row in rows} == sums and not any("host_only" in row for row in rows)
     for row in rows:
         arrays = np.load(tmp_path / row["directory"] / "tensors.npz")
         assert arrays["arg0"].dtype == np.int32 and abs(arrays["out0"]).max() > np.iinfo(np.int32).max
