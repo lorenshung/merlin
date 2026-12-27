@@ -13,7 +13,7 @@ from merlin.testgen.support.registry import (  # noqa: E402
     optioned, probe_shapes, rescaled, resized, runs, screen, told_apart, widened, workload_calls,
 )
 from merlin.contracts import load_design  # noqa: E402
-from merlin.testgen.support.generate import _outcome, _refused_calls, _telling  # noqa: E402
+from merlin.testgen.support.generate import _outcome, _refused_calls, _telling, _witness  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
     LIMIT_ELEMENTS, _draw, _limit_calls, _options, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
     search, tile_edge,
@@ -260,12 +260,16 @@ def test_rounded_floats_come_from_each_class_of_scalar_and_from_tensors_beyond_a
     assert past >= {("returned", torch.int8), ("returned", torch.int32), ("boundary", torch.float32)}
 
 
-def test_no_matrix_product_is_scaled_by_an_extreme_scalar():
+def test_only_a_product_scaled_past_its_input_type_is_left_to_the_cpu(tmp_path):
     design = load_design("examples/designs/gemmini/spec")
     outcomes = search(design, ["aten.baddbmm.default"], jobs=1)
-    assert any("extreme" in record for *_, record in outcomes["aten.baddbmm.default"]["witnesses"])
-    kept, _ = _telling(design, outcomes)
-    assert kept and not any("extreme" in record for *_, record in kept)
+    drawn_calls, _ = _draw(design, 3, ("aten.baddbmm.default", outcomes["aten.baddbmm.default"]["witnesses"]))
+    for index, witnesses in enumerate((_telling(design, outcomes)[0], drawn_calls)):
+        rows = [(max(abs(dict(call.kwargs)[name]) for name in ("beta", "alpha")),
+                 _witness(tmp_path, design, (100 * index + i, call, compute, record)))
+                for i, (call, compute, record) in enumerate(witnesses) if "terms" not in record]
+        assert {size > 127 for size, _ in rows} == {False, True}
+        assert all(("host_only" in row) == (size > 127) for size, row in rows)
 
 
 def test_the_suite_returns_floats_scaled_by_a_tiny_and_a_huge_scalar():

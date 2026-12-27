@@ -485,7 +485,7 @@ def _grade(found_versions: list, bundle: Path, out: Path, *, program, engine, fi
         if limit_host_work:
             reasons = Counter(phase.program.record["host_only"] for phase in phases if "host_only" in phase.program.record)
             result["metrics"]["host_only"] = {"programs": reasons.total(), "reasons": dict(sorted(reasons.items()))}
-            result["summary"] += f"; no limit on host work for {reasons.total()} programs without a mapping"
+            result["summary"] += f"; no limit on host work for {reasons.total()} programs left to the CPU"
         if placement_evidence or paired:
             metrics = result["metrics"]
             if "speedup_by_program" in metrics:

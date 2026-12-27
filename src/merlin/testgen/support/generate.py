@@ -286,6 +286,10 @@ def _witness(root, design, item, rounding=None):
         # Each result has every bit of a float, which takes too long on a cycle-accurate simulator.
         "slow": bool(record["past"]) and record["form"] in ("returned", "boundary"),
     }
+    low, high = signed_bounds(narrow)
+    numbers = [value for value in (*call.args, *dict(call.kwargs).values()) if isinstance(value, (int, float))]
+    if "terms" not in record and not all(low <= number <= high for number in numbers):
+        row["host_only"] = "scale_past_the_input_type"  # The hardware multiplies by nothing wider than an input.
     return capture_operator(root, design, row, model, tuple(torch.from_numpy(a.copy()) for a in arrays), arrays, index)
 
 
@@ -448,14 +452,12 @@ def _proves(call, record):
     """The operator, the kind of computation that the mapping executes, and what a compiler reads it from.
 
     A call with an extreme scalar takes the place of no other call. Its integers only saturate or vanish, and so does a
-    boundary's float, but a returned float is exact in every bit. No mapping scales a product by one.
+    boundary's float, but a returned float is exact in every bit.
     """
     overload = call.overload
     mapped = record["mapping"], record["exit"]
     returned = record["written_as"] if record["form"] in ("returned", "boundary") else None
     if "extreme" in record:
-        if "terms" not in record:
-            return set()
         return {"raw": {("extreme", overload, *record["extreme"])},
                 "returned": {("extreme", *mapped, returned, *record["extreme"])}}.get(record["form"], set())
     scales = record.get("scales", ())
@@ -793,9 +795,9 @@ def _index(report):
             if mapping.get(key):
                 lines += ["", f"{title}: {', '.join(mapping[key])}"]
     if marked := {row["directory"]: row["host_only"] for row in report["cases"] if "host_only" in row}:
-        lines += ["", "## Programs for the CPU", "", "No part of these programs has a mapping. The limits on host work do not "
-                  "apply to them, and every other rule does. The limits hold for all other programs.", "",
-                  "| Program | Why it has no mapping |", "| --- | --- |",
+        lines += ["", "## Programs for the CPU", "", "The hardware cannot compute these programs alone. The limits on host work do "
+                  "not apply to them, and every other rule does. The limits hold for all other programs.", "",
+                  "| Program | Why |", "| --- | --- |",
                   *(f"| [{directory}]({directory}/) | {reason} |" for directory, reason in marked.items())]
     if report.get("undeclared"):
         lines += ["", f"No case crosses a limit that the design does not declare: {', '.join(report['undeclared'])}"]
