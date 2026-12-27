@@ -358,7 +358,7 @@ def _refused_calls(root, design, outcomes, jobs, start):
 
 
 def _telling(design, outcomes):
-    """One witness for each thing that a call proves, and the calls near a hardware limit whose worker was lost.
+    """One witness for each thing that a call proves, and the calls near a limit whose worker was lost.
 
     Calls that prove two new things go first. Then a call that crosses no limit goes if the others prove all that it does.
     """
@@ -377,7 +377,8 @@ def _telling(design, outcomes):
             keep(witness, new)
     probed = len(kept)
     limited, lost = limit_witnesses(design, found)
-    for witness in [*limited, *large_witnesses(design, found)]:
+    large, lost_large = large_witnesses(design, found)
+    for witness in limited + large:
         keep(witness)
     proves = [_proves(call, record) for call, _, record in kept]
     left = Counter(proof for proofs in proves for proof in proofs)
@@ -388,7 +389,7 @@ def _telling(design, outcomes):
     for witness, proofs in zip(kept, proves, strict=True):
         if witness:
             witness[2]["proves"] = sorted(map(str, proofs))
-    return [witness for witness in kept if witness], lost
+    return [witness for witness in kept if witness], lost + lost_large
 
 
 def _capture(root, design, kept, jobs, *, capture=_witness, start=0):

@@ -656,6 +656,7 @@ def large_witnesses(design, found):
     """For each region mapping and exit, the call with the most scales and weights, grown to over half of ``LARGEST``.
 
     A compiler may treat a program of that size in another way than a small one.
+    Returns the witnesses, and the first call of each group whose worker was lost.
     """
     groups = {}
     for call, compute, record in found:
@@ -664,7 +665,8 @@ def large_witnesses(design, found):
     for calls in groups.values():
         calls.sort(key=lambda witness: -len(witness[2]["scales"]) - len(set(witness[2]["weights"])))
     results = isolated(partial(_grown, design), list(groups.values()), cpu_pool.capacity(), timeout=300)
-    return [result for result in results if isinstance(result, tuple)]
+    lost = [str(calls[0][0]) for calls, result in zip(groups.values(), results, strict=True) if result == "worker_lost"]
+    return [result for result in results if isinstance(result, tuple)], lost
 
 
 def _grown(design, calls):
