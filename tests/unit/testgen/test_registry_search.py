@@ -260,6 +260,14 @@ def test_rounded_floats_come_from_each_class_of_scalar_and_from_tensors_beyond_a
     assert past >= {("returned", torch.int8), ("returned", torch.int32), ("boundary", torch.float32)}
 
 
+def test_no_matrix_product_is_scaled_by_an_extreme_scalar():
+    design = load_design("examples/designs/gemmini/spec")
+    outcomes = search(design, ["aten.baddbmm.default"], jobs=1)
+    assert any("extreme" in record for *_, record in outcomes["aten.baddbmm.default"]["witnesses"])
+    kept, _ = _telling(design, outcomes)
+    assert kept and not any("extreme" in record for *_, record in kept)
+
+
 def test_the_suite_returns_floats_scaled_by_a_tiny_and_a_huge_scalar():
     design = load_design("examples/designs/gemmini/spec")
     kept, _ = _telling(design, search(design, ["aten.mul.Scalar", "aten.div.Scalar"], jobs=2))

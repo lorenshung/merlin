@@ -448,12 +448,14 @@ def _proves(call, record):
     """The operator, the kind of computation that the mapping executes, and what a compiler reads it from.
 
     A call with an extreme scalar takes the place of no other call. Its integers only saturate or vanish, and so does a
-    boundary's float, but a returned float is exact in every bit.
+    boundary's float, but a returned float is exact in every bit. No mapping scales a product by one.
     """
     overload = call.overload
     mapped = record["mapping"], record["exit"]
     returned = record["written_as"] if record["form"] in ("returned", "boundary") else None
     if "extreme" in record:
+        if "terms" not in record:
+            return set()
         return {"raw": {("extreme", overload, *record["extreme"])},
                 "returned": {("extreme", *mapped, returned, *record["extreme"])}}.get(record["form"], set())
     scales = record.get("scales", ())
