@@ -281,17 +281,16 @@ def widened(call, result_types=()):
 
 
 def rescaled(call, scalars=CLASSES):
-    """``(argument, scalar, call)`` for each number argument, which the call has replaced by each scalar."""
+    """``(argument, scalar, call)`` for each number argument, given or by default, which each scalar replaces."""
     arguments = resolve(call.overload)._schema.arguments
-    numbers = [str(a.real_type) in ("number", "Optional[number]") for a in arguments]
     given = dict(zip((a.name for a in arguments), call.args, strict=False)) | dict(call.kwargs)
-    for argument, number in zip(arguments, numbers, strict=True):
-        if number and argument.name in given:
+    values = [given.get(a.name, a.default_value) for a in arguments]
+    for i, argument in enumerate(arguments):
+        number = str(argument.real_type) in ("number", "Optional[number]")
+        if number and (argument.name in given or values[i] is not None):
             for scalar in scalars:
-                values = given | {argument.name: scalar}
-                yield argument.name, scalar, Call(
-                    call.overload, tuple(values[a.name] for a in arguments[:len(call.args)]),
-                    tuple((name, values[name]) for name, _ in call.kwargs), "scalar")
+                changed_values = [*values[:i], scalar, *values[i + 1:]]
+                yield argument.name, scalar, replace(_call(call.overload, arguments, changed_values), source="scalar")
 
 
 def optioned(call, dtype):

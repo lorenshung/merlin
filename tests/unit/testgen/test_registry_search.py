@@ -103,8 +103,11 @@ def test_every_number_argument_also_takes_each_class_of_scalar():
     assert not list(rescaled(Call("aten.permute.default", (Slot((4, 3)), (1, 0)))))
 
 
-def test_a_traced_call_that_omits_its_defaults_is_rescaled():
-    assert [c.args for *_, c in rescaled(Call("aten.add.Scalar", (Slot((4,)), 2)))] == [(Slot((4,)), v) for v in CLASSES]
+def test_a_traced_call_is_also_rescaled_from_the_defaults_that_it_omits():
+    assert [c.args[1:] for *_, c in rescaled(Call("aten.add.Scalar", (Slot((4,)), 2)))] == [
+        *((v, 1) for v in CLASSES), *((2, v) for v in CLASSES)]
+    product = Call("aten.addmm.default", (Slot((3, 5)), Slot((3, 4)), Slot((4, 5))))
+    assert [dict(c.kwargs) for *_, c in rescaled(product, (0,))] == [{"beta": 0, "alpha": 1}, {"beta": 1, "alpha": 0}]
 
 
 def test_a_resized_call_keeps_equal_axes_equal():
