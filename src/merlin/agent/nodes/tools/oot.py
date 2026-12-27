@@ -41,6 +41,7 @@ from merlin.common import cpu_pool
 
 MAX_COUNT, MAX_DIM, TIMEOUT_S = 8, 32, 120.0
 DETAIL_CHARS = 15_000  # of failure details in one reply, below the broker's cap on output
+LONGEST = 40  # programs whose cycles one reply names
 PUBLIC_SEED = 0
 # Agent seeds draw from [2^30, 2^31); evaluation seeds must lie below 2^30 (RunConfig.validate).
 SEED_SPACE = 2**30
@@ -239,8 +240,11 @@ def _operators(args) -> int:
             details[check["name"]] = check["detail"]
         else:
             others.append(check["name"])
+    cycles = verdict.get("metrics", {}).get("cycles_by_program", {})
+    longest = dict(sorted(cycles.items(), key=lambda item: -item[1])[:LONGEST])
     print(json.dumps({"passed": verdict["passed"], "summary": verdict["summary"], "failing": details,
-                      "failing_without_detail": ",".join(others), "failed_when_last_run": len(left)}, indent=1))  # fmt: skip
+                      "failing_without_detail": ",".join(others), "failed_when_last_run": len(left),
+                      "most_cycles": longest}, indent=1))  # fmt: skip
     return 0 if verdict["passed"] else 1
 
 

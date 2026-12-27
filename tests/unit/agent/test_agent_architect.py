@@ -568,7 +568,9 @@ def operator_check(tmp_path, functional, monkeypatch):
         names = [name for name in names if program is None or name in program]
         graded.append((repo, bundle, names, options))
         checks = [{"name": name, "passed": name not in wrong, "detail": wrong.get(name, "")} for name in names]
-        return {"passed": all(c["passed"] for c in checks), "summary": "", "checks": checks}
+        cycles = {name: 100 * i for i, name in enumerate(names)}
+        return {"passed": all(c["passed"] for c in checks), "summary": "", "checks": checks,
+                "metrics": {"cycles_by_program": cycles}}
 
     monkeypatch.setattr("merlin.oot.grading.phase.qualify_phase", qualify_phase)
 
@@ -586,6 +588,7 @@ def test_the_authors_operator_check_is_the_operator_gate(operator_check, capsys)
 
     code, reply = operator_check.check("all")
     assert code == 1 and reply["failing"] == operator_check.wrong
+    assert list(reply["most_cycles"].items()) == [("c", 200), ("b", 100), ("a", 0)]
     (tier,) = [t for t in operator_check.arch.config.tiers if t.name == "operators"]
     assert main([*tier.argv[3:], str(operator_check.arch.config.workspace)]) == 0
     assert operator_check.graded[0] == operator_check.graded[1]
