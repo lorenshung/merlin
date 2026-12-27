@@ -86,6 +86,19 @@ def test_an_imported_linear_program_becomes_one_verified_dispatch(function, shap
     assert_same_values(result, source, random_inputs(source))
 
 
+@pytest.mark.parametrize("function,shapes", [
+    (lambda t, x, y: x.t().int() @ y.int(), [(5, 6), (5, 4)]),
+    (lambda t, x, y: x.int() @ y.t().int(), [(6, 5), (4, 5)]),
+    (lambda t, x, y: x[1:5, ::2].int() @ y.int(), [(6, 5), (3, 4)]),
+    (lambda t, x, y, z: t.cat([x, y], 1).int() @ z.int(), [(3, 4), (3, 2), (6, 5)]),
+], ids=["left", "right", "slice", "cat"])
+def test_a_copy_that_feeds_a_product_leaves_the_host(function, shapes):
+    source = imported(function, *shapes)
+    result = place(source)
+    assert verify(ir.parse(result.text), [GEMMINI])["host_ops"] == 0
+    assert_same_values(result, source, random_inputs(source))
+
+
 def test_a_sum_of_saturated_sums_is_a_region_of_its_own():
     def program(torch, x, y):
         def narrow(value):
