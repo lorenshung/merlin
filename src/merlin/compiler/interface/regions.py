@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 import math
 
 import numpy as np
-from xdsl.dialects import arith, func, tensor
+from xdsl.dialects import arith, func, scf, tensor
 from xdsl.dialects.builtin import (
     AffineMapAttr, DenseIntOrFPElementsAttr, FixedBitwidthType, Float32Type, Float64Type, FloatAttr, IndexType,
     IntegerAttr, IntegerType, TensorType, f32, i1, i8, i32, i64,
@@ -686,19 +686,7 @@ class _Decoder:
             if arg.uses and arg not in accumulators:
                 where = at(value, indexing)
                 local[arg] = self.env[value] if where is None else _take(self.env[value], where)
-        for inner in body.ops:
-            if inner is body.last_op or inner in combiners:
-                continue
-            args = [local[v] if v in local else self.widened(v, points, inner) for v in inner.operands
-                    if not isinstance(v.type, TensorType)]
-            if isinstance(inner, IndexOp):
-                local[inner.results[0]] = _known(index[inner.dim.value.data])
-            elif isinstance(inner, tensor.ExtractOp):
-                local[inner.results[0]] = self.extract(inner, self.env[inner.tensor], args)
-            elif isinstance(inner, arith.ConstantOp):
-                local[inner.results[0]] = self.constant(inner, points)
-            else:
-                local[inner.results[0]] = self.scalar(inner, args)
+        self.pointwise(body, local, index, points, combiners)
         results = []
         for i, (init, arg, indexing) in enumerate(outputs):
             source = body.last_op.operands[i] if parallel else next(v for v in combiners[i].operands if v is not arg)
@@ -712,6 +700,40 @@ class _Decoder:
                 value = _take(value, np.argsort(to))
             results.append(value)
         return results
+
+    def pointwise(self, body, local, index, points, skipped=()):
+        """Run a loop body at every point. A loop inside it runs step by step."""
+        for op in body.ops:
+            if op is body.last_op or op in skipped:
+                continue
+            args = [local[v] if v in local else self.widened(v, points, op) for v in op.operands
+                    if not isinstance(v.type, TensorType)]
+            if isinstance(op, IndexOp):
+                results = [_known(index[op.dim.value.data])]
+            elif isinstance(op, tensor.ExtractOp):
+                results = [self.extract(op, self.env[op.tensor], args)]
+            elif isinstance(op, arith.ConstantOp):
+                results = [self.constant(op, points)]
+            elif isinstance(op, scf.ForOp):
+                results, inner = args[3:], op.body.block
+                for step in self.steps(op, args[:3], points):
+                    local.update(zip(inner.args, [_known(np.full(points, step)), *results], strict=True))
+                    self.pointwise(inner, local, index, points)
+                    results = [local[v] if v in local else self.widened(v, points, op) for v in inner.last_op.operands]
+            else:
+                results = [self.scalar(op, args)]
+            local.update(zip(op.results, results, strict=True))
+
+    @staticmethod
+    def steps(op, bounds, points):
+        numbers = [np.unique(bound.constant) for bound in bounds if bound.known]
+        if [n.size for n in numbers] != [1, 1, 1]:
+            raise RegionRefused("data_dependent_index", op)
+        if any(isinstance(value.type, TensorType) for value in op.operands):
+            raise RegionRefused("unsupported_operation", op)
+        steps = range(*(n.item() for n in numbers))
+        _bounded(len(steps) * points, op)
+        return steps
 
     @staticmethod
     def combiner(op, value, accumulator):

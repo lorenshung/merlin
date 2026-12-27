@@ -249,6 +249,46 @@ def test_a_body_that_is_not_shown_exact_is_refused(name):
     assert refusal.value.code == code
 
 
+def sum_in_loops(last):
+    """Sums of columns 1 to ``last - 1`` of each row, two at a time."""
+    return body(f"""func.func @forward(%x: tensor<3x9xi8>) -> tensor<3xi32> {{
+      %e = tensor.empty() : tensor<3xi32>
+      %y = linalg.generic {{indexing_maps = [affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]}}
+          outs(%e : tensor<3xi32>) {{
+        ^bb0(%u: i32):
+          %i = linalg.index 0 : index
+          %zero = arith.constant 0 : i32
+          %a = arith.constant 0 : index
+          %b = arith.constant 1 : index
+          %c = arith.constant 2 : index
+          %last = arith.constant 9 : index
+          %total = scf.for %j = %b to {last} step %c iter_args(%s = %zero) -> (i32) {{
+            %pair = scf.for %k = %a to %c step %b iter_args(%t = %s) -> (i32) {{
+              %at = arith.addi %j, %k : index
+              %v = tensor.extract %x[%i, %at] : tensor<3x9xi8>
+              %w = arith.extsi %v : i8 to i32
+              %n = arith.addi %t, %w : i32
+              scf.yield %n : i32
+            }}
+            scf.yield %pair : i32
+          }}
+          linalg.yield %total : i32
+      }} -> tensor<3xi32>
+      func.return %y : tensor<3xi32>
+    }}""")
+
+
+def test_a_scalar_loop_with_known_bounds_is_run_step_by_step():
+    block = sum_in_loops("%last")
+    region, = decode(GEMMINI, block)
+    assert terms(region) == [(row, 0, 9 * row + column, 1) for row in range(3) for column in range(1, 9)]
+    inputs = draws(block.arg_types)
+    assert value(region, inputs) == evaluated(block, inputs)[0].ravel().tolist()
+    with pytest.raises(RegionRefused) as refusal:
+        decode(GEMMINI, sum_in_loops("%i"))
+    assert refusal.value.code == "data_dependent_index"
+
+
 @pytest.mark.parametrize("result,admitted", [("i8", ("transfer", "copy")), ("i32", ("accumulate", "raw")),
                                              ("i64", ("accumulate", "raw"))])
 def test_a_bool_widens_as_a_byte_that_holds_zero_or_one(result, admitted):
