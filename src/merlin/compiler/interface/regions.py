@@ -457,14 +457,22 @@ def _gain(tail):
 
 
 def _narrow(sums, scale, bits, relu):
-    """The declared scaled readout: binary32 product, round to nearest even, saturate."""
-    low, high = signed_bounds(bits)
-    return np.clip(np.rint(np.asarray(sums, np.float32) * scale), 0 if relu else low, high).astype(np.int64)
+    """The declared scaled readout: rectify, binary32 product, round to nearest even, saturate."""
+    sums = np.maximum(sums, 0) if relu else sums
+    return np.clip(np.rint(np.asarray(sums, np.float32) * scale), *signed_bounds(bits)).astype(np.int64)
 
 
-def _scale(case, bits, relu):
-    """``(scale, divisor)`` whose readout of ``sum / divisor`` is the tail on every sum, or None."""
-    for divisor, sums in ((case.unit, case.sums), (1, case.unit * case.sums)):
+def _scale(case, input_bits, bits, relu):
+    """``(scale, divisor)`` whose readout of ``sum / divisor`` is the tail on every sum, or None.
+
+    Hardware rectifies the sum before it scales. A rectified negative multiple is therefore the negated sum, rectified,
+    times a positive scale.
+    """
+    sign = -1 if relu and case.gain < 0 else 1
+    for unit, sums in ((case.unit, case.sums), (1, case.unit * case.sums)):
+        divisor, sums = sign * unit, sign * sums
+        if sums.max() > signed_bounds(input_bits)[1]:
+            continue
         near = np.float32(case.gain * divisor)
         for scale in (near, np.nextafter(near, np.float32(0)), np.nextafter(near, np.float32(np.inf))):
             if abs(float(scale)) < 2.0**96 and np.array_equal(_narrow(sums, scale, bits, relu), case.values):
@@ -900,7 +908,7 @@ class _Decoder:
             elif not value.wraps or value.wraps in self.sums:
                 cases = cases or self.cases(value)
                 for relu in (False, True)[:1 + ("relu_after_narrow" in binding)]:
-                    found = [_scale(case, bits, relu) for case in cases]
+                    found = [_scale(case, _bits(self.design, readout["input"]), bits, relu) for case in cases]
                     if None in found:
                         continue
                     scale, divisor = np.empty(constant.size, np.float32), np.empty(constant.size, np.int64)

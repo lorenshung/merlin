@@ -235,6 +235,14 @@ REFUSED = {
     "float_result": ("no_readout", "f32", "%r = arith.sitofp %a : i8 to f32", "i8"),
     "poison": ("undefined_value", "i8", "%k = arith.constant 9.0 : f32\n%f = arith.sitofp %a : i8 to f32\n"
                "%q = arith.mulf %f, %k : f32\n%r = arith.fptosi %q : f32 to i8", "i8"),
+    # Spike rectifies after the scale, so a rectified sum has no portable negative scale.
+    "negative_multiple_of_a_rectified_sum": (
+        "tail_mismatch", "i8", "%k = arith.constant -0.1 : f32\n%z = arith.constant 0 : i8\n%p = arith.maxsi %a, %z : i8\n"
+        "%f = arith.sitofp %p : i8 to f32\n%q = arith.mulf %f, %k : f32\n" + NARROW, "i8"),
+    "rectified_negative_multiple_of_the_least_i32": (
+        "tail_mismatch", "i8", "%k = arith.constant -0.1 : f32\n%z = arith.constant 0.0 : f32\n"
+        "%f = arith.sitofp %a : i32 to f32\n%s = arith.mulf %f, %k : f32\n%q = arith.maximumf %s, %z : f32\n" + NARROW,
+        "i32"),
     "division_whose_reciprocal_rounds": (
         "tail_mismatch", "i8", "%k = arith.constant 14.0 : f32\n%f = arith.sitofp %a : i8 to f32\n"
         "%q = arith.divf %f, %k : f32\n" + NARROW, "i8"),
@@ -255,6 +263,18 @@ def test_a_negated_float_is_its_product_with_minus_one(scale, weight, readout):
                         "%s = arith.mulf %f, %k : f32\n%q = arith.negf %s : f32\n" + NARROW, "i8")
     region, = decode(GEMMINI, block)
     assert set(region.linear.weight.tolist()) == {weight} and set(region.scale.tolist()) == {float(np.float32(readout))}
+    inputs = [np.array([[-128, -5, 0], [5, 64, 127]], np.int8)]
+    assert value(region, inputs) == evaluated(block, inputs)[0].ravel().tolist()
+
+
+@pytest.mark.parametrize("factor", ["-0.1", "-1.0", "-3.0"])
+def test_a_rectified_negative_multiple_rectifies_the_negated_sum(factor):
+    """Hardware rectifies before it scales, so a negative scale would keep the wrong half of the sums."""
+    block = elementwise("i8", f"%k = arith.constant {factor} : f32\n%z = arith.constant 0.0 : f32\n"
+                        "%f = arith.sitofp %a : i8 to f32\n%s = arith.mulf %f, %k : f32\n"
+                        "%q = arith.maximumf %s, %z : f32\n" + NARROW, "i8")
+    region, = decode(GEMMINI, block)
+    assert region.relu and (region.scale > 0).all() and (region.linear.weight < 0).all()
     inputs = [np.array([[-128, -5, 0], [5, 64, 127]], np.int8)]
     assert value(region, inputs) == evaluated(block, inputs)[0].ravel().tolist()
 
