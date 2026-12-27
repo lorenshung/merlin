@@ -249,6 +249,16 @@ def test_a_body_that_is_not_shown_exact_is_refused(name):
     assert refusal.value.code == code
 
 
+@pytest.mark.parametrize("scale,weight,readout", [(1.0, -1, 1.0), (0.1, 1, -0.1)])
+def test_a_negated_float_is_its_product_with_minus_one(scale, weight, readout):
+    block = elementwise("i8", f"%k = arith.constant {scale} : f32\n%f = arith.sitofp %a : i8 to f32\n"
+                        "%s = arith.mulf %f, %k : f32\n%q = arith.negf %s : f32\n" + NARROW, "i8")
+    region, = decode(GEMMINI, block)
+    assert set(region.linear.weight.tolist()) == {weight} and set(region.scale.tolist()) == {float(np.float32(readout))}
+    inputs = [np.array([[-128, -5, 0], [5, 64, 127]], np.int8)]
+    assert value(region, inputs) == evaluated(block, inputs)[0].ravel().tolist()
+
+
 def sum_in_loops(last):
     """Sums of columns 1 to ``last - 1`` of each row, two at a time."""
     return body(f"""func.func @forward(%x: tensor<3x9xi8>) -> tensor<3xi32> {{

@@ -49,7 +49,7 @@ _PRODUCTS = {"arith.muli", "arith.mulf", "arith.divf"}
 _SUMS = {"arith.addi": 1, "arith.addf": 1, "arith.subi": -1, "arith.subf": -1}
 _MONOTONE_IN_VARIABLE = {
     "arith.sitofp", "arith.fptosi", "arith.extf", "arith.truncf", "arith.mulf", "arith.maximumf", "arith.minimumf",
-    "arith.maxsi", "arith.minsi", "math.roundeven",
+    "arith.maxsi", "arith.minsi", "arith.negf", "math.roundeven",
 }
 _SEES_SIGN_OF_ZERO = {"arith.bitcast", "math.copysign"}
 _ORDERED = {"arith.cmpi": range(2, 6), "arith.cmpf": (*range(2, 6), *range(9, 13))}
@@ -453,7 +453,7 @@ def _gain(tail):
     if tail.op is None:
         return gain
     factor = next((float(arg.item()) for arg in tail.args if isinstance(arg, np.ndarray)), 1.0) or 1.0
-    return {"arith.mulf": gain * factor, "arith.divf": gain / factor}.get(tail.op.name, gain)
+    return {"arith.mulf": gain * factor, "arith.divf": gain / factor, "arith.negf": -gain}.get(tail.op.name, gain)
 
 
 def _narrow(sums, scale, bits, relu):
@@ -584,6 +584,8 @@ class _Decoder:
                 return None
             product = replace(_times(value, factor.constant), shift=value.shift + factor.shift)
             return self.settle(product, element, op)
+        if name == "arith.negf":
+            return self.settle(_times(args[0], -1), element, op)
         if name not in _SUMS or (args := _aligned(args)) is None:
             return None
         left, right = args
