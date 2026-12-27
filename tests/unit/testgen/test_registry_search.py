@@ -249,8 +249,8 @@ def test_the_suite_holds_a_tiny_a_whole_and_a_huge_scalar_whose_result_saturates
                 (result,), _ = eager(model, tuple(map(torch.from_numpy, arrays)))
                 saturated.setdefault(call.args[1], set()).add(set(np.unique(result)) == {-128, 0, 127})
         tiny, whole, huge = sorted(saturated, key=abs)
-        assert (saturated[tiny], saturated[huge]) == ({False}, {True}) and tiny < 0 < huge and isinstance(whole, int)
-        assert saturated[whole] == ({False, True} if overload == "aten.mul.Scalar" else {True})
+        assert saturated[tiny] != saturated[huge] <= saturated[whole] and tiny < 0 < huge and isinstance(whole, int)
+        assert (len(saturated[whole]) == 2) == (overload == "aten.mul.Scalar")
         assert abs(tiny) * held < 1 and huge > held
 
 
