@@ -3,7 +3,7 @@
 ``merlin oot run`` checks the numbers a compiled program computes. These checks read the
 accelerator command stream that computed them and report breaks of hardware rules,
 each bound taken from the RTL facts (CIRCT-extracted, ``MERLIN_RTL_FACTS`` or
-``--facts``). They are advisory: a grade never passes or fails on them, and a clean
+``--facts``). They are advisory, and a clean
 result means the stream is hardware-legal, not that its numbers are right; ``--gate RULE,...``
 (:func:`gated`) makes the named rules fail the tier and leaves the others advisory. Whole-phase
 qualification on functional Spike fails a program that breaks an order, fence or address rule

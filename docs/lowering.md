@@ -19,7 +19,7 @@ The phases always run, in this order. A plan cannot add a phase, skip one, or re
 | normalize | exact cleanup every program receives | Merlin | `compiler/normalize` |
 | transform | exact library passes | **plan**: which ones, in what order, with what options | `compiler/pipeline.TRANSFORMS` |
 | cleanup | unread values and duplicate work the transforms left behind | Merlin | `compiler/normalize` |
-| place | legal alternatives for each contraction site, on each unit | Merlin decides legality; **the plan** chooses among the legal alternatives | `compiler/placement` |
+| place | legal alternatives for each contraction site and linear region, on each unit | Merlin decides legality; **the plan** chooses among the legal alternatives | `compiler/placement` |
 | materialize | each placed region becomes a `dispatch`; residency intent is recorded | Merlin | `compiler/interface/materialize.py` |
 | emit | verify placed MLIR and derive the host/device program schedule | Merlin | `compiler/placement/outlined.py`, `compiler/schedule/program.py` |
 | check | the independent interpreter must match the prepared program bit for bit | Merlin | `compiler/pipeline.check`, `verification/interface.py` |
@@ -89,7 +89,7 @@ Outlining is refused, before anything changes, if an intermediate value of the r
 `DIR/<program>/`:
 
 - `interface.mlir` contains the placed MLIR program.
-- `placement.json` (`merlin.placement`): for every contraction site, its kind, shape, full menu of legal alternatives (unit, variant, mapping, exit, absorbed operations, parameters), the choice and why. Float contractions are listed, with the reason they stay on the host.
+- `placement.json` (`merlin.placement`): for every site, its kind, shape, full menu of legal alternatives (unit, variant, mapping, exit, absorbed operations, parameters), the choice and why. Float contractions are listed, with the reason they stay on the host.
 - `lowering.json` (`merlin.lowering`): the phases, the plan digest, unit design digests, normalization rewrites and weight layouts, transforms with rewrite counts, the interface census (dispatches and contractions per unit, host operations), the check, and the time per phase.
 - With `--stages`, inspect `normalized.mlir`, each `transform-NN-PASS.mlir` before cleanup, and
   `transformed.mlir` after cleanup when the plan requests transforms. Each transform record links
