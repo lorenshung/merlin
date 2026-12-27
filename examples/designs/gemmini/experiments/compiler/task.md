@@ -28,7 +28,7 @@ The hardware runs commands out of order with the host, and the functional simula
 
 The `operators` check also limits how the code grows. It compiles one computation for each form in `accepts` (except `dispatch_tile`) and each row in `region_mappings` at two sizes, where every dimension is 8 tiles and one element, then 32 tiles and one element. The large program's object may hold at most 2.0 times the bytes of instructions and constants of the small one. Issue repeated commands from counted loops, and compute their addresses there instead of storing a table of commands.
 
-In the `operators` check, compiling a program may take 600 seconds, and so may running it on the simulator. A program that takes longer fails. In `operators-rtl`, each may take 1,800 seconds.
+In the `operators` check, compiling a program may take 600 seconds, and so may running it on the simulator. A program that takes longer fails. In `operators-rtl`, each may take 1,800 seconds, which is about 4 million cycles.
 
 Your compiler lowers each program through these levels:
 
