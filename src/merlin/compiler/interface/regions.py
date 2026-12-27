@@ -171,6 +171,11 @@ def _element(typ):
     return typ.element_type if isinstance(typ, TensorType) else typ
 
 
+def _stored(element):
+    """A stored bool is a byte that holds 0 or 1."""
+    return i8 if element == i1 else element
+
+
 def _storage(element):
     return reference.storage_dtype(str(element))
 
@@ -488,7 +493,7 @@ class _Decoder:
         self.wrapping = self.sums | {IntegerType(_bits(design, readout["output"])) for readout in residues
                                      if readout["steps"] == WRAPPED}
         self.inputs = [_element(arg.type) for arg in block.args]
-        bounds = [signed_bounds(e.width.data) if isinstance(e, IntegerType) and e != i1 else (np.nan, np.nan)
+        bounds = [(0, 1) if e == i1 else signed_bounds(e.width.data) if isinstance(e, IntegerType) else (np.nan, np.nan)
                   for e in self.inputs]
         self.low, self.high = np.array(bounds, np.float64).reshape(-1, 2).T
         self.env = {}
@@ -542,8 +547,14 @@ class _Decoder:
     def summed(self, op, args):
         """The result when it is a sum again, or None."""
         name, element = op.name, _element(op.results[0].type)
+        if name in ("arith.extui", "arith.uitofp"):
+            value, = args  # Unsigned and signed reads agree on a value that is never negative.
+            whole = not value.shift and not value.wraps and (self.interval(value)[0] >= 0).all()
+            return value if whole and self.fits(value, element) else None
         if name in _CONVERSIONS:
             value, = args
+            if _element(op.operands[0].type) == i1:
+                return None
             if name == "arith.trunci" and not value.shift and not self.fits(value, element) and element in self.wrapping:
                 return replace(value, wraps=element)
             whole = not value.shift or name in ("arith.extf", "arith.truncf")
@@ -889,7 +900,7 @@ class _Decoder:
         return (value.tail is None and not value.wraps and not value.shift
                 and isinstance(element, FixedBitwidthType) and element.bitwidth % 8 == 0
                 and (isinstance(element, IntegerType) or value.constant.dtype == _storage(element))
-                and all(i < len(self.inputs) and self.inputs[i] == element for i in np.unique(operand))
+                and all(i < len(self.inputs) and _stored(self.inputs[i]) == element for i in np.unique(operand))
                 and bool((weight == 1).all()) and bool((row[1:] > row[:-1]).all()) and not value.constant[row].any())
 
 
@@ -926,7 +937,7 @@ def check(design, name, regions, input_types):
         if "products" not in row and (linear.operand >= len(input_types)).any():
             raise RegionRefused("product_of_inputs", detail=name)
         formats = {IntegerType(_bits(design, fmt)) for fmt in row["inputs"]}
-        if any(_element(input_types[operand]) not in formats for operand in linear.inputs(len(input_types))):
+        if any(_stored(_element(input_types[operand])) not in formats for operand in linear.inputs(len(input_types))):
             raise RegionRefused("input_format", detail=name)
         low, high = row["weights"]
         if not _within(linear.weight, (low, high)):
@@ -978,7 +989,7 @@ def emit(design, result_shape, taps, accesses, input_types, *, constant=0, exit=
             total = value if inside is None else b.emit(arith.SelectOp, inside, value, total)
             continue
         if value.type != element:
-            value = b.emit(arith.ExtSIOp, value, element)
+            value = b.emit(arith.ExtUIOp if value.type == i1 else arith.ExtSIOp, value, element)
         if access.weight != 1:
             value = b.emit(arith.MuliOp, value, b.constant(access.weight, element))
         if inside is not None:
@@ -1078,6 +1089,8 @@ def draw(design, name, exit, rng, max_dim):
             access, extents = _drawn_access(rng, operand, shape, taps, weight or 1)
             accesses.append(access)
             element = shared if copied else IntegerType(_bits(design, rng.choice(row["inputs"])))
+            if not copied and element == i8 and rng.random() < 1 / 8:
+                element = i1
             types.append(TensorType(element, extents))
         options = {"constant": rng.choice((0, rng.randint(-128, 127))), "exit": exit}
         steps = None if copied else design.numerics["readouts"][exit]["steps"]

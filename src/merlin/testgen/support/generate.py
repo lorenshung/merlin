@@ -376,8 +376,9 @@ def _telling(design, outcomes):
         for witness in found:
             keep(witness, new)
     probed = len(kept)
-    limited, lost = limit_witnesses(design, found)
-    large, lost_large = large_witnesses(design, found)
+    numbers = [witness for witness in found if str(witness[1]) != "torch.bool"]  # A bool would stand in for them.
+    limited, lost = limit_witnesses(design, numbers)
+    large, lost_large = large_witnesses(design, numbers)
     for witness in limited + large:
         keep(witness)
     proves = [_proves(call, record) for call, _, record in kept]

@@ -211,6 +211,8 @@ def program(call, narrow, compute, form="raw"):
             if ((results > limits.min) & (results < limits.max)).float().mean() >= 0.1:
                 return model, smaller
         return model, arrays
+    if compute == torch.bool:
+        return Typed(call), [a < 0 for a in inputs(call, *[torch.iinfo(narrow).bits] * 2)]
     if form == "wide":
         return Typed(call), inputs(call, torch.iinfo(narrow).bits, torch.iinfo(compute).bits)
     if form == "boundary":
@@ -340,6 +342,8 @@ def _probe(design, types, item):
     telling call is tried again with arguments that a lowering cannot ignore or swap, with each option on its own, with a
     row longer than one transfer, with fewer elements than a local row, with wide inputs, and with each class of scalar.
     """
+    import torch
+
     from merlin.testgen.support.registry import CLASSES, accept, extremes, rescaled, resized, tile_axes, widened
 
     _, calls = item
@@ -349,7 +353,8 @@ def _probe(design, types, item):
     def tried_as(call, compute, form, why):
         result = attempt(design, call, narrow, compute, (narrow, wide), form=form)
         if isinstance(result, str):
-            left.setdefault(result, (call, compute, form))
+            if compute != torch.bool:
+                left.setdefault(result, (call, compute, form))
             reasons[f"{result}:{why}"] += 1
             return []
         return [(call, compute, result)]
@@ -385,7 +390,7 @@ def _probe(design, types, item):
                           for _, _, record in tried_as(call, compute, "raw", f"{name}={scalar}")]
     typed = []
     for call in widened(first, (wide, narrow)) if found else ():
-        typed += tried_as(call, wide, "wide", "wide")
+        typed += tried_as(call, wide, "wide", "wide") + tried_as(call, torch.bool, "wide", "bool")
     if found and (first, narrow) not in [witness[:2] for witness in found]:
         typed += tried_as(first, narrow, "wide", "narrow")
     clamped = []

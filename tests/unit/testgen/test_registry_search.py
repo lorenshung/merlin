@@ -285,6 +285,13 @@ def test_the_suite_returns_floats_scaled_by_a_tiny_and_a_huge_scalar():
                         for compute in (torch.int8, torch.int32) for huge in (False, True)}
 
 
+def test_the_suite_copies_bools_and_leaves_the_limits_to_numbers():
+    design = load_design("examples/designs/gemmini/spec")
+    kept, _ = _telling(design, search(design, ["aten._to_copy.default", "aten.cat.default"], jobs=2))
+    bools = [(dict(call.kwargs)["dtype"], record["past"]) for call, compute, record in kept if compute == torch.bool]
+    assert sorted(bools, key=str) == [(torch.int32, []), (torch.int8, [])]
+
+
 def test_a_convolution_gradient_of_a_single_output_is_kept():
     design = load_design("examples/designs/gemmini/spec")
     kept, _ = _telling(design, search(design, ["aten.conv1d.default", "aten.convolution_backward.default"], jobs=2))

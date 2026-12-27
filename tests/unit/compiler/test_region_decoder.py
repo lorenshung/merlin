@@ -230,6 +230,8 @@ REFUSED = {
         "tail_domain", "i8", "%k = arith.constant -1.0 : f32\n%f = arith.sitofp %a : i32 to f32\n"
         "%g = arith.mulf %f, %k : f32\n%t = arith.cmpf olt, %f, %g : f32\n%q = arith.select %t, %g, %f : f32\n"
         + NARROW, "i32"),
+    "true_as_minus_one": ("tail_mismatch", "i8", "%r = arith.extsi %a : i1 to i8", "i1"),
+    "sum_of_bools": ("may_wrap", "i1", "%r = arith.addi %a, %b : i1", "i1", "i1"),
     "float_result": ("no_readout", "f32", "%r = arith.sitofp %a : i8 to f32", "i8"),
     "poison": ("undefined_value", "i8", "%k = arith.constant 9.0 : f32\n%f = arith.sitofp %a : i8 to f32\n"
                "%q = arith.mulf %f, %k : f32\n%r = arith.fptosi %q : f32 to i8", "i8"),
@@ -245,6 +247,16 @@ def test_a_body_that_is_not_shown_exact_is_refused(name):
     with pytest.raises(RegionRefused) as refusal:
         decode(GEMMINI, elementwise(result, scalars, *inputs))
     assert refusal.value.code == code
+
+
+@pytest.mark.parametrize("result,admitted", [("i8", ("transfer", "copy")), ("i32", ("accumulate", "raw")),
+                                             ("i64", ("accumulate", "raw"))])
+def test_a_bool_widens_as_a_byte_that_holds_zero_or_one(result, admitted):
+    block = elementwise(result, f"%r = arith.extui %a : i1 to {result}", "i1")
+    regions, inputs = decode(GEMMINI, block), [np.array([[0, 1, 1], [1, 0, 0]], bool)]
+    assert (matches(GEMMINI, regions, block.arg_types)[0], regions[0].exit) == admitted
+    actual, expected = design_reference.region(GEMMINI, regions, inputs)[0], evaluated(block, inputs)[0]
+    assert actual.dtype == expected.dtype and actual.tolist() == expected.tolist() == inputs[0].astype(int).tolist()
 
 
 WRAPPING = {

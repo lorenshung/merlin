@@ -157,6 +157,9 @@ def inputs_for(params: list[Param], seed: int, index: int, *, bound: int = 2**20
         if p.element in FLOATS:
             arrays.append(rng.standard_normal(size=p.shape).astype(reference.storage_dtype(p.element)))
             continue
+        if p.element == "i1":
+            arrays.append(rng.integers(0, 2, size=p.shape).astype(bool))
+            continue
         info = np.iinfo(reference.storage_dtype(p.element))
         low, high = max(info.min, -bound), min(info.max, bound)
         arrays.append(rng.integers(low, high, size=p.shape, endpoint=True, dtype=info.dtype))
