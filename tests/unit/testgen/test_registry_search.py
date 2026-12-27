@@ -661,6 +661,13 @@ def test_wide_products_are_kept_beside_the_narrow_ones():
     assert ("matmul", "past") in shown and {r["exit"] for *_, r in kept if r["mapping"] == "weighted_wide"} == {"raw", "wrapped"}
 
 
+def test_a_scaled_sum_of_one_product_is_kept_in_each_integer_type():
+    design = load_design("examples/designs/gemmini/spec")
+    kept, _ = _telling(design, search(design, ["aten.addmm.default"], jobs=1))
+    weights = {compute: record["weights"] for _, compute, record in kept if record.get("terms") == [2, 2] and record["form"] == "wide"}
+    assert set(weights) == {torch.int8, torch.int32} and all(1 not in w for w in weights.values())
+
+
 def test_the_search_and_the_draw_keep_wide_inputs_and_rows_longer_than_a_transfer():
     design = load_design("examples/designs/gemmini/spec")
     outcomes = search(design, ["aten.cat.default"], jobs=1)

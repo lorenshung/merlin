@@ -340,7 +340,8 @@ def _probe(design, types, item):
     A plain call returns its input unchanged or reads none. Enough means two calls that are not plain, that read every
     input, and that together show two kinds of computation. From then on, only calls of another rank are tried. The most
     telling call is tried again with arguments that a lowering cannot ignore or swap, with each option on its own, with a
-    row longer than one transfer, with fewer elements than a local row, with wide inputs, and with each class of scalar.
+    row longer than one transfer, with fewer elements than a local row, with wide inputs, with sums of one product, and with
+    each class of scalar.
     """
     import torch
 
@@ -393,10 +394,18 @@ def _probe(design, types, item):
         typed += tried_as(call, wide, "wide", "wide") + tried_as(call, torch.bool, "wide", "bool")
     if found and (first, narrow) not in [witness[:2] for witness in found]:
         typed += tried_as(first, narrow, "wide", "narrow")
+    edge, products = tile_edge(design), []
+    if any(max(record.get("terms", (0,))) > 2 for _, _, record in typed):  # One product is no sum: a lowering may differ.
+        telling = told[0][0] if told else first
+        for call, compute in [(telling, narrow), *((call, wide) for call in widened(telling, (wide, narrow)))]:
+            for axis in tile_axes(edge):
+                products += [(*witness, record | {"product": True}) for *witness, record in
+                             tried_as(resized(call, {axis: 1}), compute, "wide", "product")
+                             if max(record.get("terms", (3,))) <= 2]
     clamped = []
     for call in (first, *widened(first)) if found else ():
         clamped += tried_as(call, wide, "clamped", "clamped")
-    small, edge = [], tile_edge(design)
+    small = []
     for witnesses in (typed, found):
         if small and not _kind(small[0][2])[-1]:
             break
@@ -406,7 +415,7 @@ def _probe(design, types, item):
                 small += tiny
                 break
     options = _options(design, types, [call for call, _, _ in [*told, *found]], reasons)
-    found = [*told, *found, *options, *typed, *clamped, *small, *_lengthened(design, types, [*told, *found], reasons),
+    found = [*told, *found, *options, *typed, *products, *clamped, *small, *_lengthened(design, types, [*told, *found], reasons),
              *_lengthened(design, types, typed, reasons)]
     return [*found, *_float_forms(design, narrow, wide, found)], reasons, left
 

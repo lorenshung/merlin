@@ -472,6 +472,7 @@ def _proves(call, record):
             *(("past", *mapped, record.get("tiled"), returned, limit) for limit in record["past"]), *([("empty", overload)] if "empty" in record else ()),
             *(("told", overload, name) for name in record.get("told", ())),
             *([("wide", overload, record["written_as"])] if record["form"] == "wide" else ()),
+            *([("product", overload, record["written_as"])] if "product" in record else ()),
             *([("option", overload, record["option"])] if "option" in record else ()),
             *([("scalar", overload, *record["scalar"], returned)] if "scalar" in record else ()),
             *([("rank", overload, call.rank(), record["form"] == "wide")] if max(record.get("terms", (2,))) > 1 else ()),
