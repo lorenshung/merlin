@@ -247,9 +247,10 @@ def test_the_suite_holds_a_tiny_a_whole_and_a_huge_scalar_whose_result_saturates
             if call.overload == overload and "extreme" in record and record["form"] == "raw":
                 model, arrays = program(call, torch.int8, compute)
                 (result,), _ = eager(model, tuple(map(torch.from_numpy, arrays)))
-                saturated[call.args[1]] = set(np.unique(result)) == {-128, 0, 127}
+                saturated.setdefault(call.args[1], set()).add(set(np.unique(result)) == {-128, 0, 127})
         tiny, whole, huge = sorted(saturated, key=abs)
-        assert saturated[tiny] != saturated[huge] == saturated[whole] and tiny < 0 < huge and isinstance(whole, int)
+        assert (saturated[tiny], saturated[huge]) == ({False}, {True}) and tiny < 0 < huge and isinstance(whole, int)
+        assert saturated[whole] == ({False, True} if overload == "aten.mul.Scalar" else {True})
         assert abs(tiny) * held < 1 and huge > held
 
 
@@ -263,16 +264,16 @@ def test_rounded_floats_come_from_each_class_of_scalar_and_from_tensors_beyond_a
     assert past >= {("returned", torch.int8), ("returned", torch.int32), ("boundary", torch.float32)}
 
 
-def test_only_a_product_scaled_past_its_input_type_is_left_to_the_cpu(tmp_path):
+def test_only_a_product_scaled_in_floats_past_its_input_type_is_left_to_the_cpu(tmp_path):
     design = load_design("examples/designs/gemmini/spec")
     outcomes = search(design, ["aten.baddbmm.default"], jobs=1)
     drawn_calls, _ = _draw(design, 3, ("aten.baddbmm.default", outcomes["aten.baddbmm.default"]["witnesses"]))
     for index, witnesses in enumerate((_telling(design, outcomes)[0], drawn_calls)):
         rows = [(max(abs(dict(call.kwargs)[name]) for name in ("beta", "alpha")),
-                 _witness(tmp_path, design, (100 * index + i, call, compute, record)))
+                 compute, _witness(tmp_path, design, (100 * index + i, call, compute, record)))
                 for i, (call, compute, record) in enumerate(witnesses) if "terms" not in record]
-        assert {size > 127 for size, _ in rows} == {False, True}
-        assert all(("host_only" in row) == (size > 127) for size, row in rows)
+        assert {size > 127 for size, *_ in rows} == {False, True}
+        assert all(("host_only" in row) == (size > 127 and compute.is_floating_point) for size, compute, row in rows)
 
 
 def test_the_suite_returns_floats_scaled_by_a_tiny_and_a_huge_scalar():

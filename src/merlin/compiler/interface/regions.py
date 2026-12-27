@@ -1073,7 +1073,8 @@ def draw(design, name, exit, rng, max_dim):
         filled = copied and rng.random() < 1 / 8
         accesses, types = [], []
         for operand in range(0 if filled else rng.randint(1, 3)):
-            access, extents = _drawn_access(rng, operand, shape, taps, rng.randint(*row["weights"]) or 1)
+            weight = rng.randint(*row["weights"]) >> rng.randrange(max(1, row["weights"][1].bit_length() - 7))
+            access, extents = _drawn_access(rng, operand, shape, taps, weight or 1)
             accesses.append(access)
             element = shared if copied else IntegerType(_bits(design, rng.choice(row["inputs"])))
             types.append(TensorType(element, extents))
