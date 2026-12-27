@@ -1548,7 +1548,7 @@ def _budget_lines(b: Budget, *, remaining_authoring: float | None = None) -> str
         lines.append(f"- The run stops after {b.plateau_rounds} rounds in a row without an improvement.")
     if remaining_authoring is not None:
         lines.append(f"- About {int(remaining_authoring):,} seconds remained on the stage authoring wall clock "
-                     "when this arm brief was prepared.")
+                     "when this arm brief was prepared. The clock runs on while a round is graded.")
     if b.max_wall_s is not None:
         lines.append(f"- The agent-active time cap is {b.max_wall_s:,.0f} seconds.")
     if b.max_total_tokens is not None:
