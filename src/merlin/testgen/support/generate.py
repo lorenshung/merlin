@@ -307,6 +307,9 @@ def _unfit(design, module, tensors):
     return None if _left_to_host(design, module) else "has_a_mapping"
 
 
+REFUSED = "region_refused:", "result_type:"
+
+
 def _refused(root, design, item):
     """Capture case ``index`` from the first fitting call that was refused for ``reason``, and say why others did not fit."""
     import torch
@@ -316,7 +319,8 @@ def _refused(root, design, item):
     for call, compute, form in calls:
         model, arrays = program(call, getattr(torch, f"int{probe_types(design)[0]}"), compute, form)
         row = capture_operator(root, design, {
-            "overload": call.overload, "call": str(call), "form": form, "source": "refused", "host_only": reason,
+            "overload": call.overload, "call": str(call), "form": form, "host_only": reason,
+            "source": "refused" if reason.startswith(REFUSED) else "wide_sum",
             "device_execution": "unverified",
         }, model, tuple(torch.from_numpy(a.copy()) for a in arrays), arrays, index)
         if "directory" in row:
@@ -328,7 +332,8 @@ def _refused(root, design, item):
 def _refused_calls(root, design, outcomes, jobs, start):
     """A case for each reason that leaves a call on the CPU, and ``{reason: {overload: why its call was not kept}}``.
 
-    The limit on host work holds for a core operation that has a mapping, so none of its calls is taken.
+    The limit on host work holds for a core operation that has a mapping, so none of its calls is taken but one. A sum of
+    wide inputs can leave the accumulator's type, and only the CPU then holds it.
     """
     import torch
 
@@ -337,8 +342,10 @@ def _refused_calls(root, design, outcomes, jobs, start):
     calls = {}
     for overload, outcome in outcomes.items():
         limited = outcome["witnesses"] and torch.Tag.core in resolve(overload).tags
-        for reason, call in outcome["refused"].items() if not limited else ():
-            if reason.startswith(("region_refused:", "result_type:")):
+        for reason, call in outcome["refused"].items():
+            if limited and reason == "region_refused:no_readout" and any(slot.wide for slot in call[0].slots()):
+                calls[f"wide_sum:{overload}"] = [call]
+            elif not limited and reason.startswith(REFUSED):
                 calls.setdefault(reason, []).append(call)
     items = [(index, *item) for index, item in enumerate(sorted(calls.items()), start)]
     found = isolated(partial(_refused, root, design), items, jobs or cpu_pool.capacity(), timeout=300)

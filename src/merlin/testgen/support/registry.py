@@ -41,12 +41,13 @@ CLASSES = (-_below_one(), 0.1, 0, float(_below_one()))
 
 
 def extremes(bits):
-    """A tiny and a huge scalar by which a ``bits``-bit integer can be divided and multiplied in binary32.
+    """A tiny and a huge scalar by which a ``bits``-bit integer can be divided and multiplied in binary32, and a whole one.
 
     The result is finite and fits in no integer type, or rounds to zero. Neither is a power of two, whose inverse is exact.
+    The whole number fits in ``bits`` bits, and none of its bytes is zero.
     """
     far = 1.5 * 2.0 ** (127 - bits)
-    return -1 / far, far
+    return -1 / far, far, (1 << bits - 1) // 3
 
 
 @dataclass(frozen=True)

@@ -235,7 +235,7 @@ def test_a_call_that_scales_one_element_is_also_kept_in_float():
                      ("boundary", "torch.float32")}
 
 
-def test_the_suite_holds_a_tiny_and_a_huge_scalar_whose_result_saturates():
+def test_the_suite_holds_a_tiny_a_whole_and_a_huge_scalar_whose_result_saturates():
     design, held = load_design("examples/designs/gemmini/spec"), torch.iinfo(torch.int64).max
     outcomes = search(design, ["aten.div.Scalar", "aten.mul.Scalar", "aten.true_divide.Scalar"], jobs=2)
     for overload in outcomes:
@@ -245,8 +245,8 @@ def test_the_suite_holds_a_tiny_and_a_huge_scalar_whose_result_saturates():
                 model, arrays = program(call, torch.int8, compute)
                 (result,), _ = eager(model, tuple(map(torch.from_numpy, arrays)))
                 saturated[call.args[1]] = set(np.unique(result)) == {-128, 0, 127}
-        tiny, huge = sorted(saturated, key=abs)
-        assert saturated[tiny] != saturated[huge] and tiny < 0 < huge
+        tiny, whole, huge = sorted(saturated, key=abs)
+        assert saturated[tiny] != saturated[huge] == saturated[whole] and tiny < 0 < huge and isinstance(whole, int)
         assert abs(tiny) * held < 1 and huge > held
 
 
@@ -510,6 +510,17 @@ def test_one_call_is_kept_for_each_reason_and_none_of_a_core_operation_with_a_ma
     assert unfit["region_refused:product_of_inputs"] == {"aten.dot.default": "has_a_mapping"}
     assert unfit["region_refused:undefined_value"] == {"aten.exp.default": "depends_on_a_math_library"}
     assert all(row["mlir_exact"] and (tmp_path / row["directory"]).is_dir() for row in rows)
+
+
+def test_a_sum_that_leaves_the_accumulator_is_kept_for_the_cpu(tmp_path):
+    design, sums = load_design("examples/designs/gemmini/spec"), {"aten.cumsum.default", "aten.sum.dim_IntList"}
+    outcomes = search(design, [*sums, "aten.div.Scalar"], jobs=3)
+    assert all(outcome["witnesses"] and "region_refused:no_readout" in outcome["refused"] for outcome in outcomes.values())
+    rows, _ = _refused_calls(tmp_path, design, outcomes, 2, 0)
+    assert {row["overload"] for row in rows if row["host_only"]} == sums
+    for row in rows:
+        arrays = np.load(tmp_path / row["directory"] / "tensors.npz")
+        assert arrays["arg0"].dtype == np.int32 and abs(arrays["out0"]).max() > np.iinfo(np.int32).max
 
 
 def test_every_factor_of_a_told_call_is_different_and_its_second_operand_repeats():
