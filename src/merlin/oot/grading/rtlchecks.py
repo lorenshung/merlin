@@ -133,6 +133,7 @@ class RtlFacts:
     dim: int | None = None  # rows (and columns) of one mesh block
     input_bytes: int | None = None  # bytes per scratchpad element
     accumulator_bytes: int | None = None  # bytes per accumulator element
+    accumulator_banks: int = 1
 
 
 def facts_path(given: Path | None, target: str | None = None, design: Path | None = None) -> Path:
@@ -829,6 +830,49 @@ def check_load_order(commands: list[Command], events: list[dict], facts: RtlFact
                      fix_hint="a load waits only until earlier loads are issued: put a fence, or a command that uses "
                               "those rows, between two loads into the same rows unless both accumulate")  # fmt: skip
     return Check(cid, "error", "pass", "every load into rows of an earlier load waits for it or adds to it")
+
+
+def check_accumulator_adder(commands: list[Command], events: list[dict], facts: RtlFacts, protocol: Protocol) -> Check:
+    """All accumulator banks share one adder, which mixes the operands of a load and a product that add at once.
+
+    One bank takes its writes in turn. Loads add one after another, and so do products. Across the two kinds, a load
+    waits for a product whose rows it uses, and a product for such a load.
+    """
+    cid = "accumulator_adder"
+    bits, depth = _row_bits(facts.accumulator_rows), facts.accumulator_rows // facts.accumulator_banks
+    by_event = {c.event: c for c in commands}
+    adding, hazards = {True: [], False: []}, []
+    for e, event in enumerate(events):
+        if event["op"] == "fence":
+            adding = {True: [], False: []}
+        c = by_event.get(e)
+        if c is None or c.cls in protocol.stores:
+            continue
+        load = c.cls in protocol.loads
+        for operand in protocol.transfers.get(c.cls, ()):
+            value = c.rs1 if operand.register == "rs1" else c.rs2
+            addr, count = value & 0xFFFFFFFF, value >> 48 & 0xFFFF
+            if not addr >> protocol.acc_bit & 1 or _garbage(addr, protocol, bits):
+                continue
+            first = addr & (1 << bits) - 1
+            rows = range(first, first + count)
+            running = adding[not load] = [(other, used) for other, used in adding[not load]
+                                          if used.stop <= rows.start or rows.stop <= used.start]
+            if not count or not addr >> protocol.accumulate_bit & 1:
+                continue
+            banks = {rows[0] // depth, rows[-1] // depth}
+            if earlier := next((other for other, used in running
+                                if len(banks | {used[0] // depth, used[-1] // depth}) > 1), None):
+                hazards.append((earlier, c))
+            adding[load].append((c, rows))
+    if hazards:
+        earlier, later = hazards[0]
+        return Check(cid, "error", "fail", f"{len(hazards)} command(s) may add into one accumulator bank while a load "
+                     f"or a product still adds into another (first {later.cls} #{later.index} after {earlier.cls} "
+                     f"#{earlier.index})", got={"commands": _where([later for _, later in hazards])},
+                     fix_hint="the banks share one adder: put a fence between a load and a product that both accumulate "
+                              "into different banks")  # fmt: skip
+    return Check(cid, "error", "pass", "no load accumulates into one bank while a product accumulates into another")
 
 
 def check_output_store_coverage(trace: Trace, commands: list[Command], facts: RtlFacts, protocol: Protocol) -> Check:
