@@ -54,6 +54,7 @@
   "grader": {
     "snapshot": true,
     "private_inputs": [
+      "$MERLIN_OPERATOR_PROGRAMS",
       "$MERLIN_BUNDLE_RESNET50",
       "$MERLIN_QUALIFY_BUNDLE",
       "$MERLIN_PAPER_FIXTURES",

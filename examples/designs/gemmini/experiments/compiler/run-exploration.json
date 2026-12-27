@@ -119,7 +119,7 @@
       "budget": {"max_rounds": 4},
       "integration": {"max_rounds": 1},
       "tiers": [
-        "format", "probe", "offload", "rtl", "rtl-checks", "translation-proof",
+        "format", "probe", "offload", "rtl", "rtl-checks", "regions", "regions-offload", "operators", "translation-proof",
         "functional-panel", "public-phase", "speed", "model-families", "public-phase-speed",
         "int8-readout-speed", "shared-projection-speed", "convolution-speed"
       ],
@@ -144,7 +144,7 @@
     "full-model": {
       "budget": {"max_rounds": 4},
       "tiers": [
-        "format", "probe", "offload", "rtl", "rtl-checks", "translation-proof",
+        "format", "probe", "offload", "rtl", "rtl-checks", "regions", "regions-offload", "operators", "translation-proof",
         "functional-panel", "public-phase", "model-phase",
         "speed", "public-phase-speed", "model-families", "model-block-speed",
         "int8-readout-speed", "shared-projection-speed", "convolution-speed"
