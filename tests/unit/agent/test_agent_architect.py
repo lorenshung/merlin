@@ -555,7 +555,7 @@ def operator_check(tmp_path, functional, monkeypatch):
     bundle = support / "programs"
     for directory, names in ((bundle, "abc"), (tmp_path / "draw/programs", "xyz")):
         directory.mkdir(parents=True, exist_ok=True)
-        (directory / "bundle.json").write_text(json.dumps({"programs": [{"name": name} for name in names]}))
+        (directory / "bundle.json").write_text(json.dumps({"programs": [{"name": name, "slow": name == "b"} for name in names]}))
     arch = Architect(config, runners={"author": ScriptedRunner(config.workspace, [])})
     arch.run_dir.mkdir()
     server, = arch._sessions(RunState("functional"))["author"].toolset.mcp
@@ -588,7 +588,7 @@ def test_the_authors_operator_check_is_the_operator_gate(operator_check, capsys)
 
     code, reply = operator_check.check("all")
     assert code == 1 and reply["failing"] == operator_check.wrong
-    assert list(reply["most_cycles"].items()) == [("c", 200), ("b", 100), ("a", 0)]
+    assert list(reply["most_cycles"].items()) == [("c", 200), ("a", 0)]
     (tier,) = [t for t in operator_check.arch.config.tiers if t.name == "operators"]
     assert main([*tier.argv[3:], str(operator_check.arch.config.workspace)]) == 0
     assert operator_check.graded[0] == operator_check.graded[1]
