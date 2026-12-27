@@ -450,7 +450,7 @@ def _run_ends(result, low, high):
     below, above = np.full(level.size, low), np.full(level.size, high)
     while (above - below > 1).any():
         middle = (below + above) // 2
-        reached = sign * result(middle) >= level
+        reached = sign * result(middle).astype(np.int64) >= level
         below, above = np.where(reached, below, middle), np.where(reached, middle, above)
     return np.unique(np.concatenate(([low, high], below, above)))
 

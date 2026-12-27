@@ -239,6 +239,10 @@ REFUSED = {
     "negative_multiple_of_a_rectified_sum": (
         "tail_mismatch", "i8", "%k = arith.constant -0.1 : f32\n%z = arith.constant 0 : i8\n%p = arith.maxsi %a, %z : i8\n"
         "%f = arith.sitofp %p : i8 to f32\n%q = arith.mulf %f, %k : f32\n" + NARROW, "i8"),
+    "falling_multiple_of_an_i32_plus_an_offset": (
+        "tail_mismatch", "i8", "%k = arith.constant -0.1 : f32\n%z = arith.constant 127.0 : f32\n"
+        "%f = arith.sitofp %a : i32 to f32\n%s = arith.mulf %f, %k : f32\n%q = arith.addf %s, %z : f32\n" + NARROW,
+        "i32"),
     "rectified_negative_multiple_of_the_least_i32": (
         "tail_mismatch", "i8", "%k = arith.constant -0.1 : f32\n%z = arith.constant 0.0 : f32\n"
         "%f = arith.sitofp %a : i32 to f32\n%s = arith.mulf %f, %k : f32\n%q = arith.maximumf %s, %z : f32\n" + NARROW,
