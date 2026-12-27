@@ -285,8 +285,7 @@ def verify(module, designs=None):
                                      or by_call[use.operation].attributes.get("unit") != attrs["unit"]
                                      for use in result.uses):
                 raise InterfaceError("resident result must have only consumers on the same unit")
-        is_tile = attrs.get("kind") == builtin.StringAttr("tile")
-        _check_tensor_body(dispatch.block, allow_scalar_loops=is_tile)
+        _check_tensor_body(dispatch.block)
         try:
             count = _verify_dispatch(dispatch, selected[unit] if designs is not None else None)
         except ValueError as exc:

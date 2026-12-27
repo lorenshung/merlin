@@ -207,7 +207,7 @@ def _check_structured(op, unit, block):
         raise InterfaceError(str(exc)) from exc
 
 
-def _check_tensor_body(block, *, allow_scalar_loops=False):
+def _check_tensor_body(block):
     from xdsl.dialects.builtin import MemRefType, TensorType
     from xdsl.dialects.linalg.abstract_ops import LinalgStructuredOperation
     from xdsl.dialects.linalg.ops import ReduceOp
@@ -215,10 +215,8 @@ def _check_tensor_body(block, *, allow_scalar_loops=False):
     from xdsl.traits import is_side_effect_free
 
     # xDSL does not yet attach memory-effect traits to these scalar ops.
-    pure_without_traits = {"arith.extsi", "arith.remui", "linalg.index", "linalg.yield"}
-    dialects = ("linalg.", "tensor.", "arith.", "math.")
-    if allow_scalar_loops:
-        dialects += ("scf.",)
+    pure_without_traits = {"arith.extsi", "arith.remui", "linalg.index", "linalg.yield", "scf.for"}
+    dialects = ("linalg.", "tensor.", "arith.", "math.", "scf.")
     for child in block.walk():
         tensor_only = isinstance(child, LinalgStructuredOperation) and child.outputs and all(
             isinstance(value.type, TensorType) for value in child.outputs
@@ -227,8 +225,7 @@ def _check_tensor_body(block, *, allow_scalar_loops=False):
             and all(isinstance(value.type, TensorType) for value in (*child.operands, *child.results)))
         if child is not block.last_op and (
             not child.name.startswith(dialects)
-            or not (tensor_only or child.name in pure_without_traits or is_side_effect_free(child)
-                    or allow_scalar_loops and child.name == "scf.for")
+            or not (tensor_only or child.name in pure_without_traits or is_side_effect_free(child))
         ):
             raise InterfaceError(f"{child.name} is not a pure structured dispatch operation")
         for value in child.operands:

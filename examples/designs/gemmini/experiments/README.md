@@ -50,7 +50,7 @@ The repository holds no finished Gemmini compiler. An agent writes one from an e
    merlin oot export "$WORK/run" "$WORK/compiler"
    ```
 
-   If no version passes, export the best one yourself and grade it on the hidden draw. Use `--fidelity cycle-accurate --max-macs 1000000` without the two limits for Verilator.
+   If no version passes, export the best one yourself and grade it on the hidden draw. Use `--fidelity cycle-accurate --max-macs 300000` without the two limits for Verilator.
 
    ```sh
    merlin oot export "$WORK/run/stages/functional/gen-0/arm-0" "$WORK/compiler"

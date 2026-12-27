@@ -42,7 +42,8 @@ class GemminiTarget:
         ]
 
     def regions(self):
-        limit = 1 << (OPERAND_BITS - 1)
+        """A weight that no operand holds is the sum of several commands, so a wide row takes any accumulator value."""
+        limit, wide = 1 << (OPERAND_BITS - 1), 1 << (ACCUMULATOR_BITS - 1)
         return {
             "transfer": {
                 "inputs": "opaque", "terms": 1, "weights": [1, 1], "result": "opaque",
@@ -60,7 +61,7 @@ class GemminiTarget:
                 "stages": self.stages(),
             },
             "weighted_wide": {
-                "inputs": ["operand", "accumulator"], "terms": None, "weights": [-limit, limit - 1],
+                "inputs": ["operand", "accumulator"], "terms": None, "weights": [-wide, wide - 1],
                 "result": "accumulator", "products": "matmul",
                 "stages": [_stage("load", "MVIN", "move_in", destination_is_accumulator=0), *self.stages()[:-1],
                            _stage("reload", "MVIN", "move_in", destination_accumulate="accumulate_destination",

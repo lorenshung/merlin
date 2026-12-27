@@ -315,7 +315,7 @@ def materialize_tiles(module, designs, recipe, *, host=(), device=None):
         if ordinal in host:
             region = tile_region(design, mapping, list(op.operand_types), host=True)
             block = region.block
-            _check_tensor_body(block, allow_scalar_loops=True)
+            _check_tensor_body(block)
             values = dict(zip(block.args, op.operands, strict=True))
             replacement = [child.clone(value_mapper=values) for child in block.ops if child is not block.last_op]
             Rewriter.replace_op(op, replacement, [values[block.last_op.operands[0]]])

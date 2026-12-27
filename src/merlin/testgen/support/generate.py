@@ -288,8 +288,8 @@ def _witness(root, design, item, rounding=None):
     }
     low, high = signed_bounds(narrow)
     numbers = [value for value in (*call.args, *dict(call.kwargs).values()) if isinstance(value, (int, float))]
-    if "terms" not in record and not all(low <= number <= high for number in numbers):
-        row["host_only"] = "scale_past_the_input_type"  # The hardware multiplies by nothing wider than an input.
+    if "terms" not in record and compute.is_floating_point and not all(low <= number <= high for number in numbers):
+        row["host_only"] = "scale_past_the_input_type"  # Two addends then need scales that no integer weights relate.
     return capture_operator(root, design, row, model, tuple(torch.from_numpy(a.copy()) for a in arrays), arrays, index)
 
 
@@ -376,8 +376,9 @@ def _telling(design, outcomes):
         for witness in found:
             keep(witness, new)
     probed = len(kept)
-    limited, lost = limit_witnesses(design, found)
-    large, lost_large = large_witnesses(design, found)
+    numbers = [witness for witness in found if str(witness[1]) != "torch.bool"]  # A bool would stand in for them.
+    limited, lost = limit_witnesses(design, numbers)
+    large, lost_large = large_witnesses(design, numbers)
     for witness in limited + large:
         keep(witness)
     proves = [_proves(call, record) for call, _, record in kept]
@@ -459,7 +460,7 @@ def _proves(call, record):
     mapped = record["mapping"], record["exit"]
     returned = record["written_as"] if record["form"] in ("returned", "boundary") else None
     if "extreme" in record:
-        return {"raw": {("extreme", overload, *record["extreme"])},
+        return {"raw": {("extreme", overload, *mapped, *record["extreme"])},
                 "returned": {("extreme", *mapped, returned, *record["extreme"])}}.get(record["form"], set())
     scales = record.get("scales", ())
     rounds = rounded(record)
