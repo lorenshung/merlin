@@ -308,15 +308,21 @@ def rounded(record):
     return any(abs(math.frexp(scale)[0]) != 0.5 for scale in record.get("scales", ()))
 
 
+def _rounds_twice(record):
+    """Whether a wide element's product is rounded before a number is added. No row and no known lowering computes that."""
+    return record["offset"] and {abs(weight * scale) for weight in record["weights"] for scale in record["scales"]} != {1}
+
+
 def _float_forms(design, narrow, wide, found):
     """The float forms of the calls that compute one float from one input element.
 
     The rounded form shows which mapping scales the element. PyTorch itself returns the unrounded float. The sum of a wide
-    element and a number has other steps for each size of the number, so a fraction above one and a huge one are tried too.
+    element and a number has other steps for each size of the number, so a fraction above one and a huge one are tried too,
+    and so is a factor on the element.
     """
     import torch
 
-    from merlin.testgen.support.registry import CLASSES, accept, extremes, rescaled
+    from merlin.testgen.support.registry import CLASSES, FACTORS, accept, extremes, rescaled
 
     number, huge = CLASSES[-1], extremes(torch.iinfo(wide).bits)[-1] + 0.5
     for call, compute, record in found:
@@ -324,16 +330,18 @@ def _float_forms(design, narrow, wide, found):
             continue
         typed = [t for t, signature in accept(call, (narrow, wide), Counter()).items()
                  if [dtype for _, dtype in signature] == [torch.float32]]
-        slopes = {abs(weight * scale) for weight in record["weights"] for scale in record["scales"]}
-        trials = [(call, form, dtype, {}) for form, dtype in [("returned", t) for t in typed] + [("boundary", compute)] * bool(typed)
-                  if not (dtype == wide and record["offset"] and slopes != {1})]  # It would round a product and then a sum.
+        trials = [(call, form, dtype, record) for form, dtype in [("returned", t) for t in typed] + [("boundary", compute)] * bool(typed)]
         if record["offset"] and wide in typed and record.get("scalar", ())[1:] == (number,):
-            trials += [(other, "returned", wide, {"scalar": (name, scalar)}) for name, scalar, other in
-                       rescaled(call, (number + 0.1, huge)) if name == record["scalar"][0]]
-        for trial, form, dtype, scalar in trials:
-            result = attempt(design, trial, narrow, dtype, (narrow, wide), form=form, record=record)
+            trials += [(other, "returned", wide, record | {"scalar": (name, scalar)})
+                       for name, scalar, other in rescaled(call, (number + 0.1, huge)) if name == record["scalar"][0]]
+            for name, scalar, other in rescaled(call, FACTORS[1:2]):
+                factored = attempt(design, other, narrow, compute, (narrow, wide))
+                if not isinstance(factored, str) and _rounds_twice(factored):
+                    trials.append((other, "returned", wide, factored | {"scalar": (name, scalar)}))
+        for trial, form, dtype, known in trials:
+            result = attempt(design, trial, narrow, dtype, (narrow, wide), form=form, record=known)
             if not isinstance(result, str):
-                yield trial, dtype, result | scalar
+                yield trial, dtype, result | {"host_only": "rounds_twice"} if dtype == wide and _rounds_twice(known) else result
 
 
 def _screen(config, overload):

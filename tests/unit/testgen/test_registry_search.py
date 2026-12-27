@@ -15,7 +15,7 @@ from merlin.testgen.support.registry import (  # noqa: E402
 from merlin.contracts import load_design  # noqa: E402
 from merlin.testgen.support.generate import _outcome, _refused_calls, _telling, _witness  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
-    LARGEST, LIMIT_ELEMENTS, _draw, _float_forms, _limit_calls, _options, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
+    LARGEST, LIMIT_ELEMENTS, _draw, _limit_calls, _options, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
     search, tile_edge,
 )
 
@@ -294,12 +294,13 @@ def test_a_wide_sum_with_a_number_is_kept_for_a_fraction_above_one_and_a_huge_on
         assert any(1 < n < 128 and n % 1 for n in numbers) and any(2**24 < n < 2**31 for n in numbers)
 
 
-def test_no_float_form_of_a_wide_input_rounds_a_product_and_then_a_sum():
+def test_only_a_wide_input_whose_product_is_rounded_before_a_sum_has_no_limit_on_host_work(tmp_path):
     design = load_design("examples/designs/gemmini/spec")
-    call = Call("aten.rsub.Scalar", (Slot((5, 3)), 41.0, 7))
-    record = attempt(design, call, torch.int8, torch.float32, (torch.int8, torch.int32))
-    forms = _float_forms(design, torch.int8, torch.int32, [(call, torch.float32, record)])
-    assert {(record["form"], compute) for _, compute, record in forms} == {("returned", torch.int8), ("boundary", torch.float32)}
+    kept, _ = _telling(design, search(design, ["aten.rsub.Scalar"], jobs=1))
+    exempt = [witness for witness in kept if "host_only" in witness[2]]
+    assert exempt and all(compute == torch.int32 and abs(call.args[2]) > 1 for call, compute, _ in exempt)
+    assert _witness(tmp_path, design, (0, *exempt[0]))["host_only"] == "rounds_twice"
+    assert any(compute == torch.int32 and record["form"] == "returned" for _, compute, record in kept if "host_only" not in record)
 
 
 def test_the_suite_copies_bools_and_leaves_the_limits_to_numbers():

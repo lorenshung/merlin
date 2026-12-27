@@ -286,6 +286,8 @@ def _witness(root, design, item, rounding=None):
         # Each result has every bit of a float, which takes too long on a cycle-accurate simulator.
         "slow": bool(record["past"]) and record["form"] in ("returned", "boundary"),
     }
+    if "host_only" in record:
+        row["host_only"] = record["host_only"]
     low, high = signed_bounds(narrow)
     numbers = [value for value in (*call.args, *dict(call.kwargs).values()) if isinstance(value, (int, float))]
     if "terms" not in record and compute.is_floating_point and not all(low <= number <= high for number in numbers):
