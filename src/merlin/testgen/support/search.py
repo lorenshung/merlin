@@ -34,6 +34,7 @@ LIMIT_ELEMENTS = 1 << 21  # Of all the inputs and results of a call that crosses
 LARGEST = 1 << 22  # Of all the inputs and results of any drawn call. The suite holds programs of more than half of it.
 OPTION_CALLS = 4
 DRAWN = 3
+DRAWN_FORMS = "raw", "wide", "clamped"
 DRAWN_TRIES = 24
 TIMEOUT_S = 60
 
@@ -653,15 +654,18 @@ def limit_witnesses(design, found):
 
 
 def large_witnesses(design, found):
-    """For each region mapping and exit, the call with the most scales and weights, grown to over half of ``LARGEST``.
+    """The calls with the most scales and weights, grown to over half of ``LARGEST``.
 
-    A compiler may treat a program of that size in another way than a small one.
+    A compiler may treat a program of that size in another way than a small one. There is one for each region mapping,
+    exit and form that a draw uses, and one more if the form also computes in floats.
     Returns the witnesses, and the first call of each group whose worker was lost.
     """
     groups = {}
     for call, compute, record in found:
-        if "terms" in record and call.source != "workload" and not record.keys() & {"empty", "extreme"}:
-            groups.setdefault((record["mapping"], record["exit"]), []).append((call, compute, record))
+        if ("terms" in record and call.source != "workload" and record["form"] in DRAWN_FORMS
+                and not record.keys() & {"empty", "extreme"}):
+            group = record["mapping"], record["exit"], record["form"], compute.is_floating_point
+            groups.setdefault(group, []).append((call, compute, record))
     for calls in groups.values():
         calls.sort(key=lambda witness: -len(witness[2]["scales"]) - len(set(witness[2]["weights"])))
     results = isolated(partial(_grown, design), list(groups.values()), cpu_pool.capacity(), timeout=300)
@@ -686,7 +690,7 @@ def _grown(design, calls):
                 continue
             result = attempt(design, large, narrow, compute, (narrow, wide), form=record["form"])
             if not isinstance(result, str) and (result["mapping"], result["exit"]) == (record["mapping"], record["exit"]):
-                return large, compute, result | {"large": True}
+                return large, compute, result | {"large": compute.is_floating_point}
     return "no_large_call"
 
 
@@ -738,7 +742,7 @@ def _draw(design, seed, item):
     overload, witnesses = item
     empty = [witness for witness in witnesses if "empty" in witness[2]]
     full = [witness for witness in witnesses
-            if witness[2]["form"] in ("raw", "wide", "clamped") and not witness[2].keys() & {"empty", "extreme"}]
+            if witness[2]["form"] in DRAWN_FORMS and not witness[2].keys() & {"empty", "extreme"}]
     full = [witness for witness in full if not witness[2]["small"]] or full
     rng, found, reasons = random.Random(f"{seed}/{overload}"), [], Counter()
     narrow, wide = (getattr(torch, f"int{b}") for b in probe_types(design))

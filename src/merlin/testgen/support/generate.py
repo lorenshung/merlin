@@ -476,7 +476,7 @@ def _proves(call, record):
             *([("rank", overload, call.rank(), record["form"] == "wide")] if max(record.get("terms", (2,))) > 1 else ()),
             *([("single", overload, record["single"])] if "terms" not in record else ()),
             *([("small", overload, record["form"] == "wide")] if record["small"] else ()),
-            *([("large", *mapped)] if "large" in record else ()),
+            *([("large", *mapped, record["form"], record["large"])] if "large" in record else ()),
             *([("long", overload, record["form"] == "wide")] if record["long"] else ())}
 
 

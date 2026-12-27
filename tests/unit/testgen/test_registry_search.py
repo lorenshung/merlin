@@ -530,9 +530,11 @@ def test_one_call_is_kept_for_each_reason_and_none_of_a_core_operation_with_a_ma
 def test_the_suite_holds_large_programs_and_a_draw_holds_none_past_the_limit(monkeypatch):
     design, limit = load_design("examples/designs/gemmini/spec"), "merlin.testgen.support.search.LARGEST"
     outcomes = search(design, ["aten.kron.default", "aten.mul.Scalar"], jobs=2)
-    large = {(r["mapping"], r["exit"]): (call, compute) for call, compute, r in _telling(design, outcomes)[0] if "large" in r}
+    large = {(r["mapping"], r["exit"], r["form"], r["large"]): (call, compute)
+             for call, compute, r in _telling(design, outcomes)[0] if "large" in r}
     assert len(large) > 4 and all(LARGEST // 2 < elements(call, compute) <= LARGEST for call, compute in large.values())
-    assert large["accumulate", "scaled"][0].overload == "aten.kron.default"
+    for form in (("raw", True), ("clamped", False)):
+        assert large["accumulate", "scaled", *form][0].overload == "aten.kron.default"
     monkeypatch.setattr(limit, 1 << 16)
     found, reasons = _draw(design, 2, ("aten.kron.default", outcomes["aten.kron.default"]["witnesses"]))
     assert found and all(elements(call, compute) <= 1 << 16 for call, compute, _ in found) and reasons["too_large"]
