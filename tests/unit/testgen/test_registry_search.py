@@ -15,7 +15,7 @@ from merlin.testgen.support.registry import (  # noqa: E402
 from merlin.contracts import load_design  # noqa: E402
 from merlin.testgen.support.generate import _outcome, _refused_calls, _telling, _witness  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
-    LIMIT_ELEMENTS, _draw, _limit_calls, _options, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
+    LARGEST, LIMIT_ELEMENTS, _draw, _limit_calls, _options, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
     search, tile_edge,
 )
 
@@ -525,6 +525,17 @@ def test_one_call_is_kept_for_each_reason_and_none_of_a_core_operation_with_a_ma
     assert unfit["region_refused:product_of_inputs"] == {"aten.dot.default": "has_a_mapping"}
     assert unfit["region_refused:undefined_value"] == {"aten.exp.default": "depends_on_a_math_library"}
     assert all(row["mlir_exact"] and (tmp_path / row["directory"]).is_dir() for row in rows)
+
+
+def test_the_suite_holds_large_programs_and_a_draw_holds_none_past_the_limit(monkeypatch):
+    design, limit = load_design("examples/designs/gemmini/spec"), "merlin.testgen.support.search.LARGEST"
+    outcomes = search(design, ["aten.kron.default", "aten.mul.Scalar"], jobs=2)
+    large = {(r["mapping"], r["exit"]): (call, compute) for call, compute, r in _telling(design, outcomes)[0] if "large" in r}
+    assert len(large) > 4 and all(LARGEST // 2 < elements(call, compute) <= LARGEST for call, compute in large.values())
+    assert large["accumulate", "scaled"][0].overload == "aten.kron.default"
+    monkeypatch.setattr(limit, 1 << 16)
+    found, reasons = _draw(design, 2, ("aten.kron.default", outcomes["aten.kron.default"]["witnesses"]))
+    assert found and all(elements(call, compute) <= 1 << 16 for call, compute, _ in found) and reasons["too_large"]
 
 
 def test_a_sum_that_leaves_the_accumulator_is_kept_for_the_cpu(tmp_path):

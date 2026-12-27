@@ -29,7 +29,7 @@ from merlin.verification.design_reference import matmul
 from merlin.verification.design_reference import region as region_reference
 from merlin.testgen.support.programs import share_programs, write_programs
 from merlin.testgen.support.search import (
-    LIMIT_ELEMENTS, classify_region, eager, exact as _exact, fresh_draws, isolated, limit_witnesses, longest_transfer, probe_types,
+    LIMIT_ELEMENTS, classify_region, eager, exact as _exact, fresh_draws, isolated, large_witnesses, limit_witnesses, longest_transfer, probe_types,
     program, rounded, search,
 )
 
@@ -377,7 +377,7 @@ def _telling(design, outcomes):
             keep(witness, new)
     probed = len(kept)
     limited, lost = limit_witnesses(design, found)
-    for witness in limited:
+    for witness in [*limited, *large_witnesses(design, found)]:
         keep(witness)
     proves = [_proves(call, record) for call, _, record in kept]
     left = Counter(proof for proofs in proves for proof in proofs)
@@ -475,6 +475,7 @@ def _proves(call, record):
             *([("rank", overload, call.rank(), record["form"] == "wide")] if max(record.get("terms", (2,))) > 1 else ()),
             *([("single", overload, record["single"])] if "terms" not in record else ()),
             *([("small", overload, record["form"] == "wide")] if record["small"] else ()),
+            *([("large", *mapped)] if "large" in record else ()),
             *([("long", overload, record["form"] == "wide")] if record["long"] else ())}
 
 

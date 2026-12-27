@@ -31,6 +31,7 @@ WITNESSES = 2
 PROBED = 8
 MEMORY_BYTES = 8 << 30  # Of one worker. Some PyTorch kernels fill any size that an integer argument asks for.
 LIMIT_ELEMENTS = 1 << 21  # Of all the inputs and results of a call that crosses a hardware limit.
+LARGEST = 1 << 22  # Of all the inputs and results of any drawn call. The suite holds programs of more than half of it.
 OPTION_CALLS = 4
 DRAWN = 3
 DRAWN_TRIES = 24
@@ -651,6 +652,42 @@ def limit_witnesses(design, found):
     return witnesses, lost
 
 
+def large_witnesses(design, found):
+    """For each region mapping and exit, the call with the most scales and weights, grown to over half of ``LARGEST``.
+
+    A compiler may treat a program of that size in another way than a small one.
+    """
+    groups = {}
+    for call, compute, record in found:
+        if "terms" in record and call.source != "workload" and not record.keys() & {"empty", "extreme"}:
+            groups.setdefault((record["mapping"], record["exit"]), []).append((call, compute, record))
+    for calls in groups.values():
+        calls.sort(key=lambda witness: -len(witness[2]["scales"]) - len(set(witness[2]["weights"])))
+    results = isolated(partial(_grown, design), list(groups.values()), cpu_pool.capacity(), timeout=300)
+    return [result for result in results if isinstance(result, tuple)]
+
+
+def _grown(design, calls):
+    """The first of these calls that computes the same way with one axis grown to over half of ``LARGEST``."""
+    import torch
+
+    from merlin.testgen.support.registry import elements, resized, tile_axes
+
+    narrow, wide = (getattr(torch, f"int{b}") for b in probe_types(design))
+    for call, compute, record in calls[:PROBED]:
+        for axis in tile_axes(tile_edge(design)):
+            factor, large = 1, call
+            while 0 < elements(large, compute) <= LARGEST // 2 and factor < LARGEST:
+                factor += max(1, factor // 8)
+                large = resized(call, {axis: axis * factor})
+            if not LARGEST // 2 < elements(large, compute) <= LARGEST:
+                continue
+            result = attempt(design, large, narrow, compute, (narrow, wide), form=record["form"])
+            if not isinstance(result, str) and (result["mapping"], result["exit"]) == (record["mapping"], record["exit"]):
+                return large, compute, result | {"large": True}
+    return "no_large_call"
+
+
 def _crossings(design, group):
     """Whether a call of this group crosses its own limit, and the longer versions of the calls up to the first that does,
     each past a hardware limit."""
@@ -694,7 +731,7 @@ def fresh_draws(design, outcomes, seed, jobs):
 def _draw(design, seed, item):
     import torch
 
-    from merlin.testgen.support.registry import drawn, runs, told_apart
+    from merlin.testgen.support.registry import drawn, elements, runs, told_apart
 
     overload, witnesses = item
     empty = [witness for witness in witnesses if "empty" in witness[2]]
@@ -710,7 +747,8 @@ def _draw(design, seed, item):
             call = drawn(call, rng, tile_edge(design), longest_transfer(design))
             if rng.random() < 0.5:
                 call = replace(told_apart(call, lambda c: runs(c, (narrow, wide, torch.float32)), rng), source="draw")
-            result = attempt(design, call, narrow, compute, (narrow, wide), form=record["form"])
+            result = (attempt(design, call, narrow, compute, (narrow, wide), form=record["form"])
+                      if elements(call, compute) <= LARGEST else "too_large")
             if not isinstance(result, str) and result.get("hidden") and not record.get("hidden"):
                 result = "input_not_read"
             if isinstance(result, str):
