@@ -40,6 +40,7 @@ MAX_ELEMENTS = 1 << 22
 MAX_ENUMERATED_SUMS = 1 << 20
 MAX_DISTINCT_TAILS = 1 << 11
 MAX_DRAWN_ITERATIONS = 1 << 14
+MAX_LOOP_STEPS = 1 << 14
 
 _MANTISSA = {Float32Type: 24, Float64Type: 53}
 _CONVERSIONS = {
@@ -49,8 +50,9 @@ _PRODUCTS = {"arith.muli", "arith.mulf", "arith.divf"}
 _SUMS = {"arith.addi": 1, "arith.addf": 1, "arith.subi": -1, "arith.subf": -1}
 _MONOTONE_IN_VARIABLE = {
     "arith.sitofp", "arith.fptosi", "arith.extf", "arith.truncf", "arith.mulf", "arith.maximumf", "arith.minimumf",
-    "arith.maxsi", "arith.minsi", "arith.negf", "math.roundeven",
+    "arith.maxsi", "arith.minsi", "arith.negf", "arith.addf", "arith.subf", "math.roundeven",
 }
+ORDERED = 7  # the ``ord`` predicate of ``arith.cmpf``
 _SEES_SIGN_OF_ZERO = {"arith.bitcast", "math.copysign"}
 _ORDERED = {"arith.cmpi": range(2, 6), "arith.cmpf": (*range(2, 6), *range(9, 13))}
 
@@ -403,6 +405,14 @@ def _is_clamp(step):
             and {id(arg) for arg in condition.args} == {id(arg) for arg in chosen})
 
 
+def _is_nan_guard(step, values):
+    """``select(x is a number, x, c)`` where ``x`` is finite, and therefore is ``x``."""
+    condition, chosen, _ = step.args
+    return (isinstance(condition, _Step) and condition.op.name == "arith.cmpf"
+            and condition.op.predicate.value.data == ORDERED and all(arg is chosen for arg in condition.args)
+            and bool(np.isfinite(values[id(chosen)]).all()))
+
+
 def _breaks_at_zero(step):
     """Whether a step is the larger or the smaller of the sum itself and zero."""
     sides = step.args[-2:]
@@ -419,7 +429,7 @@ def _is_monotone(value, ends, side=0):
         name = node.op.name
         varying = [arg for arg in node.args if not isinstance(arg, np.ndarray)]
         if name == "arith.select":
-            monotone = _is_clamp(node)
+            monotone = _is_clamp(node) or _is_nan_guard(node, values)
         elif name == "arith.trunci":
             monotone = np.array_equal(values[id(node)], values[id(node.args[0])])
         else:
@@ -504,7 +514,7 @@ class _Decoder:
         bounds = [(0, 1) if e == i1 else signed_bounds(e.width.data) if isinstance(e, IntegerType) else (np.nan, np.nan)
                   for e in self.inputs]
         self.low, self.high = np.array(bounds, np.float64).reshape(-1, 2).T
-        self.env = {}
+        self.env, self.loop_steps = {}, 0
         for operand, arg in enumerate(block.args):
             rows = np.arange(_size(arg.type))
             terms = np.stack((rows, np.full_like(rows, operand), rows, np.ones_like(rows)))
@@ -734,15 +744,18 @@ class _Decoder:
                 results = [self.scalar(op, args)]
             local.update(zip(op.results, results, strict=True))
 
-    @staticmethod
-    def steps(op, bounds, points):
+    def steps(self, op, bounds, points):
         numbers = [np.unique(bound.constant) for bound in bounds if bound.known]
         if [n.size for n in numbers] != [1, 1, 1]:
             raise RegionRefused("data_dependent_index", op)
-        if any(isinstance(value.type, TensorType) for value in op.operands):
+        start, stop, step = (n.item() for n in numbers)
+        if step <= 0 or any(isinstance(value.type, TensorType) for value in op.operands):
             raise RegionRefused("unsupported_operation", op)
-        steps = range(*(n.item() for n in numbers))
-        _bounded(len(steps) * points, op)
+        steps = range(start, stop, step)
+        self.loop_steps += len(steps)
+        if self.loop_steps > MAX_LOOP_STEPS:
+            raise RegionRefused("oversize", op, self.loop_steps)
+        _bounded(self.loop_steps * points, op)
         return steps
 
     @staticmethod

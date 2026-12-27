@@ -8,7 +8,7 @@ import pytest
 from xdsl.dialects.builtin import IntegerType, TensorType, f32
 
 from merlin.compiler.frontend import ir
-from merlin.compiler.interface import InterfaceError, _check_tensor_body
+from merlin.compiler.interface import InterfaceError, _check_tensor_body, regions
 from merlin.compiler.interface.regions import Access, RegionRefused, check, decode, draw, emit, matches
 from merlin.contracts import load_design
 from merlin.contracts.numerics import readout
@@ -267,6 +267,14 @@ def test_a_negated_float_is_its_product_with_minus_one(scale, weight, readout):
     assert value(region, inputs) == evaluated(block, inputs)[0].ravel().tolist()
 
 
+def test_a_guard_against_nan_does_not_hide_the_readout_of_a_wide_sum():
+    guarded = NARROW.replace("%r = arith.fptosi %c", "%o = arith.cmpf ord, %c, %c : f32\n  %u0 = arith.constant 0.0 : f32\n"
+                             "  %g = arith.select %o, %c, %u0 : f32\n  %r = arith.fptosi %g")
+    text = "%k = arith.constant 0.1 : f32\n%f = arith.sitofp %a : i32 to f32\n%q = arith.mulf %f, %k : f32\n"
+    region, = decode(GEMMINI, elementwise("i8", text + guarded, "i32"))
+    assert region.exit == "scaled" and set(region.scale.tolist()) == {float(np.float32(0.1))}
+
+
 @pytest.mark.parametrize("factor", ["-0.1", "-1.0", "-3.0"])
 def test_a_rectified_negative_multiple_rectifies_the_negated_sum(factor):
     """Hardware rectifies before it scales, so a negative scale would keep the wrong half of the sums."""
@@ -279,7 +287,7 @@ def test_a_rectified_negative_multiple_rectifies_the_negated_sum(factor):
     assert value(region, inputs) == evaluated(block, inputs)[0].ravel().tolist()
 
 
-def sum_in_loops(last):
+def sum_in_loops(last, step="%c"):
     """Sums of columns 1 to ``last - 1`` of each row, two at a time."""
     return body(f"""func.func @forward(%x: tensor<3x9xi8>) -> tensor<3xi32> {{
       %e = tensor.empty() : tensor<3xi32>
@@ -292,7 +300,7 @@ def sum_in_loops(last):
           %b = arith.constant 1 : index
           %c = arith.constant 2 : index
           %last = arith.constant 9 : index
-          %total = scf.for %j = %b to {last} step %c iter_args(%s = %zero) -> (i32) {{
+          %total = scf.for %j = %b to {last} step {step} iter_args(%s = %zero) -> (i32) {{
             %pair = scf.for %k = %a to %c step %b iter_args(%t = %s) -> (i32) {{
               %at = arith.addi %j, %k : index
               %v = tensor.extract %x[%i, %at] : tensor<3x9xi8>
@@ -314,9 +322,16 @@ def test_a_scalar_loop_with_known_bounds_is_run_step_by_step():
     assert terms(region) == [(row, 0, 9 * row + column, 1) for row in range(3) for column in range(1, 9)]
     inputs = draws(block.arg_types)
     assert value(region, inputs) == evaluated(block, inputs)[0].ravel().tolist()
+
+
+@pytest.mark.parametrize("last,step,code", [("%i", "%c", "data_dependent_index"), ("%last", "%a", "unsupported_operation"),
+                                            ("%last", "%c", "oversize")])
+def test_a_scalar_loop_is_refused_without_known_forward_and_few_steps(last, step, code, monkeypatch):
+    if code == "oversize":
+        monkeypatch.setattr(regions, "MAX_LOOP_STEPS", 11)  # 4 outer steps of 2 inner ones make 12.
     with pytest.raises(RegionRefused) as refusal:
-        decode(GEMMINI, sum_in_loops("%i"))
-    assert refusal.value.code == "data_dependent_index"
+        decode(GEMMINI, sum_in_loops(last, step))
+    assert refusal.value.code == code
 
 
 @pytest.mark.parametrize("result,admitted", [("i8", ("transfer", "copy")), ("i32", ("accumulate", "raw")),
