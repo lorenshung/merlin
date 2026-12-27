@@ -95,9 +95,13 @@ def count(lines, entry, constants, data) -> HostWork:
                 data_bytes += SIZES[access[2]]
             if access[1].endswith("s"):
                 if on_stack:
-                    spilled[address] = operands[0] in tainted
+                    spilled.update(dict.fromkeys(range(address, address + SIZES[access[2]]), operands[0] in tainted))
                 continue
-            carries = spilled.get(address, address < top) if on_stack else not constant
+            if on_stack:
+                held = [spilled[byte] for byte in range(address, address + SIZES[access[2]]) if byte in spilled]
+                carries = any(held) if held else address < top
+            else:
+                carries = not constant
         elif not operands or not any(effect[0] in "xf" for effect in record.effects):
             continue
         else:
