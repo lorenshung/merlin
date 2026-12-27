@@ -39,7 +39,7 @@ from merlin.agent.nodes.tools.base import Action, Param, ToolSpec, Transport
 from merlin.agent.nodes.tools.jobs import MAX_WAIT_S, SCRATCH_ENV
 from merlin.common import cpu_pool
 
-MAX_COUNT, MAX_DIM, TIMEOUT_S = 4, 32, 120.0
+MAX_COUNT, MAX_DIM, TIMEOUT_S = 8, 32, 120.0
 DETAIL_CHARS = 15_000  # of failure details in one reply, below the broker's cap on output
 PUBLIC_SEED = 0
 # Agent seeds draw from [2^30, 2^31); evaluation seeds must lie below 2^30 (RunConfig.validate).

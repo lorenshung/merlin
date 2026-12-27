@@ -1543,7 +1543,7 @@ def _number(value: Any) -> str:
 
 
 def _budget_lines(b: Budget, *, remaining_authoring: float | None = None) -> str:
-    lines = [f"- At most {b.max_rounds} round{'' if b.max_rounds == 1 else 's'}."]
+    lines = [f"- At most {b.max_rounds} round{'' if b.max_rounds == 1 else 's'}. A turn is cut after {b.round_timeout_s:,.0f} seconds."]
     if b.plateau_rounds:
         lines.append(f"- The run stops after {b.plateau_rounds} rounds in a row without an improvement.")
     if remaining_authoring is not None:
