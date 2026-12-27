@@ -99,6 +99,8 @@ def _sums(design, name, row, shapes):
                           scale=0.5 if scaled else None)
         if "relu_after_narrow" in binding:
             yield one("relu", exit, "tail", scale=0.5, relu=True)
+            if low < 0:
+                yield one("relu.negated", exit, "tail", weight=-1, scale=0.5, relu=True)
     if raw is None:
         return
 
