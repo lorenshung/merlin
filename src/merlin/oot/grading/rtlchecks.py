@@ -788,18 +788,15 @@ def check_fence_before_return(trace: Trace, commands: list[Command], facts: RtlF
     return Check(cid, "error", "pass", "a fence follows the last command and every access that must wait for one")
 
 
-def check_load_order(commands: list[Command], events: list[dict], facts: RtlFacts, protocol: Protocol) -> Check:
-    """A load waits until earlier loads are issued, not until they are finished, so two loads can swap their writes.
-
-    A command that uses a row of a load waits for that whole load, and a later load into a row of that command waits for it.
-    """
-    cid = "load_order"
+def _local_uses(commands: list[Command], events: list[dict], facts: RtlFacts, protocol: Protocol):
+    """Each command with the rows ``(memory, row)`` of one of its operands and whether it adds to them. ``None`` for a
+    fence."""
     data_bits = max(_row_bits(facts.scratchpad_rows), _row_bits(facts.accumulator_rows))
     by_event = {c.event: c for c in commands}
-    filling, stride, hazards = {}, {}, []
+    stride = {}
     for e, event in enumerate(events):
         if event["op"] == "fence":
-            filling.clear()
+            yield None
         if (c := by_event.get(e)) is None:
             continue
         if c.cls in protocol.strides.values():
@@ -813,15 +810,29 @@ def check_load_order(commands: list[Command], events: list[dict], facts: RtlFact
             space, first = addr >> protocol.acc_bit & 1, addr & (1 << data_bits) - 1
             rows = {(space, first + block * step + i) for block in range(max(1, math.ceil(cols / facts.dim)))
                     for i in range(count)}
-            loads = {id(load): load for row in rows if (load := filling.get(row))}.values()
-            if c.cls not in protocol.loads:
-                for _, _, used in loads:
-                    used |= rows
-                continue
-            adds = bool(space and addr >> protocol.accumulate_bit & 1)
-            if earlier := next((load for load, added, used in loads if not (adds and added or used & rows)), None):
-                hazards.append((earlier, c))
-            filling.update(dict.fromkeys(rows, (c, adds, set())))
+            yield c, rows, bool(space and addr >> protocol.accumulate_bit & 1)
+
+
+def check_load_order(commands: list[Command], events: list[dict], facts: RtlFacts, protocol: Protocol) -> Check:
+    """A load waits until earlier loads are issued, not until they are finished, so two loads can swap their writes.
+
+    A command that uses a row of a load waits for that whole load, and a later load into a row of that command waits for it.
+    """
+    cid = "load_order"
+    filling, hazards = {}, []
+    for item in _local_uses(commands, events, facts, protocol):
+        if item is None:
+            filling.clear()
+            continue
+        c, rows, adds = item
+        loads = {id(load): load for row in rows if (load := filling.get(row))}.values()
+        if c.cls not in protocol.loads:
+            for _, _, used in loads:
+                used |= rows
+            continue
+        if earlier := next((load for load, added, used in loads if not (adds and added or used & rows)), None):
+            hazards.append((earlier, c))
+        filling.update(dict.fromkeys(rows, (c, adds, set())))
     if hazards:
         earlier, later = hazards[0]
         return Check(cid, "error", "fail", f"{len(hazards)} load(s) write local rows that an earlier load may still be "
@@ -839,32 +850,23 @@ def check_accumulator_adder(commands: list[Command], events: list[dict], facts: 
     waits for a product whose rows it uses, and a product for such a load.
     """
     cid = "accumulator_adder"
-    bits, depth = _row_bits(facts.accumulator_rows), facts.accumulator_rows // facts.accumulator_banks
-    by_event = {c.event: c for c in commands}
+    depth = facts.accumulator_rows // facts.accumulator_banks
     adding, hazards = {True: [], False: []}, []
-    for e, event in enumerate(events):
-        if event["op"] == "fence":
+    for item in _local_uses(commands, events, facts, protocol):
+        if item is None:
             adding = {True: [], False: []}
-        c = by_event.get(e)
-        if c is None or c.cls in protocol.stores:
+            continue
+        c, rows, adds = item
+        if c.cls in protocol.stores:
             continue
         load = c.cls in protocol.loads
-        for operand in protocol.transfers.get(c.cls, ()):
-            value = c.rs1 if operand.register == "rs1" else c.rs2
-            addr, count = value & 0xFFFFFFFF, value >> 48 & 0xFFFF
-            if not addr >> protocol.acc_bit & 1 or _garbage(addr, protocol, bits):
-                continue
-            first = addr & (1 << bits) - 1
-            rows = range(first, first + count)
-            running = adding[not load] = [(other, used) for other, used in adding[not load]
-                                          if used.stop <= rows.start or rows.stop <= used.start]
-            if not count or not addr >> protocol.accumulate_bit & 1:
-                continue
-            banks = {rows[0] // depth, rows[-1] // depth}
-            if earlier := next((other for other, used in running
-                                if len(banks | {used[0] // depth, used[-1] // depth}) > 1), None):
-                hazards.append((earlier, c))
-            adding[load].append((c, rows))
+        adding[not load] = [other for other in adding[not load] if other[1].isdisjoint(rows)]
+        if not adds or not rows:
+            continue
+        banks = {row // depth for _, row in rows}
+        if earlier := next((other for other, _, used in adding[not load] if len(banks | used) > 1), None):
+            hazards.append((earlier, c))
+        adding[load].append((c, rows, banks))
     if hazards:
         earlier, later = hazards[0]
         return Check(cid, "error", "fail", f"{len(hazards)} command(s) may add into one accumulator bank while a load "
@@ -873,6 +875,17 @@ def check_accumulator_adder(commands: list[Command], events: list[dict], facts: 
                      fix_hint="the banks share one adder: put a fence between a load and a product that both accumulate "
                               "into different banks")  # fmt: skip
     return Check(cid, "error", "pass", "no load accumulates into one bank while a product accumulates into another")
+
+
+def check_store_activation(commands: list[Command], protocol: Protocol) -> Check:
+    """The hardware rectifies a value before it scales it, and the functional simulator after."""
+    cid = "store_activation"
+    stores = {protocol.strides[cls] for cls in protocol.stores & protocol.strides.keys()}
+    if wrong := [c for c in commands if c.cls in stores and c.rs1 >> 2 & 3 == 1 and c.rs2 >> 63]:
+        return Check(cid, "error", "fail", f"{len(wrong)} store configuration(s) rectify and have a negative scale "
+                     f"(first {wrong[0].cls} #{wrong[0].index})", got={"commands": _where(wrong)},
+                     fix_hint="the hardware rectifies before it scales: negate the sum and use a positive scale")  # fmt: skip
+    return Check(cid, "error", "pass", "no store rectifies a value that it scales by a negative number")
 
 
 def check_output_store_coverage(trace: Trace, commands: list[Command], facts: RtlFacts, protocol: Protocol) -> Check:

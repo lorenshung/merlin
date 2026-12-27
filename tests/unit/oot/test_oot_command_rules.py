@@ -50,7 +50,7 @@ def test_a_correct_program_passes_and_each_fault_is_named():
     assert "row bits beyond its depth" in problem(events)
 
 
-MVIN, MVOUT, COMPUTE, PRELOAD = 2, 3, 4, 6
+CONFIG, MVIN, MVOUT, COMPUTE, PRELOAD = 0, 2, 3, 4, 6
 OVERWRITE, ADD = 1 << 31, 3 << 30
 
 
@@ -103,6 +103,15 @@ def test_a_load_and_a_product_do_not_add_into_two_banks_at_once():
     assert loaded(move(MVIN, OVERWRITE), *other) is None and loaded(load, *product(OVERWRITE | bank)) is None
     assert loaded(load, *product(OVERWRITE), *other) is None
     assert loaded(*other, move(MVIN, OVERWRITE | bank), load) is None
+    four_blocks = move(CONFIG, 0) | {"rs1": 16 << 16 | 1, "rs2": 64}, move(MVIN, ADD | bank - 32, cols=64)
+    assert mixed in loaded(*four_blocks, *product(ADD | bank - 112))
+    assert loaded(*four_blocks[:1], move(MVIN, ADD | bank - 32, cols=32), *product(ADD | bank - 112)) is None
+
+
+@pytest.mark.parametrize("activation,scale,safe", [(1, 0xBF800000, False), (1, 0x3F800000, True), (0, 0xBF800000, True)])
+def test_a_store_does_not_rectify_with_a_negative_scale(activation, scale, safe):
+    said = loaded(move(CONFIG, 0) | {"rs1": activation << 2 | 2, "rs2": scale << 32 | 16})
+    assert said is None if safe else "rectifies before it scales" in said
 
 
 def test_a_failure_shows_no_value_that_the_program_stored():

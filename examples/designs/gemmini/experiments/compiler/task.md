@@ -24,12 +24,13 @@ The hardware runs commands out of order with the host, and the functional simula
 - After a command stores to host memory, a fence comes before the host reads or writes those bytes, and before another command loads them. After a command loads from host memory, a fence comes before the host writes those bytes.
 - A load waits only until earlier loads are issued, not until they are finished. Between two loads into the same local rows comes a fence, or a command that uses those rows, unless both loads accumulate.
 - All accumulator banks share one adder, so a load and a product that accumulate into different banks at the same time corrupt each other's sums. Between them comes a fence, unless a later load, up to and including this one, uses rows of the product, or a later product uses rows of the load.
+- A store with ReLU rectifies the value before it scales it, and the simulator does so after. It must not have a negative scale.
 - Every local access stays inside its memory, with all the rows and column blocks that it moves, and sets no row bits beyond the memory's depth.
 - Each command comes after the configuration it uses, and a preload comes before the first compute that needs it.
 
 The `operators` check also limits how the code grows. It compiles one computation for each form in `accepts` (except `dispatch_tile`) and each row in `region_mappings` at two sizes, where every dimension is 8 tiles and one element, then 32 tiles and one element. The large program's object may hold at most 2.0 times the bytes of instructions and constants of the small one. Issue repeated commands from counted loops, and compute their addresses there instead of storing a table of commands.
 
-In the `operators` check, compiling a program may take 600 seconds, and so may running it on the simulator. A program that takes longer fails. In `operators-rtl`, each may take 1,800 seconds, which is about 4 million cycles.
+In the `operators` check, compiling a program may take 600 seconds, and so may running it on the simulator. A program that takes longer fails. In `operators-rtl`, each may take 1,800 seconds, which is about 4 million cycles on the grading machine.
 
 Your compiler lowers each program through these levels:
 

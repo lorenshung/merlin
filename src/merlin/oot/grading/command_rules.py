@@ -48,6 +48,7 @@ def problem(events: list[dict], rules) -> str | None:
         rtlchecks.check_fence_before_return(trace, commands, facts, protocol),
         rtlchecks.check_load_order(commands, events, facts, protocol),
         rtlchecks.check_accumulator_adder(commands, events, facts, protocol),
+        rtlchecks.check_store_activation(commands, protocol),
     ]
     return "; ".join(f"{check.message} (fix: {check.fix_hint})" for check in checks if check.status == "fail") or None
 
