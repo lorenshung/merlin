@@ -347,7 +347,11 @@ def _float_forms(design, narrow, wide, found):
                 if not isinstance(factored, str) and _rounds_twice(factored):
                     trials.append((other, "returned", wide, factored | {"scalar": (name, scalar)}))
         for trial, form, dtype, known in trials:
-            result = attempt(design, trial, narrow, dtype, (narrow, wide), form=form, record=known)
+            for seed in range(trial.seed, trial.seed + 3):  # The values decide whether both evaluations agree on a zero's sign.
+                trial = replace(trial, seed=seed)
+                result = attempt(design, trial, narrow, dtype, (narrow, wide), form=form, record=known)
+                if result != "mlir_numerical_mismatch":
+                    break
             if not isinstance(result, str):
                 yield trial, dtype, result | {"host_only": "rounds_twice"} if dtype == wide and _rounds_twice(known) else result
 
