@@ -232,7 +232,6 @@ def _add(left, right):
 
 
 def _times(value, factor):
-    """Multiply each row's sum by its integer factor."""
     largest = max(np.abs(part).max(initial=0) for part in (value.terms[3], value.constant))
     if float(largest) * float(np.abs(factor).max(initial=0)) >= 2.0**62:
         raise RegionRefused("may_wrap")
@@ -544,7 +543,6 @@ class _Decoder:
         return None
 
     def scalar(self, op, args):
-        """Apply one operation row by row."""
         if len(op.results) != 1 or op.regions or op.name in _SEES_SIGN_OF_ZERO:
             raise RegionRefused("unsupported_operation", op)
         if all(arg.known for arg in args):
@@ -1154,7 +1152,6 @@ def draw(design, name, exit, rng, max_dim):
 
 
 def _drawn_fill(rng, shape, element):
-    """One random constant of ``element`` in every output."""
     if element == f32:
         value = FloatAttr(float(np.float32(rng.uniform(-128, 128))), f32)
     else:
