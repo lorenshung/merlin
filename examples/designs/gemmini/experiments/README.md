@@ -12,7 +12,7 @@ The repository holds no finished Gemmini compiler. An agent writes one from an e
 
 1. Install Merlin, LLVM and the simulators as in the [main README](../../../../README.md). Set `MERLIN_EXT_CHIPYARD`, `MERLIN_MLIR_INSTALL` and `MERLIN_EXT_SPIKE_TIMING`. Point `MERLIN_M2M_DIR` at a checkout of the `model2mlir-frontend` commit in [sources.lock.json](../../../../sources.lock.json). Install and log in to the author's command line tool.
 
-   Spike's Gemmini model needs [a rounding fix](../sims/libgemmini-rounding.patch). Apply it before you build the model, then pin your own builds. A run refuses to grade with a build that is not pinned. Keep the changed pins out of shared commits.
+   Apply [the rounding fix](../sims/README.md#what-a-host-sets) before you build Spike's Gemmini model, then pin your own builds. A run refuses to grade with a build that is not pinned. Keep the changed pins out of shared commits.
 
    ```sh
    patch -d "$SPIKE_TIMING/examples/gemmini" -p1 < examples/designs/gemmini/sims/libgemmini-rounding.patch
@@ -58,7 +58,7 @@ The repository holds no finished Gemmini compiler. An agent writes one from an e
      --limit-host-work --limit-code-growth --exact-float --timeout 600 --sandbox
    ```
 
-5. Check every core ATen operation. The compiler runs its operations on Gemmini, and Merlin compiles the others for the CPU. `--sandbox` hides the expected results from the compiler. Add `--device FILE` to choose which operations belong to Gemmini.
+5. Check every core ATen operation. The compiler runs its operations on Gemmini, and Merlin compiles the others for the CPU. [Test generation](../../../../src/merlin/testgen/README.md#check-every-core-aten-operation) explains the check.
 
    ```sh
    merlin design core --overload aten._fft_c2r.default --out "$WORK/core"
@@ -66,7 +66,7 @@ The repository holds no finished Gemmini compiler. An agent writes one from an e
      --core "$WORK/core" --out "$WORK/check" --sandbox
    ```
 
-The [grader guide](compiler/grader/README.md) explains each tier. [Test generation](../../../../src/merlin/testgen/README.md) explains the operator check.
+The [grader guide](compiler/grader/README.md) explains each tier.
 
 ## Prepare a compiler study
 
