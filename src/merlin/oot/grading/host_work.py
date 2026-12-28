@@ -160,12 +160,13 @@ def measure(engine, tools, elf: Path, *, timeout: float, isa=None) -> HostWork:
 def replay(engine, tools, elf: Path, reader: str, request, *, timeout: float, isa=None):
     """Rerun ``elf`` on functional Spike with its commit log, and return what the module ``reader`` prints about it.
 
-    A process of its own reads the log: threads of one Python process would read one program at a time.
+    A process of its own reads the log: threads of one Python process would read one program at a time. Spike buffers
+    the log only when ``--log`` names it, and is then ten times as fast.
     """
     command = engine.command(tools, elf, isa=isa)
     with engine.hold(label=reader.rsplit(".", 1)[-1]), subprocess.Popen(
-        [command[0], "-l", "--log-commits", *command[1:]], cwd=elf.parent, stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        [command[0], "-l", "--log-commits", "--log=/dev/stderr", *command[1:]], cwd=elf.parent,
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
     ) as process, watchdog(process, timeout, engine.name):
         read = subprocess.run([sys.executable, "-m", reader, json.dumps(request)],
                               stdin=process.stderr, capture_output=True, text=True)
