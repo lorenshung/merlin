@@ -52,6 +52,7 @@ def test_a_correct_program_passes_and_each_fault_is_named():
 
 CONFIG, MVIN, MVOUT, COMPUTE, PRELOAD = 0, 2, 3, 4, 6
 OVERWRITE, ADD = 1 << 31, 3 << 30
+WAIT = {"op": "fence", "pc": 0}
 
 
 def move(funct, local, *, rows=16, cols=16):
@@ -63,29 +64,29 @@ def loaded(*events):
     """The recorded program with ``events`` before its last fence."""
     recorded = issued()
     last = max(i for i, event in enumerate(recorded) if event["op"] == "fence")
-    return problem([*recorded[:last], {"op": "fence", "pc": 0}, *events, *recorded[last:]])
+    return problem([*recorded[:last], WAIT, *events, *recorded[last:]])
 
 
 def test_two_loads_into_the_same_rows_need_a_fence_unless_both_accumulate():
-    first, fence = move(MVIN, OVERWRITE | 32), {"op": "fence", "pc": 0}
+    first = move(MVIN, OVERWRITE | 32)
     unordered = "earlier load may still be writing"
     assert unordered in loaded(first, move(MVIN, ADD | 32))
     assert unordered in loaded(move(MVIN, ADD | 32), first)
     assert unordered in loaded(first, move(MVIN, ADD | 40))
     assert unordered in loaded(move(MVIN, 32), move(MVIN, 32))
-    assert loaded(first, fence, move(MVIN, ADD | 32)) is None
+    assert loaded(first, WAIT, move(MVIN, ADD | 32)) is None
     assert loaded(move(MVIN, ADD | 32), move(MVIN, ADD | 32)) is None
     assert loaded(first, move(MVIN, ADD | 48)) is None
     assert loaded(first, move(MVIN, 32)) is None
 
 
 def test_a_store_of_the_rows_orders_the_loads_around_it():
-    first, fence = move(MVIN, OVERWRITE | 32), {"op": "fence", "pc": 0}
+    first = move(MVIN, OVERWRITE | 32)
     store = move(MVOUT, OVERWRITE | 32) | {"rs1": 0x80500000}
-    assert loaded(first, store, move(MVIN, OVERWRITE | 32), fence) is None
+    assert loaded(first, store, move(MVIN, OVERWRITE | 32), WAIT) is None
     part = move(MVOUT, OVERWRITE | 32, rows=4) | {"rs1": 0x80500000}
-    assert loaded(first, part, move(MVIN, OVERWRITE | 32), fence) is None
-    assert "earlier load may still be writing" in loaded(first, part, move(MVIN, OVERWRITE | 40), fence)
+    assert loaded(first, part, move(MVIN, OVERWRITE | 32), WAIT) is None
+    assert "earlier load may still be writing" in loaded(first, part, move(MVIN, OVERWRITE | 40), WAIT)
 
 
 def product(local):
@@ -93,12 +94,12 @@ def product(local):
 
 
 def test_a_load_and_a_product_do_not_add_into_two_banks_at_once():
-    mixed, fence = "the banks share one adder", {"op": "fence", "pc": 0}
+    mixed = "the banks share one adder"
     bank = RULES[0].accumulator_rows // RULES[0].accumulator_banks
     load, other = move(MVIN, ADD), product(ADD | bank)
     assert mixed in loaded(load, *other) and mixed in loaded(*other, load)
     assert mixed in loaded(move(MVIN, ADD | bank - 8), *product(ADD | bank - 32))
-    assert loaded(load, fence, *other) is None and loaded(*other, fence, load) is None
+    assert loaded(load, WAIT, *other) is None and loaded(*other, WAIT, load) is None
     assert loaded(load, *product(ADD | 32)) is None and loaded(*product(ADD | 32), load) is None
     assert loaded(move(MVIN, OVERWRITE), *other) is None and loaded(load, *product(OVERWRITE | bank)) is None
     assert loaded(load, *product(OVERWRITE), *other) is None
