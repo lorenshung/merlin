@@ -719,6 +719,12 @@ def test_the_search_and_the_draw_keep_wide_inputs_and_rows_longer_than_a_transfe
     assert {r["form"] for r in drawn_records} == {"raw", "wide", "clamped"} and any(r["long"] for r in drawn_records)
 
 
+def test_a_long_row_is_kept_in_each_form_of_the_result():
+    design = load_design("examples/designs/gemmini/spec")
+    kept, _ = _telling(design, search(design, ["aten.native_dropout_backward.default"], jobs=1))
+    assert {record["form"] for *_, record in kept if record["long"]} >= {"raw", "returned", "boundary"}
+
+
 def test_a_draw_says_why_it_dropped_its_calls(monkeypatch):
     design = load_design("examples/designs/gemmini/spec")
     witness = Call("aten.neg.default", (Slot((17, 18)),)), torch.int8, {"form": "raw", "small": False}

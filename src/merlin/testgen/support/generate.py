@@ -482,7 +482,7 @@ def _proves(call, record):
             *([("single", overload, record["single"])] if "terms" not in record else ()),
             *([("small", overload, record["form"] == "wide")] if record["small"] else ()),
             *([("large", *mapped, record["form"], record["large"])] if "large" in record else ()),
-            *([("long", overload, record["form"] == "wide")] if record["long"] else ())}
+            *([("long", overload, record["form"])] if record["long"] else ())}
 
 
 def _obligations(design, mapping, raw, bindings):
