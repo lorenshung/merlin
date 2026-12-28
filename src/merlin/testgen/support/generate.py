@@ -862,9 +862,8 @@ def generate_support(design, out, bundles=(), *, overloads=None, jobs=None, seed
             mappings += [_region(root, design, name, outcomes, rows)
                          for name in design.software.get("region_mappings", ())]
             chains = _capture(root, design, _chains(design, outcomes), jobs, capture=_chain, start=len(rows))
-            rows += [row for row in chains if "directory" in row]
-            refused_rows, unfit = _refused_calls(root, design, outcomes, jobs, len(rows))
-            rows += refused_rows
+            refused_rows, unfit = _refused_calls(root, design, outcomes, jobs, len(rows) + len(chains))
+            rows += [row for row in chains if "directory" in row] + refused_rows
         found = {overload: _outcome(outcome) for overload, outcome in outcomes.items()}
         if overloads is None:
             found |= {overload: {"status": "untried", "reason": reason} for overload, reason in excluded.items()}
