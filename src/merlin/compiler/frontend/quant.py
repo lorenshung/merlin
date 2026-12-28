@@ -169,67 +169,48 @@ def _code_problems(op, arguments):
     return []
 
 
-def _replace_dequantize(op, transform, parameters, build):
-    """Compute one elementwise result from the codes, scale and zero point. ``parameters`` indexes the last two."""
-    value, scale, zp = op.operands
-    out = op.results[0].type
-    rank = len(out.get_shape())
-    body = Block(arg_types=[value.type.element_type, f32, zp.type.element_type, f32])
-    body.add_ops(build(*body.args[:3]))
-    body.add_op(linalg.YieldOp(body.last_op.results[0]))
-    identity = AffineMap.identity(rank)
-    init = tensor.EmptyOp((), out)
-    lowered = linalg.GenericOp(
-        inputs=(value, scale, zp), outputs=(init.tensor,), body=Region(body),
-        indexing_maps=ArrayAttr([AffineMapAttr(m) for m in (identity, parameters, parameters, identity)]),
-        iterator_types=ArrayAttr([linalg.IteratorTypeAttr(linalg.IteratorType.PARALLEL)] * rank),
-        result_types=(out,))
-    _carry(lowered, op, transform)
-    Rewriter.replace_op(op, [init, lowered])
+def lower_dequantize(module, unsigned=frozenset()) -> dict[str, int]:
+    """Replace every admitted dequantize with its linalg form, and count them by kind.
 
-
-def _lower_each(module, name, unsigned, lower) -> int:
-    operations = [op for op in module.walk() if op_name(op) == name]
-    for op in operations:
+    Call before ``lower_quantize``: the sign check reads the quantize ops.
+    """
+    counts = {"dequantize_per_tensor": 0, "dequantize_per_channel": 0}
+    for op in [op for op in module.walk() if op_name(op) in (DEQUANTIZE, DEQUANTIZE_CHANNELS)]:
         if problems := admission_problems(op, unsigned):
-            raise ValueError(f"unadmitted {name}: {problems}")
-    for op in operations:
-        lower(op)
-    return len(operations)
-
-
-def lower_tensor_dequantize(module, unsigned=frozenset()) -> int:
-    """Compute ``(f32(value) - f32(zero_point)) * scale``. Call before ``lower_quantize``: the sign check reads
-    the quantize ops."""
-    def lower(op):
-        convert = arith.UIToFPOp if _reads_unsigned(op) else arith.SIToFPOp
-
-        def build(x, factor, offset):
-            floating, zero = convert(x, f32), arith.SIToFPOp(offset, f32)
-            centered = arith.SubfOp(floating.result, zero.result)
-            return [floating, zero, centered, arith.MulfOp(centered.result, factor)]
-
-        _replace_dequantize(op, "dequantize_per_tensor", AffineMap(len(op.results[0].type.get_shape()), 0, ()), build)
-
-    return _lower_each(module, DEQUANTIZE, unsigned, lower)
-
-
-def lower_channel_dequantize(module, unsigned=frozenset()) -> int:
-    """Compute ``f32(value - zero_point) * scale`` with per-channel indexing. Call before ``lower_quantize``."""
-    def lower(op):
-        widen = arith.ExtUIOp if _reads_unsigned(op) else arith.ExtSIOp
-
-        def build(x, factor, offset):
-            extend = [widen(x, offset.type)] if x.type != offset.type else []
-            centered = arith.SubiOp(extend[0].result if extend else x, offset)
+            raise ValueError(f"unadmitted {op_name(op)}: {problems}")
+        value, scale, zp = op.operands
+        out = op.results[0].type
+        rank = len(out.get_shape())
+        identity = AffineMap.identity(rank)
+        body = Block(arg_types=[value.type.element_type, f32, zp.type.element_type, f32])
+        x, factor, offset, _ = body.args
+        if op_name(op) == DEQUANTIZE_CHANNELS:
+            axes = (identity.results[_integer_property(op, "axis") % rank],)
+            widen = arith.ExtUIOp if _reads_unsigned(op) else arith.ExtSIOp
+            steps = [widen(x, offset.type)] if x.type != offset.type else []
+            centered = arith.SubiOp(steps[0].result if steps else x, offset)
             floating = arith.SIToFPOp(centered.result, f32)
-            return [*extend, centered, floating, arith.MulfOp(floating.result, factor)]
-
-        rank = len(op.results[0].type.get_shape())
-        channel = AffineMap(rank, 0, (AffineMap.identity(rank).results[_integer_property(op, "axis") % rank],))
-        _replace_dequantize(op, "dequantize_per_channel", channel, build)
-
-    return _lower_each(module, DEQUANTIZE_CHANNELS, unsigned, lower)
+            steps += [centered, floating]
+        else:
+            axes = ()
+            convert = arith.UIToFPOp if _reads_unsigned(op) else arith.SIToFPOp
+            steps = [convert(x, f32), arith.SIToFPOp(offset, f32)]
+            floating = arith.SubfOp(*(step.result for step in steps))
+            steps.append(floating)
+        scaled = arith.MulfOp(floating.result, factor)
+        body.add_ops([*steps, scaled, linalg.YieldOp(scaled.result)])
+        parameters = AffineMap(rank, 0, axes)
+        init = tensor.EmptyOp((), out)
+        lowered = linalg.GenericOp(
+            inputs=(value, scale, zp), outputs=(init.tensor,), body=Region(body),
+            indexing_maps=ArrayAttr([AffineMapAttr(m) for m in (identity, parameters, parameters, identity)]),
+            iterator_types=ArrayAttr([linalg.IteratorTypeAttr(linalg.IteratorType.PARALLEL)] * rank),
+            result_types=(out,))
+        transform = op_name(op).removeprefix("quant_ext.")
+        _carry(lowered, op, transform)
+        Rewriter.replace_op(op, [init, lowered])
+        counts[transform] += 1
+    return counts
 
 
 def _carry(new: Any, original: Any, transform: str) -> None:

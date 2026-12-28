@@ -295,8 +295,7 @@ def prepare_program(program: Program, numerics: str, *, elements: frozenset[str]
         raise FrontendRefusal(program.name, received.findings)
 
     checked = time.perf_counter()
-    dequantized = {"dequantize_per_tensor": quant.lower_tensor_dequantize(module, unsigned),
-                   "dequantize_per_channel": quant.lower_channel_dequantize(module, unsigned)}
+    dequantized = quant.lower_dequantize(module, unsigned)
     lowered = quant.lower_quantize(module)
     lowered_at = time.perf_counter()
     prepared = _Checker("prepared")

@@ -17,7 +17,7 @@ def _errors(refusal):
 def test_channel_dequantize_indexes_scales_and_subtracts_before_rounding(axis):
     import numpy as np
 
-    from merlin.compiler.frontend.quant import admission_problems, lower_channel_dequantize
+    from merlin.compiler.frontend.quant import admission_problems, lower_dequantize
     from merlin.verification.reference import evaluate
 
     text = """builtin.module {
@@ -35,7 +35,7 @@ def test_channel_dequantize_indexes_scales_and_subtracts_before_rounding(axis):
         args = (args[0].T.copy(), *args[1:])
         expected = expected.T
     np.testing.assert_array_equal(evaluate(source, args)[0], expected, strict=True)
-    assert lower_channel_dequantize(source) == 1
+    assert lower_dequantize(source) == {"dequantize_per_tensor": 0, "dequantize_per_channel": 1}
     source.verify()
     np.testing.assert_array_equal(evaluate(source, args)[0], expected, strict=True)
     bad_axis = ir.parse(text.replace("axis = 0", "axis = 2"))
