@@ -15,8 +15,8 @@ from merlin.testgen.support.registry import (  # noqa: E402
 from merlin.contracts import load_design  # noqa: E402
 from merlin.testgen.support.generate import _outcome, _refused_calls, _telling, _witness  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
-    LARGEST, LIMIT_ELEMENTS, _draw, _limit_calls, _options, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
-    search, tile_edge,
+    FLOAT_FORMS, LARGEST, LARGEST_FLOAT, LIMIT_ELEMENTS, _draw, _limit_calls, _options, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs,
+    isolated, limit_witnesses, program, search, tile_edge,
 )
 
 TYPES = (torch.int8, torch.int32, torch.float32)
@@ -285,6 +285,48 @@ def test_the_suite_returns_floats_scaled_by_a_tiny_and_a_huge_scalar():
                         for compute in (torch.int8, torch.int32) for huge in (False, True)}
 
 
+def test_a_wide_sum_with_a_number_is_kept_for_each_size_of_the_number():
+    design = load_design("examples/designs/gemmini/spec")
+    outcomes = search(design, ["aten.sub.Scalar", "aten.rsub.Scalar"], jobs=2)
+    for overload in outcomes:
+        numbers = {call.args[1] for call, compute, record in _telling(design, outcomes)[0]
+                   if call.overload == overload and record["form"] == "returned" and compute == torch.int32}
+        assert any(1 < n < 128 and n % 1 for n in numbers) and any(2**24 < n < 2**31 for n in numbers)
+        assert any(2**31 < abs(n) < 2**32 for n in numbers) and any(abs(n) > 2**32 for n in numbers)
+
+
+def test_a_matrix_power_multiplies_the_result_of_a_product():
+    design = load_design("examples/designs/gemmini/spec")
+    kept, _ = _telling(design, search(design, ["aten.matrix_power.default"], jobs=1))
+    assert any(call.args[1] > 2 and "host_only" not in record for call, _, record in kept)
+
+
+def test_only_a_wide_input_whose_product_is_rounded_before_a_sum_has_no_limit_on_host_work(tmp_path):
+    design = load_design("examples/designs/gemmini/spec")
+    kept, _ = _telling(design, search(design, ["aten.rsub.Scalar"], jobs=1))
+    exempt = [witness for witness in kept if "host_only" in witness[2]]
+    assert exempt and all(compute == torch.int32 and abs(call.args[2]) > 1 for call, compute, _ in exempt)
+    assert _witness(tmp_path, design, (0, *exempt[0]))["host_only"] == "rounds_twice"
+    assert any(compute == torch.int32 and record["form"] == "returned" for _, compute, record in kept if "host_only" not in record)
+
+
+def test_a_sum_of_one_product_takes_the_place_of_no_other_call():
+    design = load_design("examples/designs/gemmini/spec")
+    outcomes = search(design, ["aten.mm.default"], jobs=1)
+    without = {name: outcome | {"witnesses": [w for w in outcome["witnesses"] if "product" not in w[2]]}
+               for name, outcome in outcomes.items()}
+    kept, others = ({(str(call), str(compute), record["form"]) for call, compute, record in _telling(design, found)[0]
+                     if "product" not in record} for found in (outcomes, without))
+    assert kept == others and len(_telling(design, outcomes)[0]) > len(kept)
+
+
+def test_a_choice_between_an_element_and_a_number_keeps_the_limit_on_host_work():
+    design = load_design("examples/designs/gemmini/spec")
+    kept, _ = _telling(design, search(design, ["aten.where.ScalarOther"], jobs=1))
+    assert any(compute == torch.int32 and record["form"] == "returned" for _, compute, record in kept)
+    assert not any("host_only" in record for *_, record in kept)
+
+
 def test_the_suite_copies_bools_and_leaves_the_limits_to_numbers():
     design = load_design("examples/designs/gemmini/spec")
     kept, _ = _telling(design, search(design, ["aten._to_copy.default", "aten.cat.default"], jobs=2))
@@ -409,6 +451,8 @@ def test_a_float_program_with_wrong_values_is_refused(monkeypatch):
     evaluate = module.reference.evaluate
     monkeypatch.setattr(module.reference, "evaluate", lambda *args: [np.nextafter(v, 9) for v in evaluate(*args)])
     assert attempt(design, call, torch.int8, torch.int8, held, form="returned", record=record) == "mlir_numerical_mismatch"
+    monkeypatch.setattr(module.reference, "evaluate", lambda *args: [np.where(v == 0, -v, v) for v in evaluate(*args)])
+    assert attempt(design, call, torch.int8, torch.int8, held, form="returned", record=record) == "mlir_numerical_mismatch:zero_sign"
 
 
 def test_two_zeros_of_different_sign_are_not_exact():
@@ -540,20 +584,26 @@ def test_the_suite_holds_large_programs_and_a_draw_holds_none_past_the_limit(mon
     outcomes = search(design, ["aten.kron.default", "aten.mul.Scalar"], jobs=2)
     large = {(r["mapping"], r["exit"], r["form"], r["large"]): (call, compute)
              for call, compute, r in _telling(design, outcomes)[0] if "large" in r}
-    assert len(large) > 4 and all(LARGEST // 2 < elements(call, compute) <= LARGEST for call, compute in large.values())
+    limits = {key: LARGEST_FLOAT if key[2] in FLOAT_FORMS else LARGEST for key in large}
+    assert len(large) > 4 and all(limits[k] // 2 < elements(*witness) <= limits[k] for k, witness in large.items())
+    assert {(form, kind) for *_, form, kind in large} >= {
+        ("returned", "torch.int8"), ("returned", "torch.int32"), ("boundary", "torch.float32")}
     for form in (("raw", True), ("clamped", False)):
         assert large["accumulate", "scaled", *form][0].overload == "aten.kron.default"
     monkeypatch.setattr(limit, 1 << 16)
     found, reasons = _draw(design, 2, ("aten.kron.default", outcomes["aten.kron.default"]["witnesses"]))
     assert found and all(elements(call, compute) <= 1 << 16 for call, compute, _ in found) and reasons["too_large"]
+    monkeypatch.setattr("merlin.testgen.support.search.LARGEST_FLOAT", 1 << 11)
+    found, _ = _draw(design, 2, ("aten.mul.Scalar", outcomes["aten.mul.Scalar"]["witnesses"]))
+    assert found and all(elements(call, compute) <= 1 << 10 for call, compute, record in found if record["form"] in FLOAT_FORMS)
 
 
-def test_a_sum_that_leaves_the_accumulator_is_kept_for_the_cpu(tmp_path):
+def test_a_sum_that_leaves_the_accumulator_is_kept_under_the_limit_on_host_work(tmp_path):
     design, sums = load_design("examples/designs/gemmini/spec"), {"aten.cumsum.default", "aten.sum.dim_IntList"}
     outcomes = search(design, [*sums, "aten.div.Scalar"], jobs=3)
     assert all(outcome["witnesses"] and "region_refused:no_readout" in outcome["refused"] for outcome in outcomes.values())
     rows, _ = _refused_calls(tmp_path, design, outcomes, 2, 0)
-    assert {row["overload"] for row in rows if row["host_only"]} == sums
+    assert {row["overload"] for row in rows} == sums and not any("host_only" in row for row in rows)
     for row in rows:
         arrays = np.load(tmp_path / row["directory"] / "tensors.npz")
         assert arrays["arg0"].dtype == np.int32 and abs(arrays["out0"]).max() > np.iinfo(np.int32).max
@@ -661,6 +711,13 @@ def test_wide_products_are_kept_beside_the_narrow_ones():
     assert ("matmul", "past") in shown and {r["exit"] for *_, r in kept if r["mapping"] == "weighted_wide"} == {"raw", "wrapped"}
 
 
+def test_a_scaled_sum_of_one_product_is_kept_in_each_integer_type():
+    design = load_design("examples/designs/gemmini/spec")
+    kept, _ = _telling(design, search(design, ["aten.addmm.default"], jobs=1))
+    weights = {compute: record["weights"] for _, compute, record in kept if record.get("terms") == [2, 2] and record["form"] == "wide"}
+    assert set(weights) == {torch.int8, torch.int32} and all(1 not in w for w in weights.values())
+
+
 def test_the_search_and_the_draw_keep_wide_inputs_and_rows_longer_than_a_transfer():
     design = load_design("examples/designs/gemmini/spec")
     outcomes = search(design, ["aten.cat.default"], jobs=1)
@@ -668,6 +725,13 @@ def test_the_search_and_the_draw_keep_wide_inputs_and_rows_longer_than_a_transfe
     assert {("int32 int32 -> int32" in r["written_as"], r["long"]) for r in found} >= {(True, False), (False, True)}
     drawn_records = [record for seed in range(6) for *_, record in fresh_draws(design, outcomes, seed, 1)[0]]
     assert {r["form"] for r in drawn_records} == {"raw", "wide", "clamped"} and any(r["long"] for r in drawn_records)
+
+
+def test_a_long_row_is_kept_in_each_form_of_the_result_and_a_wide_input_beside_it():
+    design = load_design("examples/designs/gemmini/spec")
+    kept, _ = _telling(design, search(design, ["aten.native_dropout_backward.default"], jobs=1))
+    assert {record["form"] for *_, record in kept if record["long"]} >= {"raw", "returned", "boundary"}
+    assert torch.int32 in {compute for _, compute, record in kept if record["form"] == "returned"}
 
 
 def test_a_draw_says_why_it_dropped_its_calls(monkeypatch):

@@ -10,7 +10,7 @@ Merlin stores reusable captures, weights, tests, and builds in `<out root>/cache
 | `models/`, `uv/`, `pip/`, `ccache/` | Model, package and compiler caches |
 | `leases/`, `pins.json` | Entries protected by active consumers or explicit pins |
 
-Model capture reuse includes the workload, recipe, inputs and frontend identity. Compiler outcome reuse includes the compiler tree, test input, toolchain and pinned simulator. Interface-input grading, final tiers, `--keep`, and `MERLIN_OOT_FRESH=1` bypass outcome reuse. Saved receipts identify the engine and artifact used.
+Model capture reuse includes the workload, recipe, inputs and frontend identity. Compiler outcome reuse includes the compiler tree, test input, toolchain and pinned simulator. Interface-input grading compiles and links every program again and reuses only the passing simulation of an identical ELF on the same pinned engine with the same time limit. Final tiers, `--keep`, and `MERLIN_OOT_FRESH=1` bypass all reuse. Saved receipts identify the engine and artifact used.
 
 ```sh
 merlin cache where

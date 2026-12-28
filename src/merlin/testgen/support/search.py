@@ -32,9 +32,11 @@ PROBED = 8
 MEMORY_BYTES = 8 << 30  # Of one worker. Some PyTorch kernels fill any size that an integer argument asks for.
 LIMIT_ELEMENTS = 1 << 21  # Of all the inputs and results of a call that crosses a hardware limit.
 LARGEST = 1 << 22  # Of all the inputs and results of any drawn call. The suite holds programs of more than half of it.
+LARGEST_FLOAT = 1 << 17  # The same for the suite's calls in one of ``FLOAT_FORMS``. A drawn one has at most half of it.
 OPTION_CALLS = 4
 DRAWN = 3
 DRAWN_FORMS = "raw", "wide", "clamped"
+FLOAT_FORMS = "returned", "boundary"
 DRAWN_TRIES = 24
 TIMEOUT_S = 60
 
@@ -110,11 +112,19 @@ def classify_region(design, module, *, products=True):
         "terms": [int(counts.min()), int(counts.max())],
         "weights": [int(weights.min()), int(weights.max())] if weights.size else [],
         "scales": sorted({float(s) for scale in scales for s in (scale.min(), scale.max())}),
+        "offset": sorted({s for r in regions for s in _slopes_with_constant(r)}),
         "relu": any(r.relu for r in regions),
         "inputs": len(block.args),
         "plain": not counts.any() or all(map(_identity, regions)),
         "hidden": sorted(set(range(len(block.args))) - {i for r in regions for i in r.linear.inputs(len(block.args))}),
     }
+
+
+def _slopes_with_constant(region):
+    """The size of each factor that scales an input element in a row that also adds a constant."""
+    linear = region.linear
+    scale = np.broadcast_to(1.0 if region.scale is None else region.scale, linear.constant.shape)
+    return np.abs(linear.weight * scale[linear.row])[linear.constant[linear.row] != 0].astype(float).tolist()
 
 
 def _identity(region):
@@ -282,8 +292,8 @@ def attempt(design, call, narrow, compute, held, *, form="raw", record=None):
             if isinstance(record, str):
                 return record
         stage = "mlir_execution"
-        if not exact(reference.evaluate(converted.module, arrays), results):
-            return "mlir_numerical_mismatch"
+        if not exact(observed := reference.evaluate(converted.module, arrays), results):
+            return "mlir_numerical_mismatch" + ":zero_sign" * all(map(np.array_equal, observed, results))
         if regions is not None and not exact(region_reference(design, regions, arrays), results):
             return "reference_numerical_mismatch"
         written = [*sorted({op.name for op in converted.module.walk()}), *(str(a.dtype) for a in arrays), "->",
@@ -307,24 +317,47 @@ def rounded(record):
     return any(abs(math.frexp(scale)[0]) != 0.5 for scale in record.get("scales", ()))
 
 
+def _rounds_twice(record):
+    """Whether a wide element's product is rounded before a number is added. No row and no known lowering computes that."""
+    return bool(set(record["offset"]) - {1})
+
+
 def _float_forms(design, narrow, wide, found):
     """The float forms of the calls that compute one float from one input element.
 
-    The rounded form shows which mapping scales the element. PyTorch itself returns the unrounded float.
+    The rounded form shows which mapping scales the element. PyTorch itself returns the unrounded float. The sum of a wide
+    element and a number has other steps for each size of the number, so a fraction above one, a huge one, and one just past
+    and one far past the element's type are tried too, and so is a factor on the element.
     """
     import torch
 
-    from merlin.testgen.support.registry import accept
+    from merlin.testgen.support.registry import CLASSES, FACTORS, accept, elements, extremes, rescaled
 
+    number, huge = CLASSES[-1], extremes(torch.iinfo(wide).bits)[-1] + 0.5
+    sizes = (number + 0.1, huge, -4 * huge, 1000 * huge)
     for call, compute, record in found:
         if compute != torch.float32 or max(record.get("terms", (2,))) != 1:
             continue
         typed = [t for t, signature in accept(call, (narrow, wide), Counter()).items()
                  if [dtype for _, dtype in signature] == [torch.float32]]
-        for form, dtype in [("returned", t) for t in typed] + [("boundary", compute)] * bool(typed):
-            result = attempt(design, call, narrow, dtype, (narrow, wide), form=form, record=record)
+        trials = [(call, form, dtype, record) for form, dtype in [("returned", t) for t in typed] + [("boundary", compute)] * bool(typed)]
+        if record["offset"] and wide in typed and record.get("scalar", ())[1:] == (number,):
+            trials += [(other, "returned", wide, record | {"scalar": (name, scalar)})
+                       for name, scalar, other in rescaled(call, sizes) if name == record["scalar"][0]]
+            for name, scalar, other in rescaled(call, FACTORS[1:2]):
+                factored = attempt(design, other, narrow, compute, (narrow, wide))
+                if not isinstance(factored, str) and _rounds_twice(factored):
+                    trials.append((other, "returned", wide, factored | {"scalar": (name, scalar)}))
+        for trial, form, dtype, known in trials:
+            if elements(trial, dtype) > LARGEST_FLOAT // 2:
+                continue
+            for seed in range(trial.seed, trial.seed + 3):
+                trial = replace(trial, seed=seed)
+                result = attempt(design, trial, narrow, dtype, (narrow, wide), form=form, record=known)
+                if result != "mlir_numerical_mismatch:zero_sign":
+                    break
             if not isinstance(result, str):
-                yield call, dtype, result
+                yield trial, dtype, result | {"host_only": "rounds_twice"} if dtype == wide and _rounds_twice(known) else result
 
 
 def _screen(config, overload):
@@ -340,7 +373,8 @@ def _probe(design, types, item):
     A plain call returns its input unchanged or reads none. Enough means two calls that are not plain, that read every
     input, and that together show two kinds of computation. From then on, only calls of another rank are tried. The most
     telling call is tried again with arguments that a lowering cannot ignore or swap, with each option on its own, with a
-    row longer than one transfer, with fewer elements than a local row, with wide inputs, and with each class of scalar.
+    row longer than one transfer, with fewer elements than a local row, with wide inputs, with sums of one product, and with
+    each class of scalar.
     """
     import torch
 
@@ -382,6 +416,8 @@ def _probe(design, types, item):
     found.sort(key=lambda witness: (witness[2].get("plain", False), bool(witness[2].get("hidden")), witness[2]["small"],
                                     sum(1 in slot.shape for slot in witness[0].slots()), -_kind(witness[2])[-1]))
     told = _tell_apart(design, types, found[0][0], reasons) if found else []
+    if told and told[0][2].get("plain"):  # A first power returns its input, and a third one does not.
+        told += _tell_apart(design, types, told[0][0], reasons)
     first = found[0][0] if found else None
     for scalars in (CLASSES, *zip(extremes(probe_types(design)[1]))) if found else ():
         for name, scalar, call in rescaled(first, scalars):
@@ -393,10 +429,18 @@ def _probe(design, types, item):
         typed += tried_as(call, wide, "wide", "wide") + tried_as(call, torch.bool, "wide", "bool")
     if found and (first, narrow) not in [witness[:2] for witness in found]:
         typed += tried_as(first, narrow, "wide", "narrow")
+    edge, products = tile_edge(design), []
+    if any(max(record.get("terms", (0,))) > 2 for _, _, record in typed):  # One product is no sum: a lowering may differ.
+        telling = told[0][0] if told else first
+        for call, compute in [(telling, narrow), *((call, wide) for call in widened(telling, (wide, narrow)))]:
+            for axis in tile_axes(edge):
+                products += [(*witness, record | {"product": True}) for *witness, record in
+                             tried_as(resized(call, {axis: 1}), compute, "wide", "product")
+                             if max(record.get("terms", (3,))) <= 2]
     clamped = []
     for call in (first, *widened(first)) if found else ():
         clamped += tried_as(call, wide, "clamped", "clamped")
-    small, edge = [], tile_edge(design)
+    small = []
     for witnesses in (typed, found):
         if small and not _kind(small[0][2])[-1]:
             break
@@ -406,7 +450,7 @@ def _probe(design, types, item):
                 small += tiny
                 break
     options = _options(design, types, [call for call, _, _ in [*told, *found]], reasons)
-    found = [*told, *found, *options, *typed, *clamped, *small, *_lengthened(design, types, [*told, *found], reasons),
+    found = [*told, *found, *options, *typed, *products, *clamped, *small, *_lengthened(design, types, [*told, *found], reasons),
              *_lengthened(design, types, typed, reasons)]
     return [*found, *_float_forms(design, narrow, wide, found)], reasons, left
 
@@ -659,18 +703,19 @@ def limit_witnesses(design, found):
 
 
 def large_witnesses(design, found):
-    """The calls with the most scales and weights, grown to over half of ``LARGEST``.
+    """The calls with the most scales and weights, grown to over half of the largest drawn call of their form.
 
     A compiler may treat a program of that size in another way than a small one. There is one for each region mapping,
-    exit and form that a draw uses, and one more if the form also computes in floats.
+    exit and form that a draw uses, and one more if the form also computes in floats. A float form has one for each type.
     Returns the witnesses, and the first call of each group whose worker was lost.
     """
     groups = {}
     for call, compute, record in found:
-        if ("terms" in record and call.source != "workload" and record["form"] in DRAWN_FORMS
-                and not record.keys() & {"empty", "extreme"}):
-            group = record["mapping"], record["exit"], record["form"], compute.is_floating_point
-            groups.setdefault(group, []).append((call, compute, record))
+        if ("terms" in record and call.source != "workload" and record["form"] in DRAWN_FORMS + FLOAT_FORMS
+                and not record.keys() & {"empty", "extreme", "host_only"}):
+            kind = str(compute) if record["form"] in FLOAT_FORMS else compute.is_floating_point
+            group = record["mapping"], record["exit"], record["form"], kind
+            groups.setdefault(group, []).append((call, compute, record | {"large": kind}))
     for calls in groups.values():
         calls.sort(key=lambda witness: -len(witness[2]["scales"]) - len(set(witness[2]["weights"])))
     results = isolated(partial(_grown, design), list(groups.values()), cpu_pool.capacity(), timeout=300)
@@ -679,23 +724,27 @@ def large_witnesses(design, found):
 
 
 def _grown(design, calls):
-    """The first of these calls that computes the same way with one axis grown to over half of ``LARGEST``."""
+    """The first of these calls that computes the same way with one axis grown to over half of its form's largest call."""
     import torch
 
     from merlin.testgen.support.registry import elements, resized, tile_axes
 
     narrow, wide = (getattr(torch, f"int{b}") for b in probe_types(design))
     for call, compute, record in calls[:PROBED]:
+        in_floats = record["form"] in FLOAT_FORMS
+        largest = LARGEST_FLOAT if in_floats else LARGEST
         for axis in tile_axes(tile_edge(design)):
             factor, large = 1, call
-            while 0 < elements(large, compute) <= LARGEST // 2 and factor < LARGEST:
+            while 0 < elements(large, compute) <= largest // 2 and factor < largest:
                 factor += max(1, factor // 8)
                 large = resized(call, {axis: axis * factor})
-            if not LARGEST // 2 < elements(large, compute) <= LARGEST:
+            if not largest // 2 < elements(large, compute) <= largest:
                 continue
-            result = attempt(design, large, narrow, compute, (narrow, wide), form=record["form"])
+            known = attempt(design, large, narrow, torch.float32, (narrow, wide)) if in_floats else None
+            result = known if isinstance(known, str) else attempt(
+                design, large, narrow, compute, (narrow, wide), form=record["form"], record=known)
             if not isinstance(result, str) and (result["mapping"], result["exit"]) == (record["mapping"], record["exit"]):
-                return large, compute, result | {"large": compute.is_floating_point}
+                return large, compute, result | {"large": record["large"]}
     return "no_large_call"
 
 

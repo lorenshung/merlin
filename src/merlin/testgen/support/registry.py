@@ -320,16 +320,18 @@ def told_apart(call, accepts, rng=None, only=None):
     ``accepts`` allows. An integer that has to divide an axis, like a number of groups, also makes that axis longer. One
     that moves a smaller tensor inside a larger one, like a start, also makes an axis shorter. Integers that have to add
     up to an axis, like the sizes of a split, also change its length.
+    An integer that an earlier call of this function set to one, as a power, gets a larger value.
     With ``rng`` the values are random, and so are lists of any length. ``only`` changes that argument alone, or only the
     ``shape`` of the tensors.
     """
     arguments = resolve(call.overload)._schema.arguments
     given = dict(zip((a.name for a in arguments), call.args, strict=False)) | dict(call.kwargs)
     values = [given.get(a.name, a.default_value) for a in arguments]
-    rank, lists = max(call.rank(), 1), 0
+    rank, lists, again = max(call.rank(), 1), 0, call.source == "told"
     for i, argument in enumerate(arguments):
         if only in (None, argument.name):
-            for choice in _telling_values(argument, values[i], rank, rng, i, lists):
+            value = None if again and values[i] == 1 and not argument.has_default_value() else values[i]
+            for choice in _telling_values(argument, value, rank, rng, i, lists):
                 trial = _call(call.overload, arguments, [*values[:i], choice, *values[i+1:]])
                 trials = [trial, *(_fitted(trial, choice) if type(choice) is int and choice > 0 else ()),
                           *([_refilled(trial, sum(values[i]), sum(choice))] if type(choice) is tuple and values[i] else ())]

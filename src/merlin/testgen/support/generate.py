@@ -286,6 +286,8 @@ def _witness(root, design, item, rounding=None):
         # Each result has every bit of a float, which takes too long on a cycle-accurate simulator.
         "slow": bool(record["past"]) and record["form"] in ("returned", "boundary"),
     }
+    if "host_only" in record:
+        row["host_only"] = record["host_only"]
     low, high = signed_bounds(narrow)
     numbers = [value for value in (*call.args, *dict(call.kwargs).values()) if isinstance(value, (int, float))]
     if "terms" not in record and compute.is_floating_point and not all(low <= number <= high for number in numbers):
@@ -323,9 +325,8 @@ def _refused(root, design, item):
     for call, compute, form in calls:
         model, arrays = program(call, getattr(torch, f"int{probe_types(design)[0]}"), compute, form)
         row = capture_operator(root, design, {
-            "overload": call.overload, "call": str(call), "form": form, "host_only": reason,
-            "source": "refused" if reason.startswith(REFUSED) else "wide_sum",
-            "device_execution": "unverified",
+            "overload": call.overload, "call": str(call), "form": form, "device_execution": "unverified",
+            **({"source": "refused", "host_only": reason} if reason.startswith(REFUSED) else {"source": "wide_sum"}),
         }, model, tuple(torch.from_numpy(a.copy()) for a in arrays), arrays, index)
         if "directory" in row:
             break
@@ -337,7 +338,7 @@ def _refused_calls(root, design, outcomes, jobs, start):
     """A case for each reason that leaves a call on the CPU, and ``{reason: {overload: why its call was not kept}}``.
 
     The limit on host work holds for a core operation that has a mapping, so none of its calls is taken but one. A sum of
-    wide inputs can leave the accumulator's type, and only the CPU then holds it.
+    wide inputs can leave the accumulator's type. That call has no mapping, but the limit holds, as sums of its bytes fit.
     """
     import torch
 
@@ -376,7 +377,8 @@ def _telling(design, outcomes):
         for witness in found:
             keep(witness, new)
     probed = len(kept)
-    numbers = [witness for witness in found if str(witness[1]) != "torch.bool"]  # A bool would stand in for them.
+    # A bool or a sum of one product would stand in for the others.
+    numbers = [witness for witness in found if str(witness[1]) != "torch.bool" and "product" not in witness[2]]
     limited, lost = limit_witnesses(design, numbers)
     large, lost_large = large_witnesses(design, numbers)
     for witness in limited + large:
@@ -453,7 +455,7 @@ def _chain(root, design, item):
 def _proves(call, record):
     """The operator, the kind of computation that the mapping executes, and what a compiler reads it from.
 
-    A call with an extreme scalar takes the place of no other call. Its integers only saturate or vanish, and so does a
+    A sum of one product takes the place of no other call, and neither does a call with an extreme scalar. Its integers only saturate or vanish, and so does a
     boundary's float, but a returned float is exact in every bit.
     """
     overload = call.overload
@@ -462,6 +464,8 @@ def _proves(call, record):
     if "extreme" in record:
         return {"raw": {("extreme", overload, *mapped, *record["extreme"])},
                 "returned": {("extreme", *mapped, returned, *record["extreme"])}}.get(record["form"], set())
+    if "product" in record:
+        return {("product", overload, record["written_as"])}
     scales = record.get("scales", ())
     rounds = rounded(record)
     return {("computes", *mapped, record["inputs"], tuple(record.get("ranks", ())),
@@ -478,7 +482,7 @@ def _proves(call, record):
             *([("single", overload, record["single"])] if "terms" not in record else ()),
             *([("small", overload, record["form"] == "wide")] if record["small"] else ()),
             *([("large", *mapped, record["form"], record["large"])] if "large" in record else ()),
-            *([("long", overload, record["form"] == "wide")] if record["long"] else ())}
+            *([("long", overload, record["form"])] if record["long"] else ())}
 
 
 def _obligations(design, mapping, raw, bindings):
