@@ -290,8 +290,8 @@ def attempt(design, call, narrow, compute, held, *, form="raw", record=None):
             if isinstance(record, str):
                 return record
         stage = "mlir_execution"
-        if not exact(reference.evaluate(converted.module, arrays), results):
-            return "mlir_numerical_mismatch"
+        if not exact(observed := reference.evaluate(converted.module, arrays), results):
+            return "mlir_numerical_mismatch" + ":zero_sign" * all(map(np.array_equal, observed, results))
         if regions is not None and not exact(region_reference(design, regions, arrays), results):
             return "reference_numerical_mismatch"
         written = [*sorted({op.name for op in converted.module.walk()}), *(str(a.dtype) for a in arrays), "->",
@@ -347,10 +347,10 @@ def _float_forms(design, narrow, wide, found):
                 if not isinstance(factored, str) and _rounds_twice(factored):
                     trials.append((other, "returned", wide, factored | {"scalar": (name, scalar)}))
         for trial, form, dtype, known in trials:
-            for seed in range(trial.seed, trial.seed + 3):  # The values decide whether both evaluations agree on a zero's sign.
+            for seed in range(trial.seed, trial.seed + 3):
                 trial = replace(trial, seed=seed)
                 result = attempt(design, trial, narrow, dtype, (narrow, wide), form=form, record=known)
-                if result != "mlir_numerical_mismatch":
+                if result != "mlir_numerical_mismatch:zero_sign":
                     break
             if not isinstance(result, str):
                 yield trial, dtype, result | {"host_only": "rounds_twice"} if dtype == wide and _rounds_twice(known) else result

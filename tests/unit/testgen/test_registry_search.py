@@ -451,6 +451,8 @@ def test_a_float_program_with_wrong_values_is_refused(monkeypatch):
     evaluate = module.reference.evaluate
     monkeypatch.setattr(module.reference, "evaluate", lambda *args: [np.nextafter(v, 9) for v in evaluate(*args)])
     assert attempt(design, call, torch.int8, torch.int8, held, form="returned", record=record) == "mlir_numerical_mismatch"
+    monkeypatch.setattr(module.reference, "evaluate", lambda *args: [np.where(v == 0, -v, v) for v in evaluate(*args)])
+    assert attempt(design, call, torch.int8, torch.int8, held, form="returned", record=record) == "mlir_numerical_mismatch:zero_sign"
 
 
 def test_two_zeros_of_different_sign_are_not_exact():
