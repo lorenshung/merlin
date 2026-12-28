@@ -15,8 +15,8 @@ from merlin.testgen.support.registry import (  # noqa: E402
 from merlin.contracts import load_design  # noqa: E402
 from merlin.testgen.support.generate import _outcome, _refused_calls, _telling, _witness  # noqa: E402
 from merlin.testgen.support.search import (  # noqa: E402
-    LARGEST, LIMIT_ELEMENTS, _draw, _limit_calls, _options, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs, isolated, limit_witnesses, program,
-    search, tile_edge,
+    FLOAT_FORMS, LARGEST, LARGEST_FLOAT, LIMIT_ELEMENTS, _draw, _limit_calls, _options, _past, attempt, eager, exact, float_inputs, fresh_draws, inputs,
+    isolated, limit_witnesses, program, search, tile_edge,
 )
 
 TYPES = (torch.int8, torch.int32, torch.float32)
@@ -584,12 +584,18 @@ def test_the_suite_holds_large_programs_and_a_draw_holds_none_past_the_limit(mon
     outcomes = search(design, ["aten.kron.default", "aten.mul.Scalar"], jobs=2)
     large = {(r["mapping"], r["exit"], r["form"], r["large"]): (call, compute)
              for call, compute, r in _telling(design, outcomes)[0] if "large" in r}
-    assert len(large) > 4 and all(LARGEST // 2 < elements(call, compute) <= LARGEST for call, compute in large.values())
+    limits = {key: LARGEST_FLOAT if key[2] in FLOAT_FORMS else LARGEST for key in large}
+    assert len(large) > 4 and all(limits[k] // 2 < elements(*witness) <= limits[k] for k, witness in large.items())
+    assert {(form, kind) for *_, form, kind in large} >= {
+        ("returned", "torch.int8"), ("returned", "torch.int32"), ("boundary", "torch.float32")}
     for form in (("raw", True), ("clamped", False)):
         assert large["accumulate", "scaled", *form][0].overload == "aten.kron.default"
     monkeypatch.setattr(limit, 1 << 16)
     found, reasons = _draw(design, 2, ("aten.kron.default", outcomes["aten.kron.default"]["witnesses"]))
     assert found and all(elements(call, compute) <= 1 << 16 for call, compute, _ in found) and reasons["too_large"]
+    monkeypatch.setattr("merlin.testgen.support.search.LARGEST_FLOAT", 0)
+    found, _ = _draw(design, 2, ("aten.mul.Scalar", outcomes["aten.mul.Scalar"]["witnesses"]))
+    assert found and not {record["form"] for *_, record in found} & {*FLOAT_FORMS}
 
 
 def test_a_sum_that_leaves_the_accumulator_is_kept_under_the_limit_on_host_work(tmp_path):

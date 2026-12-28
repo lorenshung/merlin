@@ -32,9 +32,11 @@ PROBED = 8
 MEMORY_BYTES = 8 << 30  # Of one worker. Some PyTorch kernels fill any size that an integer argument asks for.
 LIMIT_ELEMENTS = 1 << 21  # Of all the inputs and results of a call that crosses a hardware limit.
 LARGEST = 1 << 22  # Of all the inputs and results of any drawn call. The suite holds programs of more than half of it.
+LARGEST_FLOAT = 1 << 17  # The same for a call in one of ``FLOAT_FORMS``. Each element takes many hardware steps.
 OPTION_CALLS = 4
 DRAWN = 3
 DRAWN_FORMS = "raw", "wide", "clamped"
+FLOAT_FORMS = "returned", "boundary"
 DRAWN_TRIES = 24
 TIMEOUT_S = 60
 
@@ -329,7 +331,7 @@ def _float_forms(design, narrow, wide, found):
     """
     import torch
 
-    from merlin.testgen.support.registry import CLASSES, FACTORS, accept, extremes, rescaled
+    from merlin.testgen.support.registry import CLASSES, FACTORS, accept, elements, extremes, rescaled
 
     number, huge = CLASSES[-1], extremes(torch.iinfo(wide).bits)[-1] + 0.5
     sizes = (number + 0.1, huge, -4 * huge, 1000 * huge)
@@ -347,6 +349,8 @@ def _float_forms(design, narrow, wide, found):
                 if not isinstance(factored, str) and _rounds_twice(factored):
                     trials.append((other, "returned", wide, factored | {"scalar": (name, scalar)}))
         for trial, form, dtype, known in trials:
+            if elements(trial, dtype) > LARGEST_FLOAT:
+                continue
             for seed in range(trial.seed, trial.seed + 3):
                 trial = replace(trial, seed=seed)
                 result = attempt(design, trial, narrow, dtype, (narrow, wide), form=form, record=known)
@@ -699,18 +703,19 @@ def limit_witnesses(design, found):
 
 
 def large_witnesses(design, found):
-    """The calls with the most scales and weights, grown to over half of ``LARGEST``.
+    """The calls with the most scales and weights, grown to over half of the largest drawn call of their form.
 
     A compiler may treat a program of that size in another way than a small one. There is one for each region mapping,
-    exit and form that a draw uses, and one more if the form also computes in floats.
+    exit and form that a draw uses, and one more if the form also computes in floats. A float form has one for each type.
     Returns the witnesses, and the first call of each group whose worker was lost.
     """
     groups = {}
     for call, compute, record in found:
-        if ("terms" in record and call.source != "workload" and record["form"] in DRAWN_FORMS
-                and not record.keys() & {"empty", "extreme"}):
-            group = record["mapping"], record["exit"], record["form"], compute.is_floating_point
-            groups.setdefault(group, []).append((call, compute, record))
+        if ("terms" in record and call.source != "workload" and record["form"] in DRAWN_FORMS + FLOAT_FORMS
+                and not record.keys() & {"empty", "extreme", "host_only"}):
+            kind = str(compute) if record["form"] in FLOAT_FORMS else compute.is_floating_point
+            group = record["mapping"], record["exit"], record["form"], kind
+            groups.setdefault(group, []).append((call, compute, record | {"large": kind}))
     for calls in groups.values():
         calls.sort(key=lambda witness: -len(witness[2]["scales"]) - len(set(witness[2]["weights"])))
     results = isolated(partial(_grown, design), list(groups.values()), cpu_pool.capacity(), timeout=300)
@@ -719,23 +724,27 @@ def large_witnesses(design, found):
 
 
 def _grown(design, calls):
-    """The first of these calls that computes the same way with one axis grown to over half of ``LARGEST``."""
+    """The first of these calls that computes the same way with one axis grown to over half of its form's largest call."""
     import torch
 
     from merlin.testgen.support.registry import elements, resized, tile_axes
 
     narrow, wide = (getattr(torch, f"int{b}") for b in probe_types(design))
     for call, compute, record in calls[:PROBED]:
+        in_floats = record["form"] in FLOAT_FORMS
+        largest = LARGEST_FLOAT if in_floats else LARGEST
         for axis in tile_axes(tile_edge(design)):
             factor, large = 1, call
-            while 0 < elements(large, compute) <= LARGEST // 2 and factor < LARGEST:
+            while 0 < elements(large, compute) <= largest // 2 and factor < largest:
                 factor += max(1, factor // 8)
                 large = resized(call, {axis: axis * factor})
-            if not LARGEST // 2 < elements(large, compute) <= LARGEST:
+            if not largest // 2 < elements(large, compute) <= largest:
                 continue
-            result = attempt(design, large, narrow, compute, (narrow, wide), form=record["form"])
+            known = attempt(design, large, narrow, torch.float32, (narrow, wide)) if in_floats else None
+            result = known if isinstance(known, str) else attempt(
+                design, large, narrow, compute, (narrow, wide), form=record["form"], record=known)
             if not isinstance(result, str) and (result["mapping"], result["exit"]) == (record["mapping"], record["exit"]):
-                return large, compute, result | {"large": compute.is_floating_point}
+                return large, compute, result | {"large": record["large"]}
     return "no_large_call"
 
 
