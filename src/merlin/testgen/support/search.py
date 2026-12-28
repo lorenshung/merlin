@@ -32,7 +32,7 @@ PROBED = 8
 MEMORY_BYTES = 8 << 30  # Of one worker. Some PyTorch kernels fill any size that an integer argument asks for.
 LIMIT_ELEMENTS = 1 << 21  # Of all the inputs and results of a call that crosses a hardware limit.
 LARGEST = 1 << 22  # Of all the inputs and results of any drawn call. The suite holds programs of more than half of it.
-LARGEST_FLOAT = 1 << 17  # The same for a call in one of ``FLOAT_FORMS``. Each element takes many hardware steps.
+LARGEST_FLOAT = 1 << 17  # The same for the suite's calls in one of ``FLOAT_FORMS``. A drawn one has at most half of it.
 OPTION_CALLS = 4
 DRAWN = 3
 DRAWN_FORMS = "raw", "wide", "clamped"
@@ -349,7 +349,7 @@ def _float_forms(design, narrow, wide, found):
                 if not isinstance(factored, str) and _rounds_twice(factored):
                     trials.append((other, "returned", wide, factored | {"scalar": (name, scalar)}))
         for trial, form, dtype, known in trials:
-            if elements(trial, dtype) > LARGEST_FLOAT:
+            if elements(trial, dtype) > LARGEST_FLOAT // 2:
                 continue
             for seed in range(trial.seed, trial.seed + 3):
                 trial = replace(trial, seed=seed)

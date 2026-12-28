@@ -593,9 +593,9 @@ def test_the_suite_holds_large_programs_and_a_draw_holds_none_past_the_limit(mon
     monkeypatch.setattr(limit, 1 << 16)
     found, reasons = _draw(design, 2, ("aten.kron.default", outcomes["aten.kron.default"]["witnesses"]))
     assert found and all(elements(call, compute) <= 1 << 16 for call, compute, _ in found) and reasons["too_large"]
-    monkeypatch.setattr("merlin.testgen.support.search.LARGEST_FLOAT", 0)
+    monkeypatch.setattr("merlin.testgen.support.search.LARGEST_FLOAT", 1 << 11)
     found, _ = _draw(design, 2, ("aten.mul.Scalar", outcomes["aten.mul.Scalar"]["witnesses"]))
-    assert found and not {record["form"] for *_, record in found} & {*FLOAT_FORMS}
+    assert found and all(elements(call, compute) <= 1 << 10 for call, compute, record in found if record["form"] in FLOAT_FORMS)
 
 
 def test_a_sum_that_leaves_the_accumulator_is_kept_under_the_limit_on_host_work(tmp_path):
