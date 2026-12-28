@@ -172,7 +172,7 @@ def test_every_operator_that_holds_an_operand_crosses_the_operand_store():
     held = (Call("aten.mm.default", (Slot((17, 18)), Slot((18, 19)))), Call("aten.linear.default", (Slot((17, 18)), Slot((17, 18)))),
             Call("aten.conv2d.default", (Slot((2, 34, 7, 7)), Slot((18, 17, 3, 3)), None, (1, 2), (1, 2), (1, 2), 2)))
     passed = Call("aten.permute.default", (Slot((17, 18)), (1, 0))), Call("aten.t.default", (Slot((17, 18)),))
-    record = {call: attempt(design, call, torch.int8, torch.int32, (torch.int8, torch.int32)) for call in held + passed}
+    record = {call: attempt(design, call, torch.int32) for call in held + passed}
     empty = Call("aten.mm.default", (Slot((0, 18)), Slot((18, 19)))), torch.int32, record[held[0]] | {"empty": [(0, 18)]}
     limited, lost = limit_witnesses(design, [empty, *((c, torch.int32, r) for c, r in record.items())])
     assert not lost
@@ -358,14 +358,14 @@ def test_a_sum_with_a_wide_input_is_kept_with_an_integer_clamp():
 def test_a_clamped_program_clamps_a_result_of_any_wider_integer():
     design = load_design("examples/designs/gemmini/spec")
     call = Call("aten.sum.dim_IntList", (Slot((17, 18)), (1,)))
-    record = attempt(design, call, torch.int8, torch.int32, (torch.int8, torch.int32), form="clamped")
+    record = attempt(design, call, torch.int32, form="clamped")
     assert record["written_as"].endswith("int8 -> int8") and record["exit"] == "scaled"
 
 
 def test_a_call_whose_type_the_exporter_gets_wrong_is_refused():
     design = load_design("examples/designs/gemmini/spec")
     call = Call("aten.threshold_backward.default", (Slot((17, 18)), Slot((17, 18), "index"), 0.5))
-    refused = attempt(design, call, torch.int8, torch.int32, (torch.int8, torch.int32), form="clamped")
+    refused = attempt(design, call, torch.int32, form="clamped")
     assert refused == "export_refused:RuntimeError"
 
 
@@ -374,7 +374,7 @@ def test_a_limit_whose_worker_is_lost_is_named(monkeypatch):
 
     design, call = load_design("examples/designs/gemmini/spec"), Call("aten.t.default", (Slot((17, 18)),))
     monkeypatch.setattr(module, "isolated", lambda function, items, **_: ["worker_lost"] * len(items))
-    assert limit_witnesses(design, [(call, torch.int8, {"mapping": "transfer", "exit": "copy"})]) == ([], [str(call)])
+    assert limit_witnesses(design, [(call, torch.int8, {"mapping": "transfer", "exit": "copy", "form": "raw"})]) == ([], [str(call)])
 
 
 @pytest.fixture(scope="module")
@@ -435,24 +435,24 @@ def test_a_window_is_smaller_than_its_image_and_has_different_sides():
 
 
 def test_a_call_through_a_type_that_the_frontend_refuses_is_not_kept():
-    design, held = load_design("examples/designs/gemmini/spec"), (torch.int8, torch.int32)
-    refused = attempt(design, Call("aten._cast_Half.default", (Slot((17, 18)), False)), torch.int8, torch.float32, held)
+    design = load_design("examples/designs/gemmini/spec")
+    refused = attempt(design, Call("aten._cast_Half.default", (Slot((17, 18)), False)), torch.float32)
     assert refused == "frontend_refused:f16"
-    assert not isinstance(attempt(design, Call("aten._cast_Int.default", (Slot((17, 18)), False)), torch.int8, torch.int32, held), str)
+    assert not isinstance(attempt(design, Call("aten._cast_Int.default", (Slot((17, 18)), False)), torch.int32), str)
 
 
 def test_a_float_program_with_wrong_values_is_refused(monkeypatch):
     from merlin.testgen.support import search as module
 
     call = Call("aten.div.Scalar", (Slot((17, 18)), 3))
-    design, held = load_design("examples/designs/gemmini/spec"), (torch.int8, torch.int32)
-    record = attempt(design, call, torch.int8, torch.float32, held)
-    assert attempt(design, call, torch.int8, torch.int8, held, form="returned", record=record)["form"] == "returned"
+    design = load_design("examples/designs/gemmini/spec")
+    record = attempt(design, call, torch.float32)
+    assert attempt(design, call, torch.int8, form="returned", record=record)["form"] == "returned"
     evaluate = module.reference.evaluate
     monkeypatch.setattr(module.reference, "evaluate", lambda *args: [np.nextafter(v, 9) for v in evaluate(*args)])
-    assert attempt(design, call, torch.int8, torch.int8, held, form="returned", record=record) == "mlir_numerical_mismatch"
+    assert attempt(design, call, torch.int8, form="returned", record=record) == "mlir_numerical_mismatch"
     monkeypatch.setattr(module.reference, "evaluate", lambda *args: [np.where(v == 0, -v, v) for v in evaluate(*args)])
-    assert attempt(design, call, torch.int8, torch.int8, held, form="returned", record=record) == "mlir_numerical_mismatch:zero_sign"
+    assert attempt(design, call, torch.int8, form="returned", record=record) == "mlir_numerical_mismatch:zero_sign"
 
 
 def test_two_zeros_of_different_sign_are_not_exact():
@@ -540,7 +540,7 @@ def test_a_told_window_covers_two_axes_even_if_a_simpler_overload_supplies_one_r
 
 def test_an_option_is_also_tried_together_with_another_one():
     pool = Call("aten.avg_pool3d.default", (Slot((2, 17, 6, 7)), (2, 4, 6), (1, 2, 3), (0, 1, 1), False, False, 3))
-    found = _options(load_design("examples/designs/gemmini/spec"), TYPES, [pool], Counter())
+    found = _options(load_design("examples/designs/gemmini/spec"), [pool], Counter())
     assert (True, None) in [call.args[5:] for call, *_ in found]
 
 
@@ -556,7 +556,7 @@ def test_an_average_is_kept_or_reports_that_rounding_decides_it(window, stride, 
     shape = 2, 17, *((7 - w) // s + 1 for w, s in zip(window, stride))
     call = Call("aten.avg_pool2d_backward.default",
                 (Slot(shape), Slot((2, 17, 7, 7)), window, stride, (0, 0), False, True, None))
-    result = attempt(load_design("examples/designs/gemmini/spec"), call, torch.int8, torch.float32, (torch.int8, torch.int32))
+    result = attempt(load_design("examples/designs/gemmini/spec"), call, torch.float32)
     assert (result if isinstance(result, str) else result["scales"]) == expected
 
 
@@ -672,7 +672,7 @@ def test_a_wide_program_reads_the_types_of_its_slots_and_returns_what_pytorch_do
     model, arrays = program(second, torch.int8, torch.int32, "wide")
     assert [str(a.dtype) for a in arrays] == ["int8", "int32"]
     assert exact(eager(model, [torch.from_numpy(a) for a in arrays])[0], [arrays[0].astype(np.int32) + arrays[1]])
-    record = attempt(design, second, torch.int8, torch.int32, (torch.int8, torch.int32), form="wide")
+    record = attempt(design, second, torch.int32, form="wide")
     assert record["written_as"].endswith("int8 int32 -> int32")
     (alone,) = widened(Call("aten.neg.default", (Slot((4, 5)),)))
     assert alone.args[0].wide
@@ -692,7 +692,7 @@ def test_a_wide_program_reads_the_types_of_its_slots_and_returns_what_pytorch_do
 def test_only_matrix_products_and_sums_of_wide_inputs_have_a_mapping(overload, args, mapping):
     design = load_design("examples/designs/gemmini/spec")
     call = list(widened(Call(overload, args), (torch.int32,)))[mapping == "accumulate"]
-    record = attempt(design, call, torch.int8, torch.int32, (torch.int8, torch.int32), form="wide")
+    record = attempt(design, call, torch.int32, form="wide")
     if mapping is None:
         assert record == "region_refused:product_of_inputs"
         return
