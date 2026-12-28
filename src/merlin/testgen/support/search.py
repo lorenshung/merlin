@@ -110,12 +110,19 @@ def classify_region(design, module, *, products=True):
         "terms": [int(counts.min()), int(counts.max())],
         "weights": [int(weights.min()), int(weights.max())] if weights.size else [],
         "scales": sorted({float(s) for scale in scales for s in (scale.min(), scale.max())}),
-        "offset": any(r.linear.constant.any() for r in regions),
+        "offset": sorted({s for r in regions for s in _slopes_with_constant(r)}),
         "relu": any(r.relu for r in regions),
         "inputs": len(block.args),
         "plain": not counts.any() or all(map(_identity, regions)),
         "hidden": sorted(set(range(len(block.args))) - {i for r in regions for i in r.linear.inputs(len(block.args))}),
     }
+
+
+def _slopes_with_constant(region):
+    """The size of each factor that scales an input element in a row that also adds a constant."""
+    linear = region.linear
+    scale = np.broadcast_to(1.0 if region.scale is None else region.scale, linear.constant.shape)
+    return np.abs(linear.weight * scale[linear.row])[linear.constant[linear.row] != 0].astype(float).tolist()
 
 
 def _identity(region):
@@ -310,7 +317,7 @@ def rounded(record):
 
 def _rounds_twice(record):
     """Whether a wide element's product is rounded before a number is added. No row and no known lowering computes that."""
-    return record["offset"] and {abs(weight * scale) for weight in record["weights"] for scale in record["scales"]} != {1}
+    return bool(set(record["offset"]) - {1})
 
 
 def _float_forms(design, narrow, wide, found):

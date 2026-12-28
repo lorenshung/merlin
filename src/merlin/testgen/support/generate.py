@@ -377,7 +377,8 @@ def _telling(design, outcomes):
         for witness in found:
             keep(witness, new)
     probed = len(kept)
-    numbers = [witness for witness in found if str(witness[1]) != "torch.bool"]  # A bool would stand in for them.
+    # A bool or a sum of one product would stand in for the others.
+    numbers = [witness for witness in found if str(witness[1]) != "torch.bool" and "product" not in witness[2]]
     limited, lost = limit_witnesses(design, numbers)
     large, lost_large = large_witnesses(design, numbers)
     for witness in limited + large:
@@ -454,7 +455,7 @@ def _chain(root, design, item):
 def _proves(call, record):
     """The operator, the kind of computation that the mapping executes, and what a compiler reads it from.
 
-    A call with an extreme scalar takes the place of no other call. Its integers only saturate or vanish, and so does a
+    A sum of one product takes the place of no other call, and neither does a call with an extreme scalar. Its integers only saturate or vanish, and so does a
     boundary's float, but a returned float is exact in every bit.
     """
     overload = call.overload
@@ -463,6 +464,8 @@ def _proves(call, record):
     if "extreme" in record:
         return {"raw": {("extreme", overload, *mapped, *record["extreme"])},
                 "returned": {("extreme", *mapped, returned, *record["extreme"])}}.get(record["form"], set())
+    if "product" in record:
+        return {("product", overload, record["written_as"])}
     scales = record.get("scales", ())
     rounds = rounded(record)
     return {("computes", *mapped, record["inputs"], tuple(record.get("ranks", ())),
@@ -473,7 +476,6 @@ def _proves(call, record):
             *(("past", *mapped, record.get("tiled"), returned, limit) for limit in record["past"]), *([("empty", overload)] if "empty" in record else ()),
             *(("told", overload, name) for name in record.get("told", ())),
             *([("wide", overload, record["written_as"])] if record["form"] == "wide" else ()),
-            *([("product", overload, record["written_as"])] if "product" in record else ()),
             *([("option", overload, record["option"])] if "option" in record else ()),
             *([("scalar", overload, *record["scalar"], returned)] if "scalar" in record else ()),
             *([("rank", overload, call.rank(), record["form"] == "wide")] if max(record.get("terms", (2,))) > 1 else ()),

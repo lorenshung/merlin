@@ -303,6 +303,23 @@ def test_only_a_wide_input_whose_product_is_rounded_before_a_sum_has_no_limit_on
     assert any(compute == torch.int32 and record["form"] == "returned" for _, compute, record in kept if "host_only" not in record)
 
 
+def test_a_sum_of_one_product_takes_the_place_of_no_other_call():
+    design = load_design("examples/designs/gemmini/spec")
+    outcomes = search(design, ["aten.mm.default"], jobs=1)
+    without = {name: outcome | {"witnesses": [w for w in outcome["witnesses"] if "product" not in w[2]]}
+               for name, outcome in outcomes.items()}
+    kept, others = ({(str(call), str(compute), record["form"]) for call, compute, record in _telling(design, found)[0]
+                     if "product" not in record} for found in (outcomes, without))
+    assert kept == others and len(_telling(design, outcomes)[0]) > len(kept)
+
+
+def test_a_choice_between_an_element_and_a_number_keeps_the_limit_on_host_work():
+    design = load_design("examples/designs/gemmini/spec")
+    kept, _ = _telling(design, search(design, ["aten.where.ScalarOther"], jobs=1))
+    assert any(compute == torch.int32 and record["form"] == "returned" for _, compute, record in kept)
+    assert not any("host_only" in record for *_, record in kept)
+
+
 def test_the_suite_copies_bools_and_leaves_the_limits_to_numbers():
     design = load_design("examples/designs/gemmini/spec")
     kept, _ = _telling(design, search(design, ["aten._to_copy.default", "aten.cat.default"], jobs=2))
