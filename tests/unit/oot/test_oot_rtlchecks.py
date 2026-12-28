@@ -176,11 +176,11 @@ def test_only_the_bytes_that_a_command_uses_need_a_fence(facts):
 def test_a_load_into_the_accumulator_reads_wide_elements_unless_it_narrows_them(facts, narrow, status):
     trace = recorded("matmul_bias_0_2x5x5")
     load = commands(trace, facts, "MVIN")[0]
-    commands(trace, facts, "CONFIG_LD#0")[0]["rs1"] |= narrow << 2
+    config = commands(trace, facts, "CONFIG_LD#0")[0]
+    config["rs1"] |= narrow << 2
+    config["rs2"] = 4096  # so that no other row reads these bytes
     load["rs2"] |= 1 << 31
     last = {"op": "store", "pc": 0, "addr": load["rs1"] + (load["rs2"] >> 32 & 0xFFFF) * 4 - 4, "size": 4}
-    stride = commands(trace, facts, "CONFIG_LD#0")[0]
-    stride["rs2"] = 4096  # so that no other row reads these bytes
     trace.events.insert(trace.events.index(load) + 1, last)
     assert statuses(trace, facts)["fence_before_return"] == status
 
