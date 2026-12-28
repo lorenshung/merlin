@@ -295,6 +295,12 @@ def test_a_wide_sum_with_a_number_is_kept_for_each_size_of_the_number():
         assert any(2**31 < abs(n) < 2**32 for n in numbers) and any(abs(n) > 2**32 for n in numbers)
 
 
+def test_a_matrix_power_multiplies_the_result_of_a_product():
+    design = load_design("examples/designs/gemmini/spec")
+    kept, _ = _telling(design, search(design, ["aten.matrix_power.default"], jobs=1))
+    assert any(call.args[1] > 2 and "host_only" not in record for call, _, record in kept)
+
+
 def test_only_a_wide_input_whose_product_is_rounded_before_a_sum_has_no_limit_on_host_work(tmp_path):
     design = load_design("examples/designs/gemmini/spec")
     kept, _ = _telling(design, search(design, ["aten.rsub.Scalar"], jobs=1))

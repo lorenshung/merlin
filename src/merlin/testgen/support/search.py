@@ -408,6 +408,8 @@ def _probe(design, types, item):
     found.sort(key=lambda witness: (witness[2].get("plain", False), bool(witness[2].get("hidden")), witness[2]["small"],
                                     sum(1 in slot.shape for slot in witness[0].slots()), -_kind(witness[2])[-1]))
     told = _tell_apart(design, types, found[0][0], reasons) if found else []
+    if told and told[0][2].get("plain"):  # A first power returns its input, and a third one does not.
+        told += _tell_apart(design, types, told[0][0], reasons)
     first = found[0][0] if found else None
     for scalars in (CLASSES, *zip(extremes(probe_types(design)[1]))) if found else ():
         for name, scalar, call in rescaled(first, scalars):
