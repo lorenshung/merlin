@@ -97,7 +97,7 @@
         }
       },
       "run": {
-        "concurrency": 48,
+        "concurrency": 32,
         "cpus": 1,
         "args": [
           "+permissive",
