@@ -324,14 +324,15 @@ def _float_forms(design, narrow, wide, found):
     """The float forms of the calls that compute one float from one input element.
 
     The rounded form shows which mapping scales the element. PyTorch itself returns the unrounded float. The sum of a wide
-    element and a number has other steps for each size of the number, so a fraction above one and a huge one are tried too,
-    and so is a factor on the element.
+    element and a number has other steps for each size of the number, so a fraction above one, a huge one, and one just past
+    and one far past the element's type are tried too, and so is a factor on the element.
     """
     import torch
 
     from merlin.testgen.support.registry import CLASSES, FACTORS, accept, extremes, rescaled
 
     number, huge = CLASSES[-1], extremes(torch.iinfo(wide).bits)[-1] + 0.5
+    sizes = (number + 0.1, huge, -4 * huge, 1000 * huge)
     for call, compute, record in found:
         if compute != torch.float32 or max(record.get("terms", (2,))) != 1:
             continue
@@ -340,7 +341,7 @@ def _float_forms(design, narrow, wide, found):
         trials = [(call, form, dtype, record) for form, dtype in [("returned", t) for t in typed] + [("boundary", compute)] * bool(typed)]
         if record["offset"] and wide in typed and record.get("scalar", ())[1:] == (number,):
             trials += [(other, "returned", wide, record | {"scalar": (name, scalar)})
-                       for name, scalar, other in rescaled(call, (number + 0.1, huge)) if name == record["scalar"][0]]
+                       for name, scalar, other in rescaled(call, sizes) if name == record["scalar"][0]]
             for name, scalar, other in rescaled(call, FACTORS[1:2]):
                 factored = attempt(design, other, narrow, compute, (narrow, wide))
                 if not isinstance(factored, str) and _rounds_twice(factored):

@@ -285,13 +285,14 @@ def test_the_suite_returns_floats_scaled_by_a_tiny_and_a_huge_scalar():
                         for compute in (torch.int8, torch.int32) for huge in (False, True)}
 
 
-def test_a_wide_sum_with_a_number_is_kept_for_a_fraction_above_one_and_a_huge_one():
+def test_a_wide_sum_with_a_number_is_kept_for_each_size_of_the_number():
     design = load_design("examples/designs/gemmini/spec")
     outcomes = search(design, ["aten.sub.Scalar", "aten.rsub.Scalar"], jobs=2)
     for overload in outcomes:
         numbers = {call.args[1] for call, compute, record in _telling(design, outcomes)[0]
                    if call.overload == overload and record["form"] == "returned" and compute == torch.int32}
         assert any(1 < n < 128 and n % 1 for n in numbers) and any(2**24 < n < 2**31 for n in numbers)
+        assert any(2**31 < abs(n) < 2**32 for n in numbers) and any(abs(n) > 2**32 for n in numbers)
 
 
 def test_only_a_wide_input_whose_product_is_rounded_before_a_sum_has_no_limit_on_host_work(tmp_path):
