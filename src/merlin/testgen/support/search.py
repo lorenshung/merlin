@@ -62,9 +62,9 @@ def tile_edge(design):
 
 
 def longest_transfer(design):
-    """The most narrow elements that one move between host and local memory carries, when the design states it."""
-    size = design.software["address_spaces"].get("host", {}).get("transfer_bytes")
-    return size and size * 8 // probe_types(design)[0]
+    """The most narrow elements in one row of a move between host and local memory, or None without a data mover."""
+    rows = [mover[way]["max_row_bytes"] for mover in design.software["transfers"].values() for way in ("load", "store")]
+    return max(rows) * 8 // probe_types(design)[0] if rows else None
 
 
 def inputs(call, bits, wide=None):
@@ -204,7 +204,7 @@ def _classify(design, module, sites, overload, form):
         if called.intersection(found["original_sites"]):
             shapes = [arg.type.get_shape() for arg in ir.entry_function(module).body.block.args]
             return None, {"mapping": found["mapping"], "exit": found["exit"], "ranks": [len(s) for s in shapes],
-                          "inputs": len(shapes)}
+                          "inputs": len(shapes), "direct": "direct_convolution" in found["parameters"]}
     return None, "region_refused:" + record.get("refusal", "no_row_admits")
 
 
@@ -455,7 +455,10 @@ def _probe(design, calls):
 
 
 def _tell_apart(design, call, reasons):
-    """The first way of running this call with telling integers in every argument, or else in one argument at a time."""
+    """The first way of running this call with telling integers in every argument, or else in one argument at a time.
+
+    One argument can rule out a direct window, as groups do. Then the others are also told apart without it.
+    """
     from merlin.testgen.support.registry import accept, changed, resolve, runs, told_apart
 
     types = probe_dtypes(design)
@@ -470,6 +473,14 @@ def _tell_apart(design, call, reasons):
                 shown.update(names)
                 break
             reasons[f"{result}:{only or 'every argument'}"] += 1
+    if found and found[0][2].get("direct") is False:
+        _, compute, record = found[0]
+        for name in record["told"]:
+            apart = told_apart(call, lambda c: runs(c, types) and name not in changed(call, c))
+            result = attempt(design, apart, compute) if (names := changed(call, apart)) else "nothing_told"
+            if not isinstance(result, str) and result.get("direct"):
+                found.append((apart, compute, result | {"told": names}))
+                break
     return found
 
 
@@ -633,7 +644,7 @@ def search(design, overloads, *, jobs=None, sites=()):
     """
     from merlin.testgen.support.registry import join_traced, probe_shapes, screen, workload_calls
 
-    if probe_types(design) is None:
+    if probe_types(design) is None or not (design.software["mappings"] or design.software.get("region_mappings")):
         return {}
     types = _, wide, _ = probe_dtypes(design)
     shapes = probe_shapes(tile_edge(design))
@@ -668,13 +679,14 @@ def limit_witnesses(design, found):
 
     A call that returns a float it had to round is a group of its own for each input type.
 
-    An operator with a tile mapping holds an operand in local memory, so each one of these crosses the limits itself.
+    An operator with a tile mapping holds an operand in local memory, so each one of these crosses the limits itself, and
+    so does each direct window.
     PyTorch crashes on some longer calls, so they run apart, and a group that lost its worker is tried again call by call.
     Returns the witnesses, and the calls whose worker was lost then too.
     """
     groups = {}
     for call, compute, record in found:
-        tiled = call.overload if record["mapping"] in design.software["mappings"] else None
+        tiled = (call.overload, record.get("direct", False)) if record["mapping"] in design.software["mappings"] else None
         whole = record if record["form"] in FLOAT_FORMS and rounded(record) and "extreme" not in record else None
         if call.source != "workload" and "empty" not in record:
             group = record["mapping"], record["exit"], tiled, whole and (record["form"], str(compute))
